@@ -332,13 +332,20 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         <= i32::MAX as u64;
     let adj = (x0_v + S::i32s::splat(simd, 1)).simd_eq(x1_v).all_true();
     if adj && fits_i32 {
+        let is_pow2_stride = stride.is_power_of_two();
+        let stride_sh = stride.trailing_zeros();
         let stride_v = S::i32s::splat(simd, stride as i32);
         let xo_v = x0_v << 2;
         if w == 8 {
             // Gather and deinterleave row 0 BEFORE row 1 to keep peak live XMM/YMM registers
             // well below 16 (zero spills of `max_w_i`/`max_h_i` or loaded texel pairs).
             let mut off0 = [0i32; 8];
-            (y0_v * stride_v + xo_v).store_slice(&mut off0);
+            let off0_v = if is_pow2_stride {
+                (y0_v << stride_sh) + xo_v
+            } else {
+                y0_v * stride_v + xo_v
+            };
+            off0_v.store_slice(&mut off0);
             let a0 = [
                 core::ptr::read_unaligned(base_ptr.add(off0[0] as usize) as *const u64),
                 core::ptr::read_unaligned(base_ptr.add(off0[1] as usize) as *const u64),
@@ -356,7 +363,12 @@ unsafe fn gather_bilinear_u32<S: Simd>(
             let (p00, p10) = q0_lo.deinterleave(q0_hi);
 
             let mut off1 = [0i32; 8];
-            (y1_v * stride_v + xo_v).store_slice(&mut off1);
+            let off1_v = if is_pow2_stride {
+                (y1_v << stride_sh) + xo_v
+            } else {
+                y1_v * stride_v + xo_v
+            };
+            off1_v.store_slice(&mut off1);
             let b0 = [
                 core::ptr::read_unaligned(base_ptr.add(off1[0] as usize) as *const u64),
                 core::ptr::read_unaligned(base_ptr.add(off1[1] as usize) as *const u64),
@@ -376,7 +388,12 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         }
         if w == 4 {
             let mut off0 = [0i32; 4];
-            (y0_v * stride_v + xo_v).store_slice(&mut off0);
+            let off0_v = if is_pow2_stride {
+                (y0_v << stride_sh) + xo_v
+            } else {
+                y0_v * stride_v + xo_v
+            };
+            off0_v.store_slice(&mut off0);
             let a0 = [
                 core::ptr::read_unaligned(base_ptr.add(off0[0] as usize) as *const u64),
                 core::ptr::read_unaligned(base_ptr.add(off0[1] as usize) as *const u64),
@@ -390,7 +407,12 @@ unsafe fn gather_bilinear_u32<S: Simd>(
             let (p00, p10) = q0_lo.deinterleave(q0_hi);
 
             let mut off1 = [0i32; 4];
-            (y1_v * stride_v + xo_v).store_slice(&mut off1);
+            let off1_v = if is_pow2_stride {
+                (y1_v << stride_sh) + xo_v
+            } else {
+                y1_v * stride_v + xo_v
+            };
+            off1_v.store_slice(&mut off1);
             let b0 = [
                 core::ptr::read_unaligned(base_ptr.add(off1[0] as usize) as *const u64),
                 core::ptr::read_unaligned(base_ptr.add(off1[1] as usize) as *const u64),
@@ -713,10 +735,17 @@ unsafe fn sample_quad4_rgba8_unorm<
         <= i32::MAX as u64;
     let adj = (x0_v + one_i).simd_eq(x1_v).all_true();
     let (mut p00, mut p10, mut p01, mut p11) = if adj && fits_i32 {
+        let is_pow2_stride = stride.is_power_of_two();
+        let stride_sh = stride.trailing_zeros();
         let stride_v = i32x4::splat(simd, stride as i32);
         let xo_v = x0_v << 2;
         let mut off0 = [0i32; 4];
-        (y0_v * stride_v + xo_v).store_slice(&mut off0);
+        let off0_v = if is_pow2_stride {
+            (y0_v << stride_sh) + xo_v
+        } else {
+            y0_v * stride_v + xo_v
+        };
+        off0_v.store_slice(&mut off0);
         let a0 = [
             core::ptr::read_unaligned(base_ptr.add(off0[0] as usize) as *const u64),
             core::ptr::read_unaligned(base_ptr.add(off0[1] as usize) as *const u64),
@@ -730,7 +759,12 @@ unsafe fn sample_quad4_rgba8_unorm<
         let (p00, p10) = q0_lo.deinterleave(q0_hi);
 
         let mut off1 = [0i32; 4];
-        (y1_v * stride_v + xo_v).store_slice(&mut off1);
+        let off1_v = if is_pow2_stride {
+            (y1_v << stride_sh) + xo_v
+        } else {
+            y1_v * stride_v + xo_v
+        };
+        off1_v.store_slice(&mut off1);
         let b0 = [
             core::ptr::read_unaligned(base_ptr.add(off1[0] as usize) as *const u64),
             core::ptr::read_unaligned(base_ptr.add(off1[1] as usize) as *const u64),
@@ -1910,6 +1944,117 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
     }
 }
 
+/// Width-generic `fearless_simd` nearest-mipmap LOD resolver for an 8×8 wave (16 2×2 quads).
+/// Uses 4 `deinterleave` transposes to evaluate `W` quads at a time (8 quads/vec on AVX2,
+/// 4 on NEON/SSE, 16 on AVX-512) with zero branches and bit-exact IEEE-754 exponent shift.
+#[inline(always)]
+unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
+    simd: S,
+    img: &DescriptorImageBinding,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    valid_qmask: u16,
+    max_mip_idx: u32,
+) -> NearestMipFast {
+    if max_mip_idx == 0 {
+        return NearestMipFast::Uniform(0);
+    }
+    if valid_qmask.count_ones() <= 2 {
+        return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
+    }
+    let w = S::f32s::LEN;
+    let base_w_v = S::f32s::splat(simd, mip_dim(img.width, img.base_mip) as f32);
+    let base_h_v = S::f32s::splat(simd, mip_dim(img.height, img.base_mip) as f32);
+    let one_f = S::f32s::splat(simd, 1.0);
+    let one_u = S::u32s::splat(simd, 1);
+    let c126_u = S::u32s::splat(simd, 126);
+    let max_mip_i = S::i32s::splat(simd, max_mip_idx as i32);
+
+    let chunk_mask = if w >= 16 {
+        0xFFFFu16
+    } else {
+        ((1u32 << w) - 1) as u16
+    };
+    let mut vmin = S::i32s::splat(simd, i32::MAX);
+    let mut vmax = S::i32s::splat(simd, 0);
+    let mut m_buf = [0i32; 16];
+
+    let mut q_base = 0usize;
+    while q_base < 16 {
+        let mc = (valid_qmask >> q_base) & chunk_mask;
+        if mc != 0 {
+            let l_base = q_base * 4;
+            let u0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base), w));
+            let u1 =
+                S::f32s::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(l_base + w), w));
+            let u2 = S::f32s::from_slice(
+                simd,
+                core::slice::from_raw_parts(u_ptr.add(l_base + w * 2), w),
+            );
+            let u3 = S::f32s::from_slice(
+                simd,
+                core::slice::from_raw_parts(u_ptr.add(l_base + w * 3), w),
+            );
+            let (uev0, uod0) = u0.deinterleave(u1);
+            let (uev1, uod1) = u2.deinterleave(u3);
+            let (u_tl, u_bl) = uev0.deinterleave(uev1);
+            let (u_tr, _) = uod0.deinterleave(uod1);
+
+            let v0 = S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base), w));
+            let v1 =
+                S::f32s::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(l_base + w), w));
+            let v2 = S::f32s::from_slice(
+                simd,
+                core::slice::from_raw_parts(v_ptr.add(l_base + w * 2), w),
+            );
+            let v3 = S::f32s::from_slice(
+                simd,
+                core::slice::from_raw_parts(v_ptr.add(l_base + w * 3), w),
+            );
+            let (vev0, vod0) = v0.deinterleave(v1);
+            let (vev1, vod1) = v2.deinterleave(v3);
+            let (v_tl, v_bl) = vev0.deinterleave(vev1);
+            let (v_tr, _) = vod0.deinterleave(vod1);
+
+            let dudx = (u_tr - u_tl) * base_w_v;
+            let dudy = (u_bl - u_tl) * base_w_v;
+            let dvdx = (v_tr - v_tl) * base_h_v;
+            let dvdy = (v_bl - v_tl) * base_h_v;
+            let rho2_x = dudx.mul_add(dudx, dvdx * dvdx);
+            let rho2_y = dudy.mul_add(dudy, dvdy * dvdy);
+            #[cfg(target_arch = "x86_64")]
+            let rho2 = rho2_x.max(rho2_y).max(one_f);
+            #[cfg(not(target_arch = "x86_64"))]
+            let rho2 = rho2_x.max_precise(rho2_y).max_precise(one_f);
+            let bits = rho2.bitcast::<S::u32s>() - one_u;
+            let exp = (bits >> 23) - c126_u;
+            let mips = (exp >> 1).bitcast::<S::i32s>().min(max_mip_i);
+            mips.store_slice(&mut m_buf[q_base..q_base + w]);
+            if mc == chunk_mask {
+                vmin = vmin.min(mips);
+                vmax = vmax.max(mips);
+            } else {
+                let lm = S::mask32s::from_bitmask(simd, mc as u64);
+                vmin = lm.select(vmin.min(mips), vmin);
+                vmax = lm.select(vmax.max(mips), vmax);
+            }
+        }
+        q_base += w;
+    }
+
+    let mn = vmin.reduce_min();
+    let mx = vmax.reduce_max();
+    if mn == mx {
+        NearestMipFast::Uniform(mn as u32)
+    } else {
+        let mut m0_arr = [0u8; 16];
+        for q in 0..16 {
+            m0_arr[q] = m_buf[q] as u8;
+        }
+        NearestMipFast::Divergent(m0_arr)
+    }
+}
+
 #[inline(always)]
 unsafe fn sample_mip_wave_impl<
     S: Simd,
@@ -1966,7 +2111,7 @@ unsafe fn sample_mip_wave_impl<
         } else {
             0
         };
-        match resolve_nearest_mip_fast(img, out_r, out_g, valid_qmask, max_mip_idx) {
+        match resolve_nearest_mip_fast_simd(simd, img, out_r, out_g, valid_qmask, max_mip_idx) {
             NearestMipFast::Uniform(m0) => {
                 if let Some((bp, mw, mh, st)) = wave_level_info(img, m0, 0) {
                     let pow2 = ADDR == ADDR_REPEAT && (mw & (mw - 1)) == 0 && (mh & (mh - 1)) == 0;

@@ -2412,6 +2412,55 @@ impl<'a> WaveLowerer<'a> {
         val
     }
 
+    /// Compute centroid barycentric weights `(w1, w2)` for the current strip.
+    /// Fast-paths `centroid_dx == NULL` (1× MSAA and full-coverage 4× MSAA) directly to the
+    /// strip's already-computed `(fs_persp_i_v, fs_persp_j_v)` / `(fs_b1_v, fs_b2_v)` with
+    /// zero extra divisions or triangle loads, and caches the result per strip when unconditional.
+    pub(super) fn emit_fs_centroid_bary(&mut self, no_perspective: bool) -> (Value, Value) {
+        let idx = usize::from(no_perspective);
+        if self.cf_depth == 0 && self.call_depth == 0 {
+            if let Some(cached) = self.fs_strip_centroid_bary[idx] {
+                return cached;
+            }
+        }
+        let (def_w1, def_w2) = if no_perspective {
+            (self.fs_b1_v, self.fs_b2_v)
+        } else {
+            (self.fs_persp_i_v, self.fs_persp_j_v)
+        };
+        let non_null = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::NotEqual, self.fs_centroid_dx_ptr, 0);
+        let slow_blk = self.fb.create_block();
+        let join_blk = self.fb.create_block();
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.append_block_param(join_blk, types::F32X4);
+        self.fb.ins().brif(
+            non_null,
+            slow_blk,
+            &[],
+            join_blk,
+            &[def_w1.into(), def_w2.into()],
+        );
+        self.fb.switch_to_block(slow_blk);
+        self.maybe_seal(slow_blk);
+        let dx_addr = self.fb.ins().iadd(self.fs_centroid_dx_ptr, self.strip_byte_off);
+        let dy_addr = self.fb.ins().iadd(self.fs_centroid_dy_ptr, self.strip_byte_off);
+        let dx_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dx_addr, 0);
+        let dy_v = self.fb.ins().load(types::F32X4, MemFlagsData::trusted(), dy_addr, 0);
+        let (cw1, cw2) = self.emit_fs_bary_at_delta(no_perspective, dx_v, dy_v);
+        self.fb.ins().jump(join_blk, &[cw1.into(), cw2.into()]);
+        self.fb.switch_to_block(join_blk);
+        self.maybe_seal(join_blk);
+        let p = self.fb.block_params(join_blk);
+        let res = (p[0], p[1]);
+        if self.cf_depth == 0 && self.call_depth == 0 {
+            self.fs_strip_centroid_bary[idx] = Some(res);
+        }
+        res
+    }
+
     /// Load per-lane `(dx, dy)` centroid delta relative to `(sample_pos_x, sample_pos_y)`
     /// from `ctx.centroid_dx/dy` (null-safe -> `(0.0, 0.0)`).
     pub(super) fn emit_fs_load_centroid_delta(&mut self) -> (Value, Value) {

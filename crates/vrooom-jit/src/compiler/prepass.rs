@@ -357,6 +357,11 @@ pub(super) struct WaveTexPlan {
     pub(super) levels_samples: Vec<Vec<usize>>,
     pub(super) load_alias: HashMap<usize, u32>,
     pub(super) skip_in_entry_block: HashSet<usize>,
+    /// True if any non-skipped main-loop instruction reads a perspective-correct FS input.
+    pub(super) main_needs_persp: bool,
+    /// True if any non-skipped main-loop instruction needs linear barycentrics (`nopersp`,
+    /// `centroid` slow path, `InterpolateAt*`, or dynamic FS input).
+    pub(super) main_needs_linear_bary: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3006,6 +3011,73 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         }
     }
 
+    // Determine whether the remaining (non-skipped) main-loop body still needs perspective
+    // or linear barycentrics so the main strip loop can reuse prepass `(persp_i, persp_j)`
+    // or skip barycentric setup entirely.
+    let mut main_conservative = false;
+    for (bi, blk) in func.blocks.iter().enumerate() {
+        for (ii, inst) in blk.instructions.iter().enumerate() {
+            if bi == 0 && (plan.skip_in_entry_block.contains(&ii) || sample_by_inst.contains_key(&ii)) {
+                continue;
+            }
+            if inst.op == Op::FunctionCall {
+                main_conservative = true;
+                break;
+            }
+            if inst.op == Op::ExtInst
+                && inst.operands.len() >= 4
+                && Some(inst.operands[2]) == spv.glsl_std_450_id
+                && matches!(
+                    GlslStd450Op::from_u32(inst.operands[3]),
+                    Some(
+                        GlslStd450Op::InterpolateAtCentroid
+                            | GlslStd450Op::InterpolateAtSample
+                            | GlslStd450Op::InterpolateAtOffset
+                    )
+                )
+            {
+                main_conservative = true;
+                break;
+            }
+        }
+        if main_conservative {
+            break;
+        }
+    }
+    if main_conservative {
+        plan.main_needs_persp = true;
+        plan.main_needs_linear_bary = true;
+    } else {
+        let mut main_info = FsStaticInfo::default();
+        let mut dummy_slots = HashMap::new();
+        for gv in spv.global_vars.values() {
+            if gv.storage_class != StorageClass::Input || !live_ids.contains(&gv.id) {
+                continue;
+            }
+            if let Some(bi) = gv.decorations.builtin {
+                if matches!(bi, BuiltIn::ClipDistance | BuiltIn::CullDistance) {
+                    main_info.uses_smooth_varyings = true;
+                }
+                continue;
+            }
+            if gv.decorations.centroid {
+                main_info.uses_centroid_interp = true;
+            }
+            collect_fs_input_slots(
+                spv,
+                gv.pointee_ty,
+                0,
+                gv.decorations.flat,
+                gv.decorations.no_perspective,
+                &mut main_info,
+                &mut dummy_slots,
+            );
+        }
+        plan.main_needs_persp = main_info.uses_smooth_varyings;
+        plan.main_needs_linear_bary =
+            main_info.uses_nopersp_varyings || main_info.uses_centroid_interp;
+    }
+
     plan
 }
 
@@ -3364,7 +3436,6 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         && !info.writes_sample_mask
         && !info.writes_stencil_ref
         && !info.uses_sample_interp
-        && !info.uses_centroid_interp
         && !info.uses_interp_at;
 
     // Verify if `gl_SampleID` is consumed EXCLUSIVELY as the `Sample` operand of `OpImageRead`

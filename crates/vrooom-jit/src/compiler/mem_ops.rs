@@ -558,8 +558,11 @@ impl<'a> WaveLowerer<'a> {
                 let mut leaves = Vec::new();
                 collect_stage_io_leaf_slots(self.spv, res_ty, scalar_slot, &mut leaves);
                 let centroid_bary = if centroid && !flat {
-                    let (dx_v, dy_v) = self.emit_fs_load_centroid_delta();
-                    Some(self.emit_fs_bary_at_delta(no_perspective, dx_v, dy_v))
+                    if self.fs_variant == FsVariant::FullAffineNoDepth {
+                        None
+                    } else {
+                        Some(self.emit_fs_centroid_bary(no_perspective))
+                    }
                 } else {
                     None
                 };

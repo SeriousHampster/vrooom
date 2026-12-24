@@ -794,6 +794,8 @@ impl<'a> WaveLowerer<'a> {
         // children, which both saves 1 branch/iter AND preserves Cranelift's egraph LICM `loop_stack`!
         let is_fast_fs =
             self.stage == CompileStage::Fragment && self.fs_variant == FsVariant::FullAffineNoDepth;
+        let use_fs_ctz_loop =
+            self.stage == CompileStage::Fragment && !is_fast_fs && !self.has_barrier_coroutine;
         let bit_lanes_v = self.const_i32x4([1, 2, 4, 8]);
         let all_ones_v = self.splat_i32(-1);
         let num_strips = if is_fast_fs {
@@ -801,12 +803,53 @@ impl<'a> WaveLowerer<'a> {
         } else {
             self.fb.ins().ushr_imm_u(wave_width, 2)
         };
+        let fs_active_qmask_opt = if use_fs_ctz_loop {
+            let s1 = self.fb.ins().ushr_imm_u(exec_mask_u64, 1);
+            let a0 = self.fb.ins().bor(exec_mask_u64, s1);
+            let s2 = self.fb.ins().ushr_imm_u(a0, 2);
+            let a1 = self.fb.ins().bor(a0, s2);
+            let nib = self
+                .fb
+                .ins()
+                .band_imm_u(a1, 0x1111_1111_1111_1111u64 as i64);
+            let n1 = self.fb.ins().ushr_imm_u(nib, 3);
+            let p1 = self.fb.ins().bor(nib, n1);
+            let p1 = self
+                .fb
+                .ins()
+                .band_imm_u(p1, 0x0303_0303_0303_0303u64 as i64);
+            let n2 = self.fb.ins().ushr_imm_u(p1, 6);
+            let p2 = self.fb.ins().bor(p1, n2);
+            let p2 = self
+                .fb
+                .ins()
+                .band_imm_u(p2, 0x000F_000F_000F_000Fu64 as i64);
+            let n3 = self.fb.ins().ushr_imm_u(p2, 12);
+            let p3 = self.fb.ins().bor(p2, n3);
+            let p3 = self
+                .fb
+                .ins()
+                .band_imm_u(p3, 0x0000_00FF_0000_00FFu64 as i64);
+            let n4 = self.fb.ins().ushr_imm_u(p3, 24);
+            let p4 = self.fb.ins().bor(p3, n4);
+            let qm_raw = self.fb.ins().ireduce(types::I32, p4);
+            let qm16 = self.fb.ins().band_imm_u(qm_raw, 0xFFFF);
+            let sixteen = self.fb.ins().iconst(types::I32, 16);
+            let ns_clamped = self.fb.ins().umin(num_strips, sixteen);
+            let one32 = self.fb.ins().iconst(types::I32, 1);
+            let hi_bit = self.fb.ins().ishl(one32, ns_clamped);
+            let valid_mask = self.fb.ins().iadd_imm_u(hi_bit, -1);
+            Some(self.fb.ins().band(qm16, valid_mask))
+        } else {
+            None
+        };
         if self.stage == CompileStage::Fragment && !self.has_barrier_coroutine {
             self.emit_wave_tex_prepasses(
                 is_fast_fs,
                 wave_width,
                 num_strips,
                 exec_mask_u64,
+                fs_active_qmask_opt,
                 bit_lanes_v,
                 all_ones_v,
             )?;
@@ -815,6 +858,11 @@ impl<'a> WaveLowerer<'a> {
         self.strip_var_opt = Some(strip_var);
         let zero_i32 = self.fb.ins().iconst(types::I32, 0);
         self.fb.def_var(strip_var, zero_i32);
+        let fs_rem_var_opt = fs_active_qmask_opt.map(|qm| {
+            let rv = self.fb.declare_var(types::I32);
+            self.fb.def_var(rv, qm);
+            rv
+        });
 
         let loop_hdr = self.fb.create_block();
         let strip_next = self.fb.create_block();
@@ -832,6 +880,44 @@ impl<'a> WaveLowerer<'a> {
             let zero_km = self.splat_i32(0);
             self.fb.def_var(self.fs_killed_mask_var, zero_km);
             (strip, zero_i32, strip_u64)
+        } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, fs_rem_var_opt) {
+            let any_quads = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
+            self.fb.ins().brif(any_quads, loop_hdr, &[], exit_blk, &[]);
+            self.fb.switch_to_block(loop_hdr);
+            let rem = self.fb.use_var(rem_var);
+            let strip = self.fb.ins().ctz(rem);
+            self.fb.def_var(strip_var, strip);
+            let rem_m1 = self.fb.ins().iadd_imm_u(rem, -1);
+            let rem_next = self.fb.ins().band(rem, rem_m1);
+            self.fb.def_var(rem_var, rem_next);
+
+            let shift_amt = self.fb.ins().ishl_imm_u(strip, 2); // strip * 4
+            let shift_i64 = self.fb.ins().uextend(types::I64, shift_amt);
+            let shifted = self.fb.ins().ushr(exec_mask_u64, shift_i64);
+            let nibble = self.fb.ins().band_imm_u(shifted, 0xF);
+            let strip_u64 = self.fb.ins().uextend(types::I64, strip);
+            self.strip_byte_off = self.fb.ins().ishl_imm_u(strip_u64, 4);
+
+            let nib_i32 = self.fb.ins().ireduce(types::I32, nibble);
+            let nib_v = self.fb.ins().splat(types::I32X4, nib_i32);
+            let masked_bits = self.fb.ins().band(nib_v, bit_lanes_v);
+            let strip_mask = self.fb.ins().icmp(IntCC::Equal, masked_bits, bit_lanes_v);
+            self.fb.def_var(self.exec_mask_var, strip_mask);
+            self.fb.def_var(self.alive_mask_var, strip_mask);
+            if self.fs_static.needs_live_mask {
+                let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
+                let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
+                let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
+                let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
+                let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
+                let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
+                self.fb.def_var(self.fs_live_mask_var, live_strip_mask);
+            } else {
+                self.fb.def_var(self.fs_live_mask_var, strip_mask);
+            }
+            let zero_km = self.splat_i32(0);
+            self.fb.def_var(self.fs_killed_mask_var, zero_km);
+            (strip, shift_amt, shift_i64)
         } else {
             let has_strips = self.fb.ins().icmp_imm_u(IntCC::NotEqual, num_strips, 0);
             self.fb.ins().brif(has_strips, loop_hdr, &[], exit_blk, &[]);
@@ -948,6 +1034,122 @@ impl<'a> WaveLowerer<'a> {
             CompileStage::Geometry => {}
             CompileStage::Fragment => {
                 let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
+                if self.wave_tex_skip_main_bary {
+                    // Wave-tex prepass level 0 already computed `(persp_i, persp_j)` for every
+                    // active quad: reload from L1 stack slots if needed, and compute `ox/oy/b1/b2/z`
+                    // ONLY inside the `!fs_skip_depth` branch!
+                    if let (Some(pi_slot), Some(pj_slot)) =
+                        (self.wave_tex_saved_pi_slot, self.wave_tex_saved_pj_slot)
+                    {
+                        let mf = MemFlagsData::trusted();
+                        let pi_base = self.fb.ins().stack_addr(self.ptr_ty, pi_slot, 0);
+                        let pj_base = self.fb.ins().stack_addr(self.ptr_ty, pj_slot, 0);
+                        let pi_addr = self.fb.ins().iadd(pi_base, self.strip_byte_off);
+                        let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
+                        self.fs_persp_i_v = self.fb.ins().load(types::F32X4, mf, pi_addr, 0);
+                        self.fs_persp_j_v = self.fb.ins().load(types::F32X4, mf, pj_addr, 0);
+                    }
+                    if !is_fast_fs {
+                        let d_compute_blk = self.fb.create_block();
+                        let d_after_blk = self.fb.create_block();
+                        self.fb.ins().brif(
+                            self.fs_skip_depth,
+                            d_after_blk,
+                            &[],
+                            d_compute_blk,
+                            &[],
+                        );
+                        self.fb.switch_to_block(d_compute_blk);
+                        self.maybe_seal(d_compute_blk);
+                        let q_idx = self.fb.ins().iadd(self.fs_quad_base, strip);
+                        let q_off = self.fb.ins().ishl_imm_u(q_idx, 3);
+                        let q_off64 = self.fb.ins().uextend(types::I64, q_off);
+                        let lut_addr = self.fb.ins().iadd(self.fs_z_lut_ptr, q_off64);
+                        let ox_s = self.fb.ins().load(types::F32, ro_flags, lut_addr, 0);
+                        let oy_s = self.fb.ins().load(types::F32, ro_flags, lut_addr, 4);
+                        let ox_v = self.fb.ins().splat(types::F32X4, ox_s);
+                        let oy_v = self.fb.ins().splat(types::F32X4, oy_s);
+                        let db1_dx_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, db1_dx) as i32,
+                        );
+                        let db1_dy_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, db1_dy) as i32,
+                        );
+                        let db2_dx_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, db2_dx) as i32,
+                        );
+                        let db2_dy_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, db2_dy) as i32,
+                        );
+                        let db1_dx_v = self.fb.ins().splat(types::F32X4, db1_dx_s);
+                        let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy_s);
+                        let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx_s);
+                        let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy_s);
+                        let b1_t = self.fb.ins().fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
+                        let b1 = self.fb.ins().fma(oy_v, db1_dy_v, b1_t);
+                        let b2_t = self.fb.ins().fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
+                        let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
+                        let z0_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, z0) as i32,
+                        );
+                        let dz10_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, dz10) as i32,
+                        );
+                        let dz20_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, dz20) as i32,
+                        );
+                        let zmin_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, z_clamp_min) as i32,
+                        );
+                        let zmax_s = self.fb.ins().load(
+                            types::F32,
+                            ro_flags,
+                            self.fs_tri_ptr,
+                            offset_of!(TriangleSetup, z_clamp_max) as i32,
+                        );
+                        let z0_v = self.fb.ins().splat(types::F32X4, z0_s);
+                        let dz10_v = self.fb.ins().splat(types::F32X4, dz10_s);
+                        let dz20_v = self.fb.ins().splat(types::F32X4, dz20_s);
+                        let zmin_v = self.fb.ins().splat(types::F32X4, zmin_s);
+                        let zmax_v = self.fb.ins().splat(types::F32X4, zmax_s);
+                        let z_tmp = self.fb.ins().fma(b1, dz10_v, z0_v);
+                        let frag_z_raw = self.fb.ins().fma(b2, dz20_v, z_tmp);
+                        let frag_z_lo = self.fb.ins().fmax(frag_z_raw, zmin_v);
+                        let frag_z = self.fb.ins().fmin(frag_z_lo, zmax_v);
+                        let d_addr =
+                            self.fb.ins().iadd(self.fs_out_depth_ptr, self.strip_byte_off);
+                        self.fb
+                            .ins()
+                            .store(MemFlagsData::trusted(), frag_z, d_addr, 0);
+                        self.fb.ins().jump(d_after_blk, &[]);
+                        self.fb.switch_to_block(d_after_blk);
+                        self.maybe_seal(d_after_blk);
+                    }
+                } else {
                 let q_idx = if is_fast_fs {
                     strip
                 } else {
@@ -1222,6 +1424,7 @@ impl<'a> WaveLowerer<'a> {
                         }
                     }
                 }
+                }
             }
         }
 
@@ -1299,6 +1502,7 @@ impl<'a> WaveLowerer<'a> {
         self.resources.clear();
         self.ssa_vars.clear();
         self.fs_strip_varying_cache.clear();
+        self.fs_strip_centroid_bary = [None, None];
         self.sincos_cache.clear();
         self.cf_depth = 0;
         self.any_lane_killed_or_returned = false;
@@ -1614,16 +1818,24 @@ impl<'a> WaveLowerer<'a> {
 
         self.fb.switch_to_block(strip_next);
         self.maybe_seal(strip_next);
-        let cur_strip = self.fb.use_var(strip_var);
-        let next_strip = self.fb.ins().iadd_imm_u(cur_strip, 1);
-        self.fb.def_var(strip_var, next_strip);
-        let more_strips = self
-            .fb
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, next_strip, num_strips);
-        self.fb
-            .ins()
-            .brif(more_strips, loop_hdr, &[], exit_blk, &[]);
+        if let Some(rem_var) = fs_rem_var_opt {
+            let rem_cur = self.fb.use_var(rem_var);
+            let more_strips = self.fb.ins().icmp_imm_u(IntCC::NotEqual, rem_cur, 0);
+            self.fb
+                .ins()
+                .brif(more_strips, loop_hdr, &[], exit_blk, &[]);
+        } else {
+            let cur_strip = self.fb.use_var(strip_var);
+            let next_strip = self.fb.ins().iadd_imm_u(cur_strip, 1);
+            self.fb.def_var(strip_var, next_strip);
+            let more_strips = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, next_strip, num_strips);
+            self.fb
+                .ins()
+                .brif(more_strips, loop_hdr, &[], exit_blk, &[]);
+        }
         self.maybe_seal(loop_hdr);
 
         self.fb.switch_to_block(exit_blk);
@@ -1858,6 +2070,7 @@ impl<'a> WaveLowerer<'a> {
         wave_width: Value,
         num_strips: Value,
         exec_mask_u64: Value,
+        fs_active_qmask_opt: Option<Value>,
         bit_lanes_v: Value,
         all_ones_v: Value,
     ) -> Result<(), CompileError> {
@@ -1884,19 +2097,55 @@ impl<'a> WaveLowerer<'a> {
             inst_to_sample.insert(s.inst_idx, i);
         }
 
+        // Can the main strip loop skip recomputing `(b1, b2, persp_i, persp_j)`?
+        let can_skip_main_bary = !self.fs_static.uses_pixel_xy()
+            && !plan.main_needs_linear_bary
+            && if is_fast_fs {
+                !plan.main_needs_persp
+            } else {
+                !plan.main_needs_persp || self.fs_static.uses_smooth_varyings
+            };
+        let mut save_persp_slots: Option<(StackSlot, StackSlot)> = None;
+        if can_skip_main_bary {
+            self.wave_tex_skip_main_bary = true;
+            if !is_fast_fs && plan.main_needs_persp {
+                let pi_slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    256,
+                    4,
+                ));
+                let pj_slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    256,
+                    4,
+                ));
+                self.wave_tex_saved_pi_slot = Some(pi_slot);
+                self.wave_tex_saved_pj_slot = Some(pj_slot);
+                save_persp_slots = Some((pi_slot, pj_slot));
+            }
+        }
+
         self.wave_tex_entry_label = entry_blk.label_id;
         self.wave_tex_skip_entry = plan.skip_in_entry_block.clone();
         let active_qmask_var = self.fb.declare_var(types::I32);
-        let init_qmask = self
-            .fb
-            .ins()
-            .iconst(types::I32, if is_fast_fs { 0xFFFF } else { 0 });
+        let init_qmask = if is_fast_fs {
+            self.fb.ins().iconst(types::I32, 0xFFFF)
+        } else if let Some(qm) = fs_active_qmask_opt {
+            qm
+        } else {
+            self.fb.ins().iconst(types::I32, 0)
+        };
         self.fb.def_var(active_qmask_var, init_qmask);
 
         for lvl in 0..plan.levels_insts.len() {
             let strip_var = self.fb.declare_var(types::I32);
             let zero_i32 = self.fb.ins().iconst(types::I32, 0);
             self.fb.def_var(strip_var, zero_i32);
+            let rem_var_opt = fs_active_qmask_opt.map(|qm| {
+                let rv = self.fb.declare_var(types::I32);
+                self.fb.def_var(rv, qm);
+                rv
+            });
             let loop_hdr = self.fb.create_block();
             let strip_next = self.fb.create_block();
             let after_loop = self.fb.create_block();
@@ -1908,6 +2157,29 @@ impl<'a> WaveLowerer<'a> {
                 let su64 = self.fb.ins().uextend(types::I64, s);
                 self.strip_byte_off = self.fb.ins().ishl_imm_u(su64, 4);
                 self.fb.def_var(self.exec_mask_var, all_ones_v);
+                self.fb.def_var(self.alive_mask_var, all_ones_v);
+                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                s
+            } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, rem_var_opt) {
+                let any = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
+                self.fb.ins().brif(any, loop_hdr, &[], after_loop, &[]);
+                self.fb.switch_to_block(loop_hdr);
+                let rem = self.fb.use_var(rem_var);
+                let s = self.fb.ins().ctz(rem);
+                let rem_m1 = self.fb.ins().iadd_imm_u(rem, -1);
+                let rem_next = self.fb.ins().band(rem, rem_m1);
+                self.fb.def_var(rem_var, rem_next);
+                let shift_amt = self.fb.ins().ishl_imm_u(s, 2);
+                let shift_i64 = self.fb.ins().uextend(types::I64, shift_amt);
+                let shifted = self.fb.ins().ushr(exec_mask_u64, shift_i64);
+                let nibble = self.fb.ins().band_imm_u(shifted, 0xF);
+                let su64 = self.fb.ins().uextend(types::I64, s);
+                self.strip_byte_off = self.fb.ins().ishl_imm_u(su64, 4);
+                let nib_i32 = self.fb.ins().ireduce(types::I32, nibble);
+                let nib_v = self.fb.ins().splat(types::I32X4, nib_i32);
+                let masked = self.fb.ins().band(nib_v, bit_lanes_v);
+                let exec_v = self.fb.ins().icmp(IntCC::Equal, masked, bit_lanes_v);
+                self.fb.def_var(self.exec_mask_var, exec_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
                 self.fb.def_var(self.fs_live_mask_var, all_ones_v);
                 s
@@ -1950,10 +2222,22 @@ impl<'a> WaveLowerer<'a> {
             };
 
             self.emit_fs_prepass_quad_coords(strip, is_fast_fs);
+            if lvl == 0 {
+                if let Some((pi_slot, pj_slot)) = save_persp_slots {
+                    let mf = MemFlagsData::trusted();
+                    let pi_base = self.fb.ins().stack_addr(self.ptr_ty, pi_slot, 0);
+                    let pj_base = self.fb.ins().stack_addr(self.ptr_ty, pj_slot, 0);
+                    let pi_addr = self.fb.ins().iadd(pi_base, self.strip_byte_off);
+                    let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
+                    self.fb.ins().store(mf, self.fs_persp_i_v, pi_addr, 0);
+                    self.fb.ins().store(mf, self.fs_persp_j_v, pj_addr, 0);
+                }
+            }
             self.ptrs.clear();
             self.resources.clear();
             self.ssa_vars.clear();
             self.fs_strip_varying_cache.clear();
+            self.fs_strip_centroid_bary = [None, None];
             self.sincos_cache.clear();
             self.cf_depth = 0;
 
@@ -1976,11 +2260,17 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().jump(strip_next, &[]);
             self.fb.switch_to_block(strip_next);
             self.maybe_seal(strip_next);
-            let cur_s = self.fb.use_var(strip_var);
-            let next_s = self.fb.ins().iadd_imm_u(cur_s, 1);
-            self.fb.def_var(strip_var, next_s);
-            let more = self.fb.ins().icmp(IntCC::UnsignedLessThan, next_s, num_strips);
-            self.fb.ins().brif(more, loop_hdr, &[], after_loop, &[]);
+            if let Some(rem_var) = rem_var_opt {
+                let rem_cur = self.fb.use_var(rem_var);
+                let more = self.fb.ins().icmp_imm_u(IntCC::NotEqual, rem_cur, 0);
+                self.fb.ins().brif(more, loop_hdr, &[], after_loop, &[]);
+            } else {
+                let cur_s = self.fb.use_var(strip_var);
+                let next_s = self.fb.ins().iadd_imm_u(cur_s, 1);
+                self.fb.def_var(strip_var, next_s);
+                let more = self.fb.ins().icmp(IntCC::UnsignedLessThan, next_s, num_strips);
+                self.fb.ins().brif(more, loop_hdr, &[], after_loop, &[]);
+            }
             self.maybe_seal(loop_hdr);
 
             self.fb.switch_to_block(after_loop);

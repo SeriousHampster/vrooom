@@ -1966,18 +1966,37 @@ impl GraphicsArena {
         let mut c_dx_buf = [0.0f32; 64];
         let mut c_dy_buf = [0.0f32; 64];
         let (c_dx_ptr, c_dy_ptr) = if fs_uses_centroid {
-            for lane in 0..ww {
-                let tlane = base_lane + lane;
-                let cov = if ((pre_live_mask >> lane) & 1) != 0 && tlane < 64 {
-                    sample_cov[tlane] & 0xF
+            let full_std_interior = !state.sample_locations_custom
+                && wave_interior_quads == 0xFFFF
+                && pre_live_mask == u64::MAX
+                && base_lane == 0
+                && ww == 64;
+            if full_std_interior {
+                (core::ptr::null(), core::ptr::null())
+            } else {
+                let mut any_nonzero = false;
+                for lane in 0..ww {
+                    let tlane = base_lane + lane;
+                    let cov = if ((pre_live_mask >> lane) & 1) != 0 && tlane < 64 {
+                        sample_cov[tlane] & 0xF
+                    } else {
+                        0
+                    };
+                    let (cx, cy) = state.sample_locations.centroid_offset_f32(cov);
+                    let dx = cx - 0.5;
+                    let dy = cy - 0.5;
+                    c_dx_buf[lane] = dx;
+                    c_dy_buf[lane] = dy;
+                    if dx != 0.0 || dy != 0.0 {
+                        any_nonzero = true;
+                    }
+                }
+                if any_nonzero {
+                    (c_dx_buf.as_ptr(), c_dy_buf.as_ptr())
                 } else {
-                    0
-                };
-                let (cx, cy) = state.sample_locations.centroid_offset_f32(cov);
-                c_dx_buf[lane] = cx - 0.5;
-                c_dy_buf[lane] = cy - 0.5;
+                    (core::ptr::null(), core::ptr::null())
+                }
             }
-            (c_dx_buf.as_ptr(), c_dy_buf.as_ptr())
         } else {
             (core::ptr::null(), core::ptr::null())
         };
@@ -2031,6 +2050,7 @@ impl GraphicsArena {
                         && quad_base == 0
                         && w_exec_eff == u64::MAX
                         && !fs_writes_depth
+                        && c_dx_ptr.is_null()
                         && tri.q1 == tri.q0
                         && tri.q2 == tri.q0
                         && tri.q0.abs() >= 1e-20

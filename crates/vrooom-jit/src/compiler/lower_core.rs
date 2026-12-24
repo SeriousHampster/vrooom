@@ -476,6 +476,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) fs_hoisted_all_linear: bool,
     pub(super) fs_hoisted_varyings: HashMap<usize, HoistedVarying>,
     pub(super) fs_strip_varying_cache: HashMap<(usize, bool, bool), Value>,
+    pub(super) fs_strip_centroid_bary: [Option<(Value, Value)>; 2],
     // Per-quad computed values
     pub(super) fs_ox_v: Value,
     pub(super) fs_oy_v: Value,
@@ -519,6 +520,9 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) wave_tex_ready: HashMap<u32, WaveTexSlotInfo>,
     pub(super) wave_tex_skip_entry: HashSet<usize>,
     pub(super) wave_tex_entry_label: u32,
+    pub(super) wave_tex_saved_pi_slot: Option<StackSlot>,
+    pub(super) wave_tex_saved_pj_slot: Option<StackSlot>,
+    pub(super) wave_tex_skip_main_bary: bool,
 
     // SSA / local / pointer / descriptor resource tables & inlined call stack
     pub(super) ssa_vars: HashMap<u32, Vec<Variable>>,
@@ -757,6 +761,7 @@ impl<'a> WaveLowerer<'a> {
             fs_hoisted_all_linear: false,
             fs_hoisted_varyings: HashMap::new(),
             fs_strip_varying_cache: HashMap::new(),
+            fs_strip_centroid_bary: [None, None],
             fs_ox_v: dummy,
             fs_oy_v: dummy,
             fs_px_v: dummy,
@@ -793,6 +798,9 @@ impl<'a> WaveLowerer<'a> {
             wave_tex_ready: HashMap::new(),
             wave_tex_skip_entry: HashSet::new(),
             wave_tex_entry_label: 0,
+            wave_tex_saved_pi_slot: None,
+            wave_tex_saved_pj_slot: None,
+            wave_tex_skip_main_bary: false,
             ssa_vars: HashMap::new(),
             ssa_types: HashMap::new(),
             exact_f16_ssa: HashSet::new(),

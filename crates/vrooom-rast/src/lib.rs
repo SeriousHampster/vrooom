@@ -317,8 +317,8 @@ pub use edges::{
 };
 pub use setup::{
     clip_outcode, clip_outcode_opts, compute_depth_bias_offset, precheck_triangle,
-    precheck_triangle_from_wave, pretransform_wave_soa, ClipVertex, PrecheckedTri,
-    PretransformedWave, RasterOptions, TriangleSetup, TriangleSetupPool,
+    precheck_triangle_from_wave, precheck_triangle_pretransformed, pretransform_wave_soa,
+    ClipVertex, PrecheckedTri, PretransformedWave, RasterOptions, TriangleSetup, TriangleSetupPool,
 };
 pub use wave_interp::{eval_wave_persp_varyings, WaveVaryingDst};
 

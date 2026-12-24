@@ -96,11 +96,10 @@ use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{
     clip_and_expand_line_vulkan_mode, clip_outcode_opts, clip_triangle_vulkan_guard_band,
     compute_depth_bias_offset, evaluate_supertile_conservative, expand_point_vulkan,
-    precheck_triangle,
-    precheck_triangle_from_wave, pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts,
-    FrontFace, PixelRect, PretransformedWave, RasterOptions, SampleLocations, SuperTileCover,
-    Viewport, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS,
-    Z_ORDER_QUAD_OFFSETS,
+    precheck_triangle, precheck_triangle_from_wave, precheck_triangle_pretransformed,
+    pretransform_wave_soa, ClipVertex, CullMode, ExpandedQuadVerts, Fixed24_8, FrontFace,
+    PixelRect, PretransformedWave, RasterOptions, SampleLocations, SuperTileCover, Viewport,
+    CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS,
 };
 use vrooom_sched::{
     box_zeroed_array, morton_st_idx, morton_tile_idx, BinTriRef, BoundedRing, CachePadded,

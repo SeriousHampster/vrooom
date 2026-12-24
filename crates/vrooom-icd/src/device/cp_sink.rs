@@ -146,8 +146,18 @@ impl CpShared {
 pub(super) const VERT_CACHE_CAP: usize = 2048;
 pub(super) const VERT_CACHE_MASK: usize = VERT_CACHE_CAP - 1;
 
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CachedScreenVert {
+    pub(super) fx: Fixed24_8,
+    pub(super) fy: Fixed24_8,
+    pub(super) z: f32,
+    pub(super) q: f32,
+}
+
 pub(super) struct PostTransformCache {
     pub(super) pos: Box<[[f32; 4]; VERT_CACHE_CAP]>,
+    pub(super) screen: Box<[CachedScreenVert; VERT_CACHE_CAP]>,
     pub(super) outcode: Box<[u8; VERT_CACHE_CAP]>,
     pub(super) varyings: Box<[[f32; MAX_VARYING_SCALARS]; VERT_CACHE_CAP]>,
     pub(super) tag_vidx: Box<[i32; VERT_CACHE_CAP]>,
@@ -163,6 +173,18 @@ impl PostTransformCache {
             .into_boxed_slice()
             .try_into()
             .unwrap();
+        let screen = vec![
+            CachedScreenVert {
+                fx: Fixed24_8(0),
+                fy: Fixed24_8(0),
+                z: 0.0,
+                q: 0.0,
+            };
+            VERT_CACHE_CAP
+        ]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
         let outcode = vec![0u8; VERT_CACHE_CAP]
             .into_boxed_slice()
             .try_into()
@@ -185,6 +207,7 @@ impl PostTransformCache {
             .unwrap();
         Self {
             pos,
+            screen,
             outcode,
             varyings,
             tag_vidx,

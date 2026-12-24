@@ -620,28 +620,28 @@ pub fn pretransform_wave_soa(
     }
 }
 
-/// Ultra-fast triangle pre-check reading pre-transformed vertices from `PretransformedWave`.
-/// Caller MUST have already verified `(pw.oc[l0] | pw.oc[l1] | pw.oc[l2]) == 0`.
-/// Rejects degenerate, backfaced, and out-of-clip-rect triangles using pure integer arithmetic
-/// on 6 `i32` loads before touching `z`, `q`, `det`, or varyings.
+/// Ultra-fast triangle pre-check directly from pre-transformed screen-space vertex fields
+/// `(fx, fy, z, q)`. Rejects degenerate, backfaced, and out-of-clip-rect triangles using pure
+/// integer arithmetic before touching `z`, `q`, `det`, or varyings.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub fn precheck_triangle_from_wave(
-    pw: &PretransformedWave,
-    l0: usize,
-    l1: usize,
-    l2: usize,
+pub fn precheck_triangle_pretransformed(
+    fx0: Fixed24_8,
+    fy0: Fixed24_8,
+    z0: f32,
+    q0: f32,
+    mut fx1: Fixed24_8,
+    mut fy1: Fixed24_8,
+    mut z1: f32,
+    mut rq1: f32,
+    mut fx2: Fixed24_8,
+    mut fy2: Fixed24_8,
+    mut z2: f32,
+    mut rq2: f32,
     clip_rect: PixelRect,
     cull_mode: CullMode,
     front_face: FrontFace,
 ) -> Option<PrecheckedTri> {
-    let fx0 = pw.fx[l0];
-    let fy0 = pw.fy[l0];
-    let mut fx1 = pw.fx[l1];
-    let mut fy1 = pw.fy[l1];
-    let mut fx2 = pw.fx[l2];
-    let mut fy2 = pw.fy[l2];
-
     let dx1 = (fx1.0 as i64) - (fx0.0 as i64);
     let dy2 = (fy2.0 as i64) - (fy0.0 as i64);
     let dy1 = (fy1.0 as i64) - (fy0.0 as i64);
@@ -707,13 +707,6 @@ pub fn precheck_triangle_from_wave(
         return None;
     }
 
-    let q0 = pw.q[l0];
-    let mut rq1 = pw.q[l1];
-    let mut rq2 = pw.q[l2];
-    let z0 = pw.z[l0];
-    let mut z1 = pw.z[l1];
-    let mut z2 = pw.z[l2];
-
     let swapped_12 = det > 0.0;
     if swapped_12 {
         core::mem::swap(&mut fx1, &mut fx2);
@@ -753,6 +746,40 @@ pub fn precheck_triangle_from_wave(
         is_front,
         swapped_12,
     })
+}
+
+/// Ultra-fast triangle pre-check reading pre-transformed vertices from `PretransformedWave`.
+/// Caller MUST have already verified `(pw.oc[l0] | pw.oc[l1] | pw.oc[l2]) == 0`.
+/// Rejects degenerate, backfaced, and out-of-clip-rect triangles using pure integer arithmetic
+/// on 6 `i32` loads before touching `z`, `q`, `det`, or varyings.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn precheck_triangle_from_wave(
+    pw: &PretransformedWave,
+    l0: usize,
+    l1: usize,
+    l2: usize,
+    clip_rect: PixelRect,
+    cull_mode: CullMode,
+    front_face: FrontFace,
+) -> Option<PrecheckedTri> {
+    precheck_triangle_pretransformed(
+        pw.fx[l0],
+        pw.fy[l0],
+        pw.z[l0],
+        pw.q[l0],
+        pw.fx[l1],
+        pw.fy[l1],
+        pw.z[l1],
+        pw.q[l1],
+        pw.fx[l2],
+        pw.fy[l2],
+        pw.z[l2],
+        pw.q[l2],
+        clip_rect,
+        cull_mode,
+        front_face,
+    )
 }
 
 impl TriangleSetup {

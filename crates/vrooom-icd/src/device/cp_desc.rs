@@ -1149,16 +1149,13 @@ impl CpTokenSink<'_> {
 
         // Keep workers fed with full CP/worker overlap instead of letting open blocks sit
         // unpublished until `end_render_pass` on low/medium-poly frames (e.g. Quake3e, Aquarium):
-        // - Wake sleeping workers early once >= 128 triangles are staged.
-        // - Keep active workers saturated whenever in-flight blocks dip below worker count
-        //   and >= 256 triangles are staged (zero fragmentation on dense microtriangle streams
-        //   where `in_flight_work` stays well above `worker_count`).
-        let low_work = self.shared.graphics_arena.in_flight_work_relaxed()
-            < (self.shared.scheduler.worker_count() as u64);
-        if low_work
-            && ((self.state.cp_staged_tris >= 128
-                && self.shared.scheduler.has_sleeping_workers_relaxed())
-                || self.state.cp_staged_tris >= 256)
+        // check `cp_staged_tris >= 128` FIRST so we avoid reading the worker-mutated
+        // `in_flight_work` cache line on every single triangle.
+        if self.state.cp_staged_tris >= 128
+            && self.shared.graphics_arena.in_flight_work_relaxed()
+                < (self.shared.scheduler.worker_count() as u64)
+            && (self.state.cp_staged_tris >= 256
+                || self.shared.scheduler.has_sleeping_workers_relaxed())
         {
             if let Some(t0) = t_bin {
                 crate::stats::STATS

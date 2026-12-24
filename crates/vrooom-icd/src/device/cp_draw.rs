@@ -1975,20 +1975,36 @@ impl CpTokenSink<'_> {
                         unsafe {
                             (pipe.vs.entry_fn)(&mut vs_ctx);
                         }
-                        let depth_clamp = pipe.depth_clamp_enable;
+                        pretransform_wave_soa(
+                            &self.state.vs_scratch.out_pos.0,
+                            miss_count,
+                            &viewport,
+                            pipe.depth_clamp_enable,
+                            neg1_to_1,
+                            &mut self.state.vs_scratch.pre_wave,
+                        );
                         let out_pos = &self.state.vs_scratch.out_pos.0;
                         let out_attrs = &self.state.vs_scratch.out_attrs.0;
+                        let pw = &self.state.vs_scratch.pre_wave;
                         let vc = &mut self.state.vs_scratch.vert_cache;
                         for l in 0..miss_count {
                             let s = miss_slots[l] as usize;
-                            let p = [
+                            let oc = pw.oc[l];
+                            vc.outcode[s] = oc;
+                            if oc == 0 {
+                                vc.screen[s] = CachedScreenVert {
+                                    fx: pw.fx[l],
+                                    fy: pw.fy[l],
+                                    z: pw.z[l],
+                                    q: pw.q[l],
+                                };
+                            }
+                            vc.pos[s] = [
                                 out_pos[l],
                                 out_pos[64 + l],
                                 out_pos[128 + l],
                                 out_pos[192 + l],
                             ];
-                            vc.pos[s] = p;
-                            vc.outcode[s] = clip_outcode_opts(p, depth_clamp, neg1_to_1);
                             let dst_v = &mut vc.varyings[s];
                             for c in 0..active_varyings {
                                 dst_v[c] = out_attrs[c * 64 + l];
@@ -2026,16 +2042,9 @@ impl CpTokenSink<'_> {
                     for ti in 0..chunk_tri_count {
                         let (s0_u, s1_u, s2_u) = chunk_tris[ti];
                         let (s0, s1, s2) = (s0_u as usize, s1_u as usize, s2_u as usize);
-                        let (oc0, oc1, oc2, p0, p1, p2) = {
+                        let (oc0, oc1, oc2) = {
                             let vc = &self.state.vs_scratch.vert_cache;
-                            (
-                                vc.outcode[s0],
-                                vc.outcode[s1],
-                                vc.outcode[s2],
-                                vc.pos[s0],
-                                vc.pos[s1],
-                                vc.pos[s2],
-                            )
+                            (vc.outcode[s0], vc.outcode[s1], vc.outcode[s2])
                         };
                         let cur_prim_id = prim_id;
                         prim_id = prim_id.wrapping_add(1);
@@ -2058,17 +2067,32 @@ impl CpTokenSink<'_> {
                             viewport_index: 0,
                         };
 
-                        // 2. Unclipped fast path: position-only backface cull + bbox BEFORE alloc_tri_slot or varying reads!
+                        // 2. Unclipped fast path: read AVX2 pre-transformed `(fx, fy, z, q)` from
+                        // 16B AoS `vert_cache.screen` — zero scalar `1/w` divisions or viewport math!
                         if (oc0 | oc1 | oc2) == 0 {
-                            let Some(pre) = precheck_triangle(
-                                p0,
-                                p1,
-                                p2,
-                                &viewport,
-                                clip_rect,
-                                cull_mode,
-                                front_face,
-                            ) else {
+                            let Some(pre) = ({
+                                let vc = &self.state.vs_scratch.vert_cache;
+                                let v0 = vc.screen[s0];
+                                let v1 = vc.screen[s1];
+                                let v2 = vc.screen[s2];
+                                precheck_triangle_pretransformed(
+                                    v0.fx,
+                                    v0.fy,
+                                    v0.z,
+                                    v0.q,
+                                    v1.fx,
+                                    v1.fy,
+                                    v1.z,
+                                    v1.q,
+                                    v2.fx,
+                                    v2.fy,
+                                    v2.z,
+                                    v2.q,
+                                    clip_rect,
+                                    cull_mode,
+                                    front_face,
+                                )
+                            }) else {
                                 n_cull_empty += 1;
                                 continue;
                             };
@@ -2095,29 +2119,28 @@ impl CpTokenSink<'_> {
                             continue;
                         }
 
-                        // 3. Triangle straddles a frustum plane (~1% of tris): build ClipVertex & clip.
-                        let mut cv0_val = ClipVertex::default();
-                        let mut cv1_val = ClipVertex::default();
-                        let mut cv2_val = ClipVertex::default();
+                        // 3. Triangle straddles a frustum plane (~1% of tris): reuse thread-local
+                        // `ring_verts` scratch (avoids 1.5 KiB `ClipVertex::default()` stack zeroing).
+                        let ring_v = unsafe { &mut (*cp_clip_ptr).ring_verts };
                         {
                             let vc = &self.state.vs_scratch.vert_cache;
-                            cv0_val.pos = p0;
-                            cv1_val.pos = p1;
-                            cv2_val.pos = p2;
-                            cv0_val.point_size = 1.0;
-                            cv1_val.point_size = 1.0;
-                            cv2_val.point_size = 1.0;
-                            cv0_val.varyings[..active_varyings]
+                            ring_v[0].pos = vc.pos[s0];
+                            ring_v[1].pos = vc.pos[s1];
+                            ring_v[2].pos = vc.pos[s2];
+                            ring_v[0].point_size = 1.0;
+                            ring_v[1].point_size = 1.0;
+                            ring_v[2].point_size = 1.0;
+                            ring_v[0].varyings[..active_varyings]
                                 .copy_from_slice(&vc.varyings[s0][..active_varyings]);
-                            cv1_val.varyings[..active_varyings]
+                            ring_v[1].varyings[..active_varyings]
                                 .copy_from_slice(&vc.varyings[s1][..active_varyings]);
-                            cv2_val.varyings[..active_varyings]
+                            ring_v[2].varyings[..active_varyings]
                                 .copy_from_slice(&vc.varyings[s2][..active_varyings]);
                         }
                         let poly_n = clip_triangle_vulkan_guard_band(
-                            &cv0_val,
-                            &cv1_val,
-                            &cv2_val,
+                            &ring_v[0],
+                            &ring_v[1],
+                            &ring_v[2],
                             active_varyings,
                             pipe.depth_clamp_enable,
                             neg1_to_1,

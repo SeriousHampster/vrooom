@@ -1182,10 +1182,73 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
     let const_bias = samp.mip_lod_bias + if is_uniform_off { lod_offset } else { 0.0 };
     let var_bias = has_bias && !is_uniform_off;
 
-    for q in 0..n_quads {
-        if (valid_qmask & (1u16 << q)) == 0 {
-            continue;
+    // Fast path for standard nearest-mipmap filtering (GL_LINEAR_MIPMAP_NEAREST /
+    // GL_NEAREST_MIPMAP_NEAREST) with matching mag/min filter and zero bias/clamping:
+    // uses exact IEEE-754 exponent shift instead of fast_log2_f32 + fast_ceil_i32
+    // and iterates only active quads via trailing_zeros().
+    if !mip_lin
+        && mag_lin == min_lin
+        && !var_bias
+        && const_bias == 0.0
+        && samp_min_lod <= 0.0
+        && samp_max_lod >= max_mip_f
+    {
+        let mut m0_arr = [0u32; 16];
+        let mut uniform = true;
+        let mut u_m0 = 0u32;
+        let mut first_q = true;
+        let mut rem = valid_qmask;
+        while rem != 0 {
+            let q = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let b = q * 4;
+            let u0 = *u_ptr.add(b);
+            let u1 = *u_ptr.add(b + 1);
+            let u2 = *u_ptr.add(b + 2);
+            let v0 = *v_ptr.add(b);
+            let v1 = *v_ptr.add(b + 1);
+            let v2 = *v_ptr.add(b + 2);
+            let dudx = (u1 - u0) * base_w;
+            let dvdx = (v1 - v0) * base_h;
+            let dudy = (u2 - u0) * base_w;
+            let dvdy = (v2 - v0) * base_h;
+            let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
+            let m = if !(rho_sq > 0.5) {
+                0u32
+            } else {
+                let bits = rho_sq.to_bits().wrapping_sub(1);
+                let exp = ((bits >> 23) as i32) - 126;
+                ((exp >> 1).max(0) as u32).min(max_mip_idx)
+            };
+            m0_arr[q] = m;
+            if first_q {
+                u_m0 = m;
+                first_q = false;
+            } else if m != u_m0 {
+                uniform = false;
+            }
         }
+        return Ok(if first_q {
+            None
+        } else {
+            Some(WaveLodPlan {
+                m0: m0_arr,
+                m1: m0_arr,
+                frac: [0.0; 16],
+                lin: [mag_lin; 16],
+                uniform,
+                any_blend: false,
+                u_m0,
+                u_m1: u_m0,
+                u_lin: mag_lin,
+            })
+        });
+    }
+
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
         let b = q * 4;
         let extra_b = if var_bias {
             let e0 = *extra_ptr.add(b);

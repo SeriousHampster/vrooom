@@ -286,6 +286,76 @@ unsafe fn gather_bilinear_u32<S: Simd>(
         <= i32::MAX as u64;
     let adj = (x0_v + S::i32s::splat(simd, 1)).simd_eq(x1_v).all_true();
     if adj {
+        if w == 8 && fits_i32 {
+            let stride_v = S::i32s::splat(simd, stride as i32);
+            let xo_v = x0_v << 2;
+            let mut off0 = [0i32; 8];
+            let mut off1 = [0i32; 8];
+            (y0_v * stride_v + xo_v).store_slice(&mut off0);
+            (y1_v * stride_v + xo_v).store_slice(&mut off1);
+            let a0 = [
+                core::ptr::read_unaligned(base_ptr.add(off0[0] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[1] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[2] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[3] as usize) as *const u64),
+            ];
+            let a1 = [
+                core::ptr::read_unaligned(base_ptr.add(off0[4] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[5] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[6] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[7] as usize) as *const u64),
+            ];
+            let b0 = [
+                core::ptr::read_unaligned(base_ptr.add(off1[0] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[1] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[2] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[3] as usize) as *const u64),
+            ];
+            let b1 = [
+                core::ptr::read_unaligned(base_ptr.add(off1[4] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[5] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[6] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[7] as usize) as *const u64),
+            ];
+            let q0_lo = S::u64s::from_slice(simd, &a0).bitcast::<S::u32s>();
+            let q0_hi = S::u64s::from_slice(simd, &a1).bitcast::<S::u32s>();
+            let q1_lo = S::u64s::from_slice(simd, &b0).bitcast::<S::u32s>();
+            let q1_hi = S::u64s::from_slice(simd, &b1).bitcast::<S::u32s>();
+            let (p00, p10) = q0_lo.deinterleave(q0_hi);
+            let (p01, p11) = q1_lo.deinterleave(q1_hi);
+            return (p00, p10, p01, p11);
+        }
+        if w == 4 && fits_i32 {
+            let stride_v = S::i32s::splat(simd, stride as i32);
+            let xo_v = x0_v << 2;
+            let mut off0 = [0i32; 4];
+            let mut off1 = [0i32; 4];
+            (y0_v * stride_v + xo_v).store_slice(&mut off0);
+            (y1_v * stride_v + xo_v).store_slice(&mut off1);
+            let a0 = [
+                core::ptr::read_unaligned(base_ptr.add(off0[0] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[1] as usize) as *const u64),
+            ];
+            let a1 = [
+                core::ptr::read_unaligned(base_ptr.add(off0[2] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off0[3] as usize) as *const u64),
+            ];
+            let b0 = [
+                core::ptr::read_unaligned(base_ptr.add(off1[0] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[1] as usize) as *const u64),
+            ];
+            let b1 = [
+                core::ptr::read_unaligned(base_ptr.add(off1[2] as usize) as *const u64),
+                core::ptr::read_unaligned(base_ptr.add(off1[3] as usize) as *const u64),
+            ];
+            let q0_lo = S::u64s::from_slice(simd, &a0).bitcast::<S::u32s>();
+            let q0_hi = S::u64s::from_slice(simd, &a1).bitcast::<S::u32s>();
+            let q1_lo = S::u64s::from_slice(simd, &b0).bitcast::<S::u32s>();
+            let q1_hi = S::u64s::from_slice(simd, &b1).bitcast::<S::u32s>();
+            let (p00, p10) = q0_lo.deinterleave(q0_hi);
+            let (p01, p11) = q1_lo.deinterleave(q1_hi);
+            return (p00, p10, p01, p11);
+        }
         let mut q0 = [0u64; 16];
         let mut q1 = [0u64; 16];
         if fits_i32 {
@@ -444,8 +514,355 @@ fn unpack_a2b10g10r10_raw<S: Simd>(simd: S, pv: S::u32s) -> [S::f32s; 4] {
 // Unified WaveTexelFormat Trait (All 14 Fast-Path Texture Formats)
 // ============================================================================
 
+/// Channel-by-channel exact f32 bilinear filter for RGBA8/BGRA8 UNORM:
+/// keeps peak live vector registers low (eliminating AVX2 register spills vs unpacking
+/// all 16 corner channels upfront) while staying bit-exact with the scalar f32 reference.
+#[inline(always)]
+fn bilerp_rgba8_unorm_lowreg<S: Simd, const BGRA: bool>(
+    simd: S,
+    p00: S::u32s,
+    p10: S::u32s,
+    p01: S::u32s,
+    p11: S::u32s,
+    fx: S::f32s,
+    fy: S::f32s,
+) -> [S::f32s; 4] {
+    let ff = S::u32s::splat(simd, 0xFF);
+    let inv = S::f32s::splat(simd, 1.0 / 255.0);
+
+    #[inline(always)]
+    fn ch<S: Simd, const SHIFT: u32>(
+        p00: S::u32s,
+        p10: S::u32s,
+        p01: S::u32s,
+        p11: S::u32s,
+        ff: S::u32s,
+        fx: S::f32s,
+        fy: S::f32s,
+        inv: S::f32s,
+    ) -> S::f32s {
+        let ex = |p: S::u32s| -> S::f32s {
+            let b = if SHIFT == 0 {
+                p & ff
+            } else if SHIFT == 24 {
+                p >> 24
+            } else {
+                (p >> SHIFT) & ff
+            };
+            S::f32s::float_from(b.bitcast::<S::i32s>())
+        };
+        bilerp_f32::<S>(ex(p00), ex(p10), ex(p01), ex(p11), fx, fy) * inv
+    }
+
+    let c0 = ch::<S, 0>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let g = ch::<S, 8>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let c2 = ch::<S, 16>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let a = ch::<S, 24>(p00, p10, p01, p11, ff, fx, fy, inv);
+    if BGRA {
+        [c2, g, c0, a]
+    } else {
+        [c0, g, c2, a]
+    }
+}
+
+/// 4-lane (2×2 quad) RGBA8/BGRA8 UNORM fast sampler avoiding 8-wide stack bounce on single-quad
+/// partial chunks (`bits.count_ones() == 1` on AVX2 / AVX-512) and divergent mip quads.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_quad4_rgba8_unorm<
+    S: Simd,
+    const BGRA: bool,
+    const LINEAR: bool,
+    const ADDR: u8,
+    const POW2: bool,
+>(
+    simd: S,
+    base_ptr: *const u8,
+    mw: i32,
+    mh: i32,
+    stride: usize,
+    au: u32,
+    av: u32,
+    border_u32: u32,
+    uv: f32x4<S>,
+    vv: f32x4<S>,
+) -> [f32x4<S>; 4] {
+    let zero_i = i32x4::splat(simd, 0);
+    let max_w_i = i32x4::splat(simd, mw - 1);
+    let max_h_i = i32x4::splat(simd, mh - 1);
+    let mw_f = f32x4::splat(simd, mw as f32);
+    let mh_f = f32x4::splat(simd, mh as f32);
+    let pow2_w = POW2 || ((mw & (mw - 1)) == 0);
+    let pow2_h = POW2 || ((mh & (mh - 1)) == 0);
+
+    #[inline(always)]
+    fn wrap4<S: Simd, const ADDR: u8, const POW2: bool>(
+        simd: S,
+        c: i32x4<S>,
+        size: i32,
+        pow2: bool,
+        mode: u32,
+        zero_i: i32x4<S>,
+        max_i: i32x4<S>,
+    ) -> i32x4<S> {
+        if ADDR == ADDR_REPEAT && POW2 {
+            return c & max_i;
+        }
+        if ADDR == ADDR_CLAMP {
+            return c.max(zero_i).min(max_i);
+        }
+        if mode == VK_SAMPLER_ADDRESS_MODE_REPEAT && pow2 {
+            return c & max_i;
+        }
+        if mode == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE {
+            return c.max(zero_i).min(max_i);
+        }
+        let in_r = c.simd_ge(zero_i) & c.simd_le(max_i);
+        if in_r.all_true() {
+            return c;
+        }
+        let mut raw = [0i32; 4];
+        c.store_slice(&mut raw);
+        for l in 0..4 {
+            raw[l] = wrap_fast_2d(raw[l], size, pow2, mode);
+        }
+        i32x4::from_slice(simd, &raw)
+    }
+
+    if !LINEAR {
+        let ix_raw = i32x4::truncate_from((uv * mw_f).floor());
+        let iy_raw = i32x4::truncate_from((vv * mh_f).floor());
+        let (ix_v, iy_v, oob) = if ADDR == ADDR_CLAMP_BORDER {
+            let (ix_s, ox) = if au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+                (ix_raw.max(zero_i).min(max_w_i), ix_raw.simd_lt(zero_i) | ix_raw.simd_gt(max_w_i))
+            } else {
+                (wrap4::<S, ADDR_GENERAL, false>(simd, ix_raw, mw, pow2_w, au, zero_i, max_w_i), fearless_simd::mask32x4::splat(simd, false))
+            };
+            let (iy_s, oy) = if av == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+                (iy_raw.max(zero_i).min(max_h_i), iy_raw.simd_lt(zero_i) | iy_raw.simd_gt(max_h_i))
+            } else {
+                (wrap4::<S, ADDR_GENERAL, false>(simd, iy_raw, mh, pow2_h, av, zero_i, max_h_i), fearless_simd::mask32x4::splat(simd, false))
+            };
+            (ix_s, iy_s, ox | oy)
+        } else {
+            (
+                wrap4::<S, ADDR, POW2>(simd, ix_raw, mw, pow2_w, au, zero_i, max_w_i),
+                wrap4::<S, ADDR, POW2>(simd, iy_raw, mh, pow2_h, av, zero_i, max_h_i),
+                fearless_simd::mask32x4::splat(simd, false),
+            )
+        };
+        let mut ix = [0i32; 4];
+        let mut iy = [0i32; 4];
+        ix_v.store_slice(&mut ix);
+        iy_v.store_slice(&mut iy);
+        let p = [
+            core::ptr::read_unaligned(base_ptr.add((iy[0] as usize) * stride + (ix[0] as usize) * 4) as *const u32),
+            core::ptr::read_unaligned(base_ptr.add((iy[1] as usize) * stride + (ix[1] as usize) * 4) as *const u32),
+            core::ptr::read_unaligned(base_ptr.add((iy[2] as usize) * stride + (ix[2] as usize) * 4) as *const u32),
+            core::ptr::read_unaligned(base_ptr.add((iy[3] as usize) * stride + (ix[3] as usize) * 4) as *const u32),
+        ];
+        let mut pv = u32x4::from_slice(simd, &p);
+        if ADDR == ADDR_CLAMP_BORDER && oob.any_true() {
+            pv = oob.select(u32x4::splat(simd, border_u32), pv);
+        }
+        let c = unpack_rgba8_quad4::<S, BGRA, false>(simd, pv);
+        let inv = 1.0f32 / 255.0;
+        return [c[0] * inv, c[1] * inv, c[2] * inv, c[3] * inv];
+    }
+
+    let one_i = i32x4::splat(simd, 1);
+    let half = f32x4::splat(simd, 0.5);
+    let su = uv.mul_add(mw_f, -half);
+    let sv = vv.mul_add(mh_f, -half);
+    let flu = su.floor();
+    let flv = sv.floor();
+    let fx = su - flu;
+    let fy = sv - flv;
+    let x0_raw = i32x4::truncate_from(flu);
+    let y0_raw = i32x4::truncate_from(flv);
+    let x1_raw = x0_raw + one_i;
+    let y1_raw = y0_raw + one_i;
+
+    let (x0_v, x1_v, y0_v, y1_v, oob_x0, oob_x1, oob_y0, oob_y1) = if ADDR == ADDR_CLAMP_BORDER {
+        let (x0, ox0, x1, ox1) = if au == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+            (
+                x0_raw.max(zero_i).min(max_w_i),
+                x0_raw.simd_lt(zero_i) | x0_raw.simd_gt(max_w_i),
+                x1_raw.max(zero_i).min(max_w_i),
+                x1_raw.simd_lt(zero_i) | x1_raw.simd_gt(max_w_i),
+            )
+        } else {
+            let f = fearless_simd::mask32x4::splat(simd, false);
+            (
+                wrap4::<S, ADDR_GENERAL, false>(simd, x0_raw, mw, pow2_w, au, zero_i, max_w_i),
+                f,
+                wrap4::<S, ADDR_GENERAL, false>(simd, x1_raw, mw, pow2_w, au, zero_i, max_w_i),
+                f,
+            )
+        };
+        let (y0, oy0, y1, oy1) = if av == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER {
+            (
+                y0_raw.max(zero_i).min(max_h_i),
+                y0_raw.simd_lt(zero_i) | y0_raw.simd_gt(max_h_i),
+                y1_raw.max(zero_i).min(max_h_i),
+                y1_raw.simd_lt(zero_i) | y1_raw.simd_gt(max_h_i),
+            )
+        } else {
+            let f = fearless_simd::mask32x4::splat(simd, false);
+            (
+                wrap4::<S, ADDR_GENERAL, false>(simd, y0_raw, mh, pow2_h, av, zero_i, max_h_i),
+                f,
+                wrap4::<S, ADDR_GENERAL, false>(simd, y1_raw, mh, pow2_h, av, zero_i, max_h_i),
+                f,
+            )
+        };
+        (x0, x1, y0, y1, ox0, ox1, oy0, oy1)
+    } else {
+        let f = fearless_simd::mask32x4::splat(simd, false);
+        (
+            wrap4::<S, ADDR, POW2>(simd, x0_raw, mw, pow2_w, au, zero_i, max_w_i),
+            wrap4::<S, ADDR, POW2>(simd, x1_raw, mw, pow2_w, au, zero_i, max_w_i),
+            wrap4::<S, ADDR, POW2>(simd, y0_raw, mh, pow2_h, av, zero_i, max_h_i),
+            wrap4::<S, ADDR, POW2>(simd, y1_raw, mh, pow2_h, av, zero_i, max_h_i),
+            f, f, f, f,
+        )
+    };
+
+    let adj = (x0_v + one_i).simd_eq(x1_v).all_true();
+    let (mut p00, mut p10, mut p01, mut p11) = if adj {
+        let mut x0 = [0i32; 4];
+        let mut y0 = [0i32; 4];
+        let mut y1 = [0i32; 4];
+        x0_v.store_slice(&mut x0);
+        y0_v.store_slice(&mut y0);
+        y1_v.store_slice(&mut y1);
+        let a0 = [
+            core::ptr::read_unaligned(base_ptr.add((y0[0] as usize) * stride + (x0[0] as usize) * 4) as *const u64),
+            core::ptr::read_unaligned(base_ptr.add((y0[1] as usize) * stride + (x0[1] as usize) * 4) as *const u64),
+        ];
+        let a1 = [
+            core::ptr::read_unaligned(base_ptr.add((y0[2] as usize) * stride + (x0[2] as usize) * 4) as *const u64),
+            core::ptr::read_unaligned(base_ptr.add((y0[3] as usize) * stride + (x0[3] as usize) * 4) as *const u64),
+        ];
+        let b0 = [
+            core::ptr::read_unaligned(base_ptr.add((y1[0] as usize) * stride + (x0[0] as usize) * 4) as *const u64),
+            core::ptr::read_unaligned(base_ptr.add((y1[1] as usize) * stride + (x0[1] as usize) * 4) as *const u64),
+        ];
+        let b1 = [
+            core::ptr::read_unaligned(base_ptr.add((y1[2] as usize) * stride + (x0[2] as usize) * 4) as *const u64),
+            core::ptr::read_unaligned(base_ptr.add((y1[3] as usize) * stride + (x0[3] as usize) * 4) as *const u64),
+        ];
+        let q0_lo = fearless_simd::u64x2::from_slice(simd, &a0).bitcast::<u32x4<S>>();
+        let q0_hi = fearless_simd::u64x2::from_slice(simd, &a1).bitcast::<u32x4<S>>();
+        let q1_lo = fearless_simd::u64x2::from_slice(simd, &b0).bitcast::<u32x4<S>>();
+        let q1_hi = fearless_simd::u64x2::from_slice(simd, &b1).bitcast::<u32x4<S>>();
+        let (p00, p10) = q0_lo.deinterleave(q0_hi);
+        let (p01, p11) = q1_lo.deinterleave(q1_hi);
+        (p00, p10, p01, p11)
+    } else {
+        let mut x0 = [0i32; 4];
+        let mut x1 = [0i32; 4];
+        let mut y0 = [0i32; 4];
+        let mut y1 = [0i32; 4];
+        x0_v.store_slice(&mut x0);
+        x1_v.store_slice(&mut x1);
+        y0_v.store_slice(&mut y0);
+        y1_v.store_slice(&mut y1);
+        let mut v00 = [0u32; 4];
+        let mut v10 = [0u32; 4];
+        let mut v01 = [0u32; 4];
+        let mut v11 = [0u32; 4];
+        for l in 0..4 {
+            let r0 = base_ptr.add((y0[l] as usize) * stride);
+            let r1 = base_ptr.add((y1[l] as usize) * stride);
+            let xo0 = (x0[l] as usize) * 4;
+            let xo1 = (x1[l] as usize) * 4;
+            v00[l] = core::ptr::read_unaligned(r0.add(xo0) as *const u32);
+            v10[l] = core::ptr::read_unaligned(r0.add(xo1) as *const u32);
+            v01[l] = core::ptr::read_unaligned(r1.add(xo0) as *const u32);
+            v11[l] = core::ptr::read_unaligned(r1.add(xo1) as *const u32);
+        }
+        (
+            u32x4::from_slice(simd, &v00),
+            u32x4::from_slice(simd, &v10),
+            u32x4::from_slice(simd, &v01),
+            u32x4::from_slice(simd, &v11),
+        )
+    };
+    if ADDR == ADDR_CLAMP_BORDER {
+        let any_oob = (oob_x0 | oob_x1) | (oob_y0 | oob_y1);
+        if any_oob.any_true() {
+            let bv = u32x4::splat(simd, border_u32);
+            p00 = (oob_x0 | oob_y0).select(bv, p00);
+            p10 = (oob_x1 | oob_y0).select(bv, p10);
+            p01 = (oob_x0 | oob_y1).select(bv, p01);
+            p11 = (oob_x1 | oob_y1).select(bv, p11);
+        }
+    }
+
+    let ff = u32x4::splat(simd, 0xFF);
+    let inv = f32x4::splat(simd, 1.0 / 255.0);
+    #[inline(always)]
+    fn ch4<S: Simd, const SHIFT: u32>(
+        p00: u32x4<S>,
+        p10: u32x4<S>,
+        p01: u32x4<S>,
+        p11: u32x4<S>,
+        ff: u32x4<S>,
+        fx: f32x4<S>,
+        fy: f32x4<S>,
+        inv: f32x4<S>,
+    ) -> f32x4<S> {
+        let ex = |p: u32x4<S>| -> f32x4<S> {
+            let b = if SHIFT == 0 {
+                p & ff
+            } else if SHIFT == 24 {
+                p >> 24
+            } else {
+                (p >> SHIFT) & ff
+            };
+            f32x4::float_from(b.bitcast::<i32x4<S>>())
+        };
+        let c00 = ex(p00);
+        let c10 = ex(p10);
+        let c01 = ex(p01);
+        let c11 = ex(p11);
+        let top = (c10 - c00).mul_add(fx, c00);
+        let bot = (c11 - c01).mul_add(fx, c01);
+        (bot - top).mul_add(fy, top) * inv
+    }
+
+    let c0 = ch4::<S, 0>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let g = ch4::<S, 8>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let c2 = ch4::<S, 16>(p00, p10, p01, p11, ff, fx, fy, inv);
+    let a = ch4::<S, 24>(p00, p10, p01, p11, ff, fx, fy, inv);
+    if BGRA {
+        [c2, g, c0, a]
+    } else {
+        [c0, g, c2, a]
+    }
+}
+
 trait WaveTexelFormat<S: Simd> {
     const BPP: usize;
+    const HAS_QUAD4_FAST: bool = false;
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample_quad4<const LINEAR: bool, const ADDR: u8, const POW2: bool>(
+        _simd: S,
+        _base_ptr: *const u8,
+        _mw: i32,
+        _mh: i32,
+        _stride: usize,
+        _au: u32,
+        _av: u32,
+        _border_u32: u32,
+        _uv: f32x4<S>,
+        _vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        unreachable!()
+    }
 
     /// Unpack `W = S::f32s::LEN` texels from byte offsets `offs[..W]` into normalized SoA RGBA.
     unsafe fn unpack_offs(simd: S, base_ptr: *const u8, offs: &[usize]) -> [S::f32s; 4];
@@ -531,6 +948,25 @@ trait WaveTexelFormat<S: Simd> {
 struct FmtRgba8Unorm<const BGRA: bool>;
 impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Unorm<BGRA> {
     const BPP: usize = 4;
+    const HAS_QUAD4_FAST: bool = true;
+
+    #[inline(always)]
+    unsafe fn sample_quad4<const LINEAR: bool, const ADDR: u8, const POW2: bool>(
+        simd: S,
+        base_ptr: *const u8,
+        mw: i32,
+        mh: i32,
+        stride: usize,
+        au: u32,
+        av: u32,
+        border_u32: u32,
+        uv: f32x4<S>,
+        vv: f32x4<S>,
+    ) -> [f32x4<S>; 4] {
+        sample_quad4_rgba8_unorm::<S, BGRA, LINEAR, ADDR, POW2>(
+            simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+        )
+    }
 
     #[inline(always)]
     unsafe fn unpack_offs(simd: S, base_ptr: *const u8, offs: &[usize]) -> [S::f32s; 4] {
@@ -597,13 +1033,7 @@ impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Unorm<BGRA> {
                 p11 = (oob_x1 | oob_y1).select(bv, p11);
             }
         }
-        let c00 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p00);
-        let c10 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p10);
-        let c01 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p01);
-        let c11 = unpack_rgba8_unorm_raw::<S, BGRA>(simd, p11);
-        let out = bilerp_rgba::<S>(c00, c10, c01, c11, fx, fy);
-        let inv = 1.0f32 / 255.0;
-        [out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv]
+        bilerp_rgba8_unorm_lowreg::<S, BGRA>(simd, p00, p10, p01, p11, fx, fy)
     }
 }
 
@@ -1159,15 +1589,28 @@ unsafe fn run_single_level_wave<
     };
     let mut base = 0usize;
     let mut rem = valid_qmask;
-    while base < n_lanes {
+    while rem != 0 {
         let bits = rem & full;
         rem >>= qpv;
         if bits != 0 {
-            let (uv, vv) = load_uv_chunk(simd, u_ptr, v_ptr, base, bits, full);
-            let rgba = sample_level_vec::<S, F, LINEAR, ADDR, POW2>(
-                simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
-            );
-            store_rgba_chunk::<S>(out_r, out_g, out_b, out_a, base, bits, full, rgba);
+            if F::HAS_QUAD4_FAST && qpv > 1 && bits.count_ones() == 1 {
+                let q_off = base + (bits.trailing_zeros() as usize) * 4;
+                let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(q_off), 4));
+                let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(q_off), 4));
+                let rgba4 = F::sample_quad4::<LINEAR, ADDR, POW2>(
+                    simd, base_ptr, mw, mh, stride, au, av, border_u32, uv4, vv4,
+                );
+                rgba4[0].store_slice(core::slice::from_raw_parts_mut(out_r.add(q_off), 4));
+                rgba4[1].store_slice(core::slice::from_raw_parts_mut(out_g.add(q_off), 4));
+                rgba4[2].store_slice(core::slice::from_raw_parts_mut(out_b.add(q_off), 4));
+                rgba4[3].store_slice(core::slice::from_raw_parts_mut(out_a.add(q_off), 4));
+            } else {
+                let (uv, vv) = load_uv_chunk(simd, u_ptr, v_ptr, base, bits, full);
+                let rgba = sample_level_vec::<S, F, LINEAR, ADDR, POW2>(
+                    simd, base_ptr, mw, mh, stride, au, av, border_u32, uv, vv,
+                );
+                store_rgba_chunk::<S>(out_r, out_g, out_b, out_a, base, bits, full, rgba);
+            }
         }
         base += w;
     }
@@ -1349,15 +1792,65 @@ unsafe fn run_mipmapped_wave<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR: b
         return;
     }
 
-    // Divergent mip levels within the 8×8 wave: process each active 2×2 quad through the
-    // exact same `sample_level_vec` kernel (replicating the 4 lanes across the SIMD width).
+    // Divergent mip levels within the 8×8 wave: process each active 2×2 quad.
+    if F::HAS_QUAD4_FAST {
+        let mut rem = valid_qmask;
+        while rem != 0 {
+            let q = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let b = q * 4;
+            let uv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(u_ptr.add(b), 4));
+            let vv4 = f32x4::from_slice(simd, core::slice::from_raw_parts(v_ptr.add(b), 4));
+            let Some((bp0, mw0, mh0, st0)) = wave_level_info(img, plan.m0[q], layer) else {
+                continue;
+            };
+            let c0 = if plan.lin[q] {
+                F::sample_quad4::<true, ADDR, false>(
+                    simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
+                )
+            } else {
+                F::sample_quad4::<false, ADDR, false>(
+                    simd, bp0, mw0, mh0, st0, au, av, border_u32, uv4, vv4,
+                )
+            };
+            let res = if MIP_LINEAR && plan.m0[q] != plan.m1[q] {
+                let Some((bp1, mw1, mh1, st1)) = wave_level_info(img, plan.m1[q], layer) else {
+                    continue;
+                };
+                let c1 = if plan.lin[q] {
+                    F::sample_quad4::<true, ADDR, false>(
+                        simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
+                    )
+                } else {
+                    F::sample_quad4::<false, ADDR, false>(
+                        simd, bp1, mw1, mh1, st1, au, av, border_u32, uv4, vv4,
+                    )
+                };
+                let tv = f32x4::splat(simd, plan.frac[q]);
+                [
+                    (c1[0] - c0[0]).mul_add(tv, c0[0]),
+                    (c1[1] - c0[1]).mul_add(tv, c0[1]),
+                    (c1[2] - c0[2]).mul_add(tv, c0[2]),
+                    (c1[3] - c0[3]).mul_add(tv, c0[3]),
+                ]
+            } else {
+                c0
+            };
+            res[0].store_slice(core::slice::from_raw_parts_mut(out_r.add(b), 4));
+            res[1].store_slice(core::slice::from_raw_parts_mut(out_g.add(b), 4));
+            res[2].store_slice(core::slice::from_raw_parts_mut(out_b.add(b), 4));
+            res[3].store_slice(core::slice::from_raw_parts_mut(out_a.add(b), 4));
+        }
+        return;
+    }
+
     let mut u_rep = [0.0f32; 16];
     let mut v_rep = [0.0f32; 16];
     let mut tmp = [[0.0f32; 16]; 4];
-    for q in 0..n_quads {
-        if (valid_qmask & (1u16 << q)) == 0 {
-            continue;
-        }
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
         let b = q * 4;
         for k in 0..qpv {
             core::ptr::copy_nonoverlapping(u_ptr.add(b), u_rep.as_mut_ptr().add(k * 4), 4);

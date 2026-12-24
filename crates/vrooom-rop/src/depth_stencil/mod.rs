@@ -44,4 +44,6 @@ pub use scalar::{
 };
 #[cfg(test)]
 pub use scalar::{read_depth_stencil, write_depth_stencil};
-pub use tile::{ds_wave_tile_1x, ds_wave_tile_32, early_z_tile_1x, early_z_tile_32};
+pub use tile::{
+    ds_wave_tile_1x, ds_wave_tile_32, early_ds_tile_1x, early_z_tile_1x, early_z_tile_32,
+};

@@ -84,6 +84,7 @@ impl GraphicsArena {
         let fs_writes_sample_mask = pipe.fs.as_ref().is_some_and(|fs| fs.writes_sample_mask);
         let fs_writes_stencil_ref = pipe.fs.as_ref().is_some_and(|fs| fs.writes_stencil_ref);
         let fs_has_mem_writes = pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes);
+        let fs_uses_subgroup_ops = pipe.fs.as_ref().is_some_and(|fs| fs.uses_subgroup_ops);
         let no_color_writes = (0..color_count).all(|rt| {
             state.color_targets[rt].ptr.is_null() || (state.color_blends[rt].write_mask & 0xF) == 0
         });
@@ -121,7 +122,108 @@ impl GraphicsArena {
         let stencil_allows_ez =
             !state.stencil_test_enable || stencil_face_allows_early_z_reject(stencil_face);
         let mut early_z_passed = hiz_res == HiZResult::TrivialAccept;
-        if can_hiz
+        let mut early_ds_done = false;
+        let mut early_depth_write_info: Option<(f32, f32, u32)> = None;
+
+        // Implicit Early Depth Test + Write promotion (Vulkan §26.1): when the fragment shader
+        // cannot discard, write depth/sampleMask, perform side-effecting memory writes, or
+        // observe omitted quads via subgroup ops, fuse Early-Z + depth-write directly on the
+        // L1 quad-linear depth tile in native-width SIMD BEFORE running the fragment shader.
+        let can_early_ds_tile = kill != crate::stats::KillStage::AfterHiz
+            && use_depth_cache
+            && depth_interior
+            && quad_base == 0
+            && state.depth_test_enable
+            && !state.stencil_test_enable
+            && state.ds_wave_fn.is_some()
+            && hiz_res != HiZResult::TrivialReject
+            && !fs_writes_depth
+            && !fs_uses_discard
+            && !state.alpha_to_coverage_enable
+            && !fs_uses_sample_mask_in
+            && !fs_writes_sample_mask
+            && !fs_writes_stencil_ref
+            && !state.sample_locations_custom
+            && (!fs_has_mem_writes || fs_early_frag_tests)
+            && (!fs_uses_subgroup_ops || fs_early_frag_tests)
+            && (state.fs_invocations_counter.is_null() || fs_early_frag_tests)
+            && matches!(
+                depth_att.format,
+                sys::VK_FORMAT_D32_SFLOAT
+                    | sys::VK_FORMAT_D24_UNORM_S8_UINT
+                    | sys::VK_FORMAT_X8_D24_UNORM_PACK32
+                    | sys::VK_FORMAT_D16_UNORM
+            );
+
+        if can_early_ds_tile {
+            let t_ds_early = if stats_on {
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+            let overwrite_all = pre_live_mask == u64::MAX
+                && state.depth_write_enable
+                && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
+                && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT;
+            let (summary, dirty) = unsafe {
+                let z_tile_ptr = cache.get_depth_tile_ptr_mut(
+                    sub_idx,
+                    tile_px_x,
+                    tile_px_y,
+                    true,
+                    overwrite_all,
+                );
+                early_ds_tile_1x(
+                    z_tile_ptr,
+                    depth_att.format,
+                    tri,
+                    tile_px_x,
+                    tile_px_y,
+                    pre_live_mask,
+                    early_z_passed,
+                    state.depth_write_enable,
+                    state.depth_compare_op,
+                )
+                .unwrap()
+            };
+            if dirty {
+                cache.mark_depth_dirty(sub_idx);
+            }
+            if summary.wrote_any_depth {
+                early_depth_write_info = Some((
+                    summary.written_z_min,
+                    summary.written_z_max,
+                    summary.written_depth_count,
+                ));
+            }
+            if let Some(t0) = t_ds_early {
+                crate::stats::STATS
+                    .worker_ds_ns
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if summary.surviving_mask != 0 {
+                    *stat_ds_surv += 1;
+                }
+            }
+            pre_live_mask = summary.surviving_mask;
+            if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
+                unsafe {
+                    (*state.occlusion_query_counter)
+                        .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
+                }
+            }
+            if pre_live_mask == 0 {
+                if stats_on {
+                    *stat_ez_rej += 1;
+                }
+                return early_depth_write_info;
+            }
+            w_exec_eff = expand_to_quad_exec(pre_live_mask);
+            early_z_passed = true;
+            early_ds_done = true;
+        }
+
+        if !early_ds_done
+            && can_hiz
             && !fs_early_frag_tests
             && stencil_allows_ez
             && !fs_uses_discard
@@ -183,6 +285,12 @@ impl GraphicsArena {
                         *stat_ez_rej += 1;
                     }
                     return None;
+                }
+                if !fs_has_mem_writes
+                    && !fs_uses_subgroup_ops
+                    && state.fs_invocations_counter.is_null()
+                {
+                    w_exec_eff = expand_to_quad_exec(pre_live_mask);
                 }
                 early_z_passed = true;
             }
@@ -318,9 +426,7 @@ impl GraphicsArena {
 
         // Vulkan §26.1: `OpExecutionMode EarlyFragmentTests` executes depth/stencil tests,
         // depth/stencil buffer updates, and occlusion queries BEFORE the fragment shader.
-        let mut early_ds_done = false;
-        let mut early_depth_write_info: Option<(f32, f32, u32)> = None;
-        if fs_early_frag_tests && !early_stencil_done && state.ds_wave_fn.is_some() {
+        if fs_early_frag_tests && !early_ds_done && !early_stencil_done && state.ds_wave_fn.is_some() {
             let t_ds_early = if stats_on {
                 Some(std::time::Instant::now())
             } else {

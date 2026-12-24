@@ -62,6 +62,7 @@ pub(super) struct FsStaticInfo {
     pub(super) uses_sample_interp: bool,
     pub(super) uses_centroid_interp: bool,
     pub(super) uses_interp_at: bool,
+    pub(super) uses_subgroup_ops: bool,
     pub(super) uses_smooth_varyings: bool,
     pub(super) uses_nopersp_varyings: bool,
     pub(super) uses_dynamic_fs_input: bool,
@@ -3186,7 +3187,11 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                             }
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if matches!(inst.op as u32, 333..=366 | 4431 | 5110 | 5111 | 5296) {
+                            info.uses_subgroup_ops = true;
+                        }
+                    }
                 }
             }
         }

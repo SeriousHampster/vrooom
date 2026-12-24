@@ -330,6 +330,565 @@ crate::define_simd_dispatch! {
     ) -> u64 => early_z_tile_d16_simd
 }
 
+/// Fused native-width SIMD Early Depth Test + Write directly on a D32_SFLOAT quad-linear tile.
+#[inline(always)]
+fn early_ds_tile_d32f_simd<S: Simd>(
+    simd: S,
+    z_tile: &mut [f32; 64],
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+    hiz_trivial_accept: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    if live_mask == 0 || cmp == sys::VK_COMPARE_OP_NEVER {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let trivial_pass = hiz_trivial_accept || cmp == sys::VK_COMPARE_OP_ALWAYS;
+    if trivial_pass && !write_depth {
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+
+    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
+    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
+    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
+    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
+    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
+    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
+    let z0 = S::f32s::splat(simd, tri.z0);
+    let dz10 = S::f32s::splat(simd, tri.dz10);
+    let dz20 = S::f32s::splat(simd, tri.dz20);
+    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
+    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut any_nan = S::mask32s::splat(simd, false);
+    let mut vmin = S::f32s::splat(simd, f32::INFINITY);
+    let mut vmax = S::f32s::splat(simd, f32::NEG_INFINITY);
+
+    if trivial_pass {
+        let mut lane = 0usize;
+        while lane < 64 {
+            let mc = (live_mask >> lane) & chunk_bits;
+            if mc != 0 {
+                let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+                let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+                let b1 = dy.mul_add(db1_dy, dx * db1_dx);
+                let b2 = dy.mul_add(db2_dy, dx * db2_dx);
+                let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
+                let src_z = z_raw.max_precise(zmin).min_precise(zmax);
+                if mc == chunk_bits {
+                    src_z.store_slice(&mut z_tile[lane..lane + w]);
+                    any_nan = any_nan | src_z.is_nan();
+                    vmin = vmin.min(src_z);
+                    vmax = vmax.max(src_z);
+                } else {
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    let dst = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
+                    lm.select(src_z, dst).store_slice(&mut z_tile[lane..lane + w]);
+                    any_nan = any_nan | (lm & src_z.is_nan());
+                    vmin = lm.select(vmin.min(src_z), vmin);
+                    vmax = lm.select(vmax.max(src_z), vmax);
+                }
+            }
+            lane += w;
+        }
+        let write_cnt = live_mask.count_ones();
+        let (written_z_min, written_z_max) = if any_nan.any_true() {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (vmin.reduce_min(), vmax.reduce_max())
+        };
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min,
+                written_z_max,
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = (live_mask >> lane) & chunk_bits;
+        if mc != 0 {
+            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
+            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
+            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
+            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
+            let dst_z = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
+            let mut cm = simd_cmp_f32(simd, src_z, dst_z, cmp);
+            if mc != chunk_bits {
+                cm = cm & S::mask32s::from_bitmask(simd, mc);
+            }
+            let bits = cm.to_bitmask() & chunk_bits;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                cm.select(src_z, dst_z).store_slice(&mut z_tile[lane..lane + w]);
+                any_nan = any_nan | (cm & src_z.is_nan());
+                vmin = cm.select(vmin.min(src_z), vmin);
+                vmax = cm.select(vmax.max(src_z), vmax);
+            }
+        }
+        lane += w;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        if any_nan.any_true() {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        } else {
+            (vmin.reduce_min(), vmax.reduce_max())
+        }
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+/// Fused native-width SIMD Early Depth Test + Write directly on a D24_UNORM_S8_UINT /
+/// X8_D24_UNORM_PACK32 quad-linear tile.
+#[inline(always)]
+fn early_ds_tile_d24_simd<S: Simd, const PRESERVE_STENCIL: bool>(
+    simd: S,
+    z_tile: &mut [u32; 64],
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+    hiz_trivial_accept: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    if live_mask == 0 || cmp == sys::VK_COMPARE_OP_NEVER {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let trivial_pass = hiz_trivial_accept || cmp == sys::VK_COMPARE_OP_ALWAYS;
+    if trivial_pass && !write_depth {
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+
+    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
+    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
+    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
+    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
+    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
+    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
+    let z0 = S::f32s::splat(simd, tri.z0);
+    let dz10 = S::f32s::splat(simd, tri.dz10);
+    let dz20 = S::f32s::splat(simd, tri.dz20);
+    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
+    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+    let d24_mask = S::i32s::splat(simd, 0x00FF_FFFF);
+    let s8_mask = S::i32s::splat(simd, 0xFF00_0000u32 as i32);
+
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut vmin = S::i32s::splat(simd, i32::MAX);
+    let mut vmax = S::i32s::splat(simd, 0);
+
+    if trivial_pass {
+        let mut lane = 0usize;
+        while lane < 64 {
+            let mc = (live_mask >> lane) & chunk_bits;
+            if mc != 0 {
+                let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+                let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+                let b1 = dy.mul_add(db1_dy, dx * db1_dx);
+                let b2 = dy.mul_add(db2_dy, dx * db2_dx);
+                let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
+                let src_q = simd_quantize_d24(simd, z_raw.max_precise(zmin).min_precise(zmax));
+                if mc == chunk_bits {
+                    let new_w = if PRESERVE_STENCIL {
+                        let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w])
+                            .bitcast::<S::i32s>();
+                        (dst_w & s8_mask) | src_q
+                    } else {
+                        src_q
+                    };
+                    new_w.bitcast::<S::u32s>().store_slice(&mut z_tile[lane..lane + w]);
+                    vmin = vmin.min(src_q);
+                    vmax = vmax.max(src_q);
+                } else {
+                    let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w])
+                        .bitcast::<S::i32s>();
+                    let new_w = if PRESERVE_STENCIL {
+                        (dst_w & s8_mask) | src_q
+                    } else {
+                        src_q
+                    };
+                    let lm = S::mask32s::from_bitmask(simd, mc);
+                    lm.select(new_w, dst_w)
+                        .bitcast::<S::u32s>()
+                        .store_slice(&mut z_tile[lane..lane + w]);
+                    vmin = lm.select(vmin.min(src_q), vmin);
+                    vmax = lm.select(vmax.max(src_q), vmax);
+                }
+            }
+            lane += w;
+        }
+        let write_cnt = live_mask.count_ones();
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: true,
+                written_z_min: d24_to_f32(vmin.reduce_min() as u32),
+                written_z_max: d24_to_f32(vmax.reduce_max() as u32),
+                written_depth_count: write_cnt,
+            },
+            true,
+        );
+    }
+
+    let mut surviving = 0u64;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = (live_mask >> lane) & chunk_bits;
+        if mc != 0 {
+            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
+            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
+            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
+            let src_q = simd_quantize_d24(simd, z_raw.max_precise(zmin).min_precise(zmax));
+            let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>();
+            let dst_q = dst_w & d24_mask;
+            let mut cm = simd_cmp_i32(simd, src_q, dst_q, cmp);
+            if mc != chunk_bits {
+                cm = cm & S::mask32s::from_bitmask(simd, mc);
+            }
+            let bits = cm.to_bitmask() & chunk_bits;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let new_w = if PRESERVE_STENCIL {
+                    (dst_w & s8_mask) | src_q
+                } else {
+                    src_q
+                };
+                cm.select(new_w, dst_w)
+                    .bitcast::<S::u32s>()
+                    .store_slice(&mut z_tile[lane..lane + w]);
+                vmin = cm.select(vmin.min(src_q), vmin);
+                vmax = cm.select(vmax.max(src_q), vmax);
+            }
+        }
+        lane += w;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        (
+            d24_to_f32(vmin.reduce_min() as u32),
+            d24_to_f32(vmax.reduce_max() as u32),
+        )
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+/// Fused native-width SIMD Early Depth Test + Write directly on a D16_UNORM quad-linear tile.
+#[inline(always)]
+unsafe fn early_ds_tile_d16_simd<S: Simd>(
+    simd: S,
+    z_tile: *mut u16,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+    hiz_trivial_accept: bool,
+    write_depth: bool,
+    cmp: sys::VkCompareOp,
+) -> (DepthTileSummary, bool) {
+    if live_mask == 0 || cmp == sys::VK_COMPARE_OP_NEVER {
+        return (
+            DepthTileSummary {
+                surviving_mask: 0,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+    let trivial_pass = hiz_trivial_accept || cmp == sys::VK_COMPARE_OP_ALWAYS;
+    if trivial_pass && !write_depth {
+        return (
+            DepthTileSummary {
+                surviving_mask: live_mask,
+                wrote_any_depth: false,
+                written_z_min: f32::INFINITY,
+                written_z_max: f32::NEG_INFINITY,
+                written_depth_count: 0,
+            },
+            false,
+        );
+    }
+
+    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
+    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
+    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
+    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
+    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
+    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
+    let z0 = S::f32s::splat(simd, tri.z0);
+    let dz10 = S::f32s::splat(simd, tri.dz10);
+    let dz20 = S::f32s::splat(simd, tri.dz20);
+    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
+    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+
+    let w = S::f32s::LEN;
+    let w16 = S::u16s::LEN;
+    let chunk_w = (1u64 << w) - 1;
+    let chunk_w16 = (1u64 << w16) - 1;
+    let mut surviving = 0u64;
+    let mut vmin = S::i32s::splat(simd, i32::MAX);
+    let mut vmax = S::i32s::splat(simd, 0);
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc16 = (live_mask >> lane) & chunk_w16;
+        if mc16 != 0 {
+            let sl = core::slice::from_raw_parts_mut(z_tile.add(lane), w16);
+            let (dst_lo, dst_hi) = S::u16s::from_slice(simd, sl).widen();
+            let mut outs = [dst_lo, dst_hi];
+            let mut wrote_pair = false;
+            for (hi_idx, dst_u) in outs.iter_mut().enumerate() {
+                let l = lane + hi_idx * w;
+                let mc = (live_mask >> l) & chunk_w;
+                if mc != 0 {
+                    let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[l..l + w]);
+                    let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[l..l + w]);
+                    let b1 = dy.mul_add(db1_dy, dx * db1_dx);
+                    let b2 = dy.mul_add(db2_dy, dx * db2_dx);
+                    let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
+                    let src_q = simd_quantize_d16(simd, z_raw.max_precise(zmin).min_precise(zmax));
+                    if trivial_pass {
+                        surviving |= mc << l;
+                        if write_depth {
+                            if mc == chunk_w {
+                                *dst_u = src_q.bitcast::<S::u32s>();
+                                vmin = vmin.min(src_q);
+                                vmax = vmax.max(src_q);
+                            } else {
+                                let lm = S::mask32s::from_bitmask(simd, mc);
+                                *dst_u = lm.select(src_q.bitcast::<S::u32s>(), *dst_u);
+                                vmin = lm.select(vmin.min(src_q), vmin);
+                                vmax = lm.select(vmax.max(src_q), vmax);
+                            }
+                            wrote_pair = true;
+                        }
+                    } else {
+                        let dst_q = dst_u.bitcast::<S::i32s>();
+                        let mut cm = simd_cmp_i32(simd, src_q, dst_q, cmp);
+                        if mc != chunk_w {
+                            cm = cm & S::mask32s::from_bitmask(simd, mc);
+                        }
+                        let bits = cm.to_bitmask() & chunk_w;
+                        surviving |= bits << l;
+                        if write_depth && bits != 0 {
+                            *dst_u = cm.select(src_q.bitcast::<S::u32s>(), *dst_u);
+                            vmin = cm.select(vmin.min(src_q), vmin);
+                            vmax = cm.select(vmax.max(src_q), vmax);
+                            wrote_pair = true;
+                        }
+                    }
+                }
+            }
+            if wrote_pair {
+                outs[0].relaxed_narrow(outs[1]).store_slice(sl);
+            }
+        }
+        lane += w16;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        (
+            (vmin.reduce_min() as f32) * D16_INV,
+            (vmax.reduce_max() as f32) * D16_INV,
+        )
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+crate::define_simd_dispatch! {
+    pub(super) unsafe fn early_ds_tile_d32f_fast(
+        z_tile: &mut [f32; 64],
+        tri: &TriangleSetup,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        live_mask: u64,
+        hiz_trivial_accept: bool,
+        write_depth: bool,
+        cmp: sys::VkCompareOp,
+    ) -> (DepthTileSummary, bool) => early_ds_tile_d32f_simd
+}
+crate::define_simd_dispatch! {
+    pub(super) unsafe fn early_ds_tile_d24_fast<const PRESERVE_STENCIL: bool>(
+        z_tile: &mut [u32; 64],
+        tri: &TriangleSetup,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        live_mask: u64,
+        hiz_trivial_accept: bool,
+        write_depth: bool,
+        cmp: sys::VkCompareOp,
+    ) -> (DepthTileSummary, bool) => early_ds_tile_d24_simd
+}
+crate::define_simd_dispatch! {
+    pub(super) unsafe fn early_ds_tile_d16_fast(
+        z_tile: *mut u16,
+        tri: &TriangleSetup,
+        tile_px_x: i32,
+        tile_px_y: i32,
+        live_mask: u64,
+        hiz_trivial_accept: bool,
+        write_depth: bool,
+        cmp: sys::VkCompareOp,
+    ) -> (DepthTileSummary, bool) => early_ds_tile_d16_simd
+}
+
+/// Fused 1× Early Depth Test + Write directly on an L1 quad-linear depth tile (`interior && quad_base == 0`),
+/// evaluating depth straight from `TriangleSetup` in native-width SIMD with zero `out_depth` intermediate.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub unsafe fn early_ds_tile_1x(
+    tile_ptr: *mut u8,
+    format: sys::VkFormat,
+    tri: &TriangleSetup,
+    tile_px_x: i32,
+    tile_px_y: i32,
+    live_mask: u64,
+    hiz_trivial_accept: bool,
+    depth_write: bool,
+    cmp: sys::VkCompareOp,
+) -> Option<(DepthTileSummary, bool)> {
+    match format {
+        sys::VK_FORMAT_D32_SFLOAT => {
+            let tile = &mut *(tile_ptr as *mut TileU32);
+            Some(early_ds_tile_d32f_fast(
+                tile.as_f32_slice_mut(),
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+                hiz_trivial_accept,
+                depth_write,
+                cmp,
+            ))
+        }
+        sys::VK_FORMAT_D24_UNORM_S8_UINT => {
+            let tile = &mut *(tile_ptr as *mut TileU32);
+            Some(early_ds_tile_d24_fast::<true>(
+                &mut tile.0,
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+                hiz_trivial_accept,
+                depth_write,
+                cmp,
+            ))
+        }
+        sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
+            let tile = &mut *(tile_ptr as *mut TileU32);
+            Some(early_ds_tile_d24_fast::<false>(
+                &mut tile.0,
+                tri,
+                tile_px_x,
+                tile_px_y,
+                live_mask,
+                hiz_trivial_accept,
+                depth_write,
+                cmp,
+            ))
+        }
+        sys::VK_FORMAT_D16_UNORM => Some(early_ds_tile_d16_fast(
+            tile_ptr as *mut u16,
+            tri,
+            tile_px_x,
+            tile_px_y,
+            live_mask,
+            hiz_trivial_accept,
+            depth_write,
+            cmp,
+        )),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub unsafe fn early_z_tile_32(

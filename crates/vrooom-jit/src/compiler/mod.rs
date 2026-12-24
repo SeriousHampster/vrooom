@@ -88,7 +88,8 @@ use crate::jit_arena::{
 };
 
 use vrooom_rast::{
-    TriangleSetup, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE, MAX_VARYING_SCALARS,
+    TriangleSetup, WaveVaryingDst, CLIP_DIST_VARYING_BASE, CULL_DIST_VARYING_BASE,
+    MAX_VARYING_SCALARS,
 };
 use vrooom_spirv::{
     BlockTerminator, BuiltIn, ExecutionModel, GeomInputTopology, GeomOutputTopology, GlslStd450Op,
@@ -277,6 +278,10 @@ pub struct CompiledFragmentShader {
     /// Specialized fast entrypoint for full 8×8 (`W=64`, `exec_mask=u64::MAX`, `quad_base=0`),
     /// affine (`q0 == q1 == q2 && |q0| >= 1e-20`), no-depth waves.
     pub fast_affine_nodepth_fn: Option<FragmentWaveFn>,
+    /// Specialized fast entrypoint for 8×8 (`W=64`, `quad_base=0`, quad-aligned `exec_mask`),
+    /// no-depth, null-centroid waves (affine or perspective) using native-SIMD wave varying
+    /// pre-evaluation.
+    pub fast_persp_nodepth_fn: Option<FragmentWaveFn>,
     pub input_varying_scalars: usize,
     pub uses_discard: bool,
     pub writes_depth: bool,
@@ -395,6 +400,7 @@ struct StageCompileOut {
     code_lease: JitCodeLease,
     code_ptr: *const u8,
     fast_code_ptr: Option<*const u8>,
+    fast_persp_code_ptr: Option<*const u8>,
     local_size: [u32; 3],
     geom_input: Option<GeomInputTopology>,
     geom_output: Option<GeomOutputTopology>,
@@ -1492,7 +1498,7 @@ fn compile_stage_internal(
         let fid = jit_module
             .declare_function(&fast_name, Linkage::Export, &sig)
             .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-        ctx.func.signature = sig;
+        ctx.func.signature = sig.clone();
         if dump_asm {
             ctx.set_disasm(true);
         }
@@ -1530,10 +1536,60 @@ fn compile_stage_internal(
         None
     };
 
+    // Compile specialized fast 8×8 perspective/partial no-depth fragment variant into the same JITModule!
+    let fast_persp_func_id = if stage == CompileStage::Fragment
+        && fs_static.can_compile_fast_variant
+        && !uses_discard
+        && !writes_depth
+        && !fs_static.uses_subgroup_ops
+    {
+        let fast_name = format!("{export_name}_fast_persp");
+        let fid = jit_module
+            .declare_function(&fast_name, Linkage::Export, &sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        ctx.func.signature = sig;
+        if dump_asm {
+            ctx.set_disasm(true);
+        }
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let target_cfg = jit_module.target_config();
+            let mut lowerer = WaveLowerer::new(
+                &spv,
+                func,
+                stage,
+                FsVariant::FastPerspNoDepth,
+                fs_static.clone(),
+                local_size,
+                derivative_group_quads,
+                rounding_mode_rtz_16,
+                ptr_ty,
+                fb,
+                math_refs,
+            );
+            lowerer.emit_wave_function()?;
+            debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
+            lowerer.fb.finalize(target_cfg);
+        }
+        define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name)?;
+        if dump_asm {
+            if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
+                eprintln!("=== VROOOM ASM: {fast_name} ===\n{vcode}");
+            }
+        }
+        jit_module.clear_context(&mut ctx);
+        Some(fid)
+    } else {
+        None
+    };
+
     jit_module.finalize_definitions().map_err(map_module_err)?;
 
     let code_ptr = jit_module.get_finalized_function(clif_func_id);
     let fast_code_ptr = fast_func_id.map(|fid| jit_module.get_finalized_function(fid));
+    let fast_persp_code_ptr = fast_persp_func_id.map(|fid| jit_module.get_finalized_function(fid));
     let code_lease = lease_rx.take(arena);
     // Drop JITModule immediately so Cranelift's host-heap declaration/reloc tables are freed
     // right away; executable/rodata pages stay alive strictly via `code_lease`.
@@ -1624,6 +1680,7 @@ fn compile_stage_internal(
         code_lease,
         code_ptr,
         fast_code_ptr,
+        fast_persp_code_ptr,
         local_size,
         geom_input,
         geom_output,
@@ -1980,10 +2037,14 @@ fn compile_fragment_shader_uncached(
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     let fast_affine_nodepth_fn: Option<FragmentWaveFn> =
         out.fast_code_ptr.map(|p| unsafe { core::mem::transmute(p) });
+    let fast_persp_nodepth_fn: Option<FragmentWaveFn> = out
+        .fast_persp_code_ptr
+        .map(|p| unsafe { core::mem::transmute(p) });
     Ok(CompiledFragmentShader {
         _code: out.code_lease,
         entry_fn,
         fast_affine_nodepth_fn,
+        fast_persp_nodepth_fn,
         input_varying_scalars: out.max_varying_scalars,
         uses_discard: out.uses_discard,
         writes_depth: out.writes_depth,

@@ -2365,19 +2365,22 @@ impl<'a> WaveLowerer<'a> {
         if let Some(&cached) = self.fs_strip_varying_cache.get(&cache_key) {
             return cached;
         }
+        if !flat && !no_perspective {
+            if let Some(&preeval_slot) = self.fs_preeval_varyings.get(&slot) {
+                let base = self.fb.ins().stack_addr(self.ptr_ty, preeval_slot, 0);
+                let addr = self.fb.ins().iadd(base, self.strip_byte_off);
+                let val = self
+                    .fb
+                    .ins()
+                    .load(types::F32X4, MemFlagsData::trusted(), addr, 0);
+                if self.cf_depth == 0 && self.call_depth == 0 {
+                    self.fs_strip_varying_cache.insert(cache_key, val);
+                }
+                return val;
+            }
+        }
         let val = match (flat, self.fs_hoisted_varyings.get(&slot).copied()) {
             (true, Some(HoistedVarying::Flat(p0_v))) => p0_v,
-            (
-                false,
-                Some(HoistedVarying::Linear {
-                    v_quad0,
-                    dv_dx_v,
-                    dv_dy_v,
-                }),
-            ) => {
-                let t = self.fb.ins().fma(self.fs_ox_v, dv_dx_v, v_quad0);
-                self.fb.ins().fma(self.fs_oy_v, dv_dy_v, t)
-            }
             _ => {
                 let base_off = (offset_of!(TriangleSetup, varyings) + slot * 12) as i32;
                 let flags = MemFlagsData::trusted().with_readonly().with_can_move();

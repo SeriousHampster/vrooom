@@ -298,6 +298,7 @@ impl SampleLocations {
 mod clip;
 mod edges;
 mod setup;
+mod wave_interp;
 
 #[cfg(test)]
 mod tests;
@@ -319,6 +320,7 @@ pub use setup::{
     precheck_triangle_from_wave, pretransform_wave_soa, ClipVertex, PrecheckedTri,
     PretransformedWave, RasterOptions, TriangleSetup, TriangleSetupPool,
 };
+pub use wave_interp::{eval_wave_persp_varyings, WaveVaryingDst};
 
 /// Cached runtime SIMD level detected once per process via `fearless_simd::Level::new()`.
 #[inline(always)]

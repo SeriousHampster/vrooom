@@ -29,16 +29,12 @@ pub(super) enum CompileStage {
 pub(super) enum FsVariant {
     General,
     FullAffineNoDepth,
+    FastPerspNoDepth,
 }
 
 #[derive(Copy, Clone, Debug)]
 pub(super) enum HoistedVarying {
     Flat(Value),
-    Linear {
-        v_quad0: Value,
-        dv_dx_v: Value,
-        dv_dy_v: Value,
-    },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -363,6 +359,10 @@ pub(super) struct WaveTexPlan {
     /// True if any non-skipped main-loop instruction needs linear barycentrics (`nopersp`,
     /// `centroid` slow path, `InterpolateAt*`, or dynamic FS input).
     pub(super) main_needs_linear_bary: bool,
+    /// True if main-loop input analysis was conservative (calls / InterpolateAt*).
+    pub(super) main_conservative: bool,
+    /// Sorted smooth (non-flat, non-nopersp) scalar slots needed by the non-skipped main loop.
+    pub(super) main_smooth_slots: Vec<usize>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3046,37 +3046,66 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         }
     }
     if main_conservative {
+        plan.main_conservative = true;
         plan.main_needs_persp = true;
         plan.main_needs_linear_bary = true;
     } else {
         let mut main_info = FsStaticInfo::default();
-        let mut dummy_slots = HashMap::new();
+        let mut main_slot_map: HashMap<usize, (bool, bool)> = HashMap::new();
         for gv in spv.global_vars.values() {
             if gv.storage_class != StorageClass::Input || !live_ids.contains(&gv.id) {
                 continue;
             }
             if let Some(bi) = gv.decorations.builtin {
                 if matches!(bi, BuiltIn::ClipDistance | BuiltIn::CullDistance) {
+                    let base = if bi == BuiltIn::ClipDistance {
+                        CLIP_DIST_VARYING_BASE
+                    } else {
+                        CULL_DIST_VARYING_BASE
+                    };
+                    let arr_len = match spv.types.get(&gv.pointee_ty) {
+                        Some(SpirvType::Array { len_const_id, .. }) => {
+                            match spv.consts.get(len_const_id) {
+                                Some(SpirvConst::Scalar { bits, .. }) => {
+                                    (*bits as u32).clamp(1, 8) as usize
+                                }
+                                _ => 8,
+                            }
+                        }
+                        _ => 1,
+                    };
                     main_info.uses_smooth_varyings = true;
+                    for c in 0..arr_len {
+                        main_slot_map.entry(base + c).or_insert((false, false));
+                    }
                 }
                 continue;
             }
             if gv.decorations.centroid {
                 main_info.uses_centroid_interp = true;
             }
+            let loc = gv.decorations.location.unwrap_or(0) as usize;
+            let comp = gv.decorations.component.unwrap_or(0) as usize;
+            let base_slot = loc * 4 + comp;
             collect_fs_input_slots(
                 spv,
                 gv.pointee_ty,
-                0,
+                base_slot,
                 gv.decorations.flat,
                 gv.decorations.no_perspective,
                 &mut main_info,
-                &mut dummy_slots,
+                &mut main_slot_map,
             );
         }
         plan.main_needs_persp = main_info.uses_smooth_varyings;
         plan.main_needs_linear_bary =
             main_info.uses_nopersp_varyings || main_info.uses_centroid_interp;
+        let mut smooth: Vec<usize> = main_slot_map
+            .into_iter()
+            .filter_map(|(slot, (flat, nopersp))| (!flat && !nopersp).then_some(slot))
+            .collect();
+        smooth.sort_unstable();
+        plan.main_smooth_slots = smooth;
     }
 
     plan

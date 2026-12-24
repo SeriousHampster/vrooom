@@ -699,6 +699,10 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         vrooom_idot_accsat_64 as *const u8,
     ),
     (
+        "vrooom_eval_wave_persp_varyings",
+        vrooom_rast::eval_wave_persp_varyings as *const u8,
+    ),
+    (
         "vrooom_ray_query_zero_quad",
         crate::rt::vrooom_ray_query_zero_quad as *const u8,
     ),

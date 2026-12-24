@@ -553,25 +553,28 @@ impl GraphicsArena {
         } else {
             0
         };
-        let mut sm_in_buf = [0u32; 64];
+        let mut sm_in_buf = core::mem::MaybeUninit::<[u32; 64]>::uninit();
         let sm_in_ptr = if fs_uses_sample_mask_in {
+            let p = sm_in_buf.as_mut_ptr() as *mut u32;
             let ww = (state.wave_width as usize).min(64);
             for lane in 0..ww {
-                sm_in_buf[lane] = ((pre_live_mask >> lane) & 1) as u32;
+                unsafe {
+                    *p.add(lane) = ((pre_live_mask >> lane) & 1) as u32;
+                }
             }
-            sm_in_buf.as_ptr()
+            p as *const u32
         } else {
             core::ptr::null()
         };
-        let mut sm_out_buf = [u32::MAX; 64];
+        let mut sm_out_buf = core::mem::MaybeUninit::<[u32; 64]>::uninit();
         let sm_out_ptr = if fs_writes_sample_mask {
-            sm_out_buf.as_mut_ptr()
+            sm_out_buf.write([u32::MAX; 64]).as_mut_ptr()
         } else {
             core::ptr::null_mut()
         };
-        let mut sref_out_buf = [0u32; 64];
+        let mut sref_out_buf = core::mem::MaybeUninit::<[u32; 64]>::uninit();
         let sref_out_ptr = if fs_writes_stencil_ref {
-            sref_out_buf.as_mut_ptr()
+            sref_out_buf.write([0u32; 64]).as_mut_ptr()
         } else {
             core::ptr::null_mut()
         };
@@ -630,17 +633,20 @@ impl GraphicsArena {
                         state.view_index
                     },
                 };
-                let entry = if let Some(fast_fn) = fs.fast_affine_nodepth_fn {
-                    if state.wave_width == 64
-                        && quad_base == 0
-                        && w_exec_eff == u64::MAX
-                        && skip_ds_after_fs
-                        && !state.sample_locations_custom
-                        && tri.q1 == tri.q0
-                        && tri.q2 == tri.q0
-                        && tri.q0.abs() >= 1e-20
-                    {
+                let entry = if state.wave_width == 64
+                    && quad_base == 0
+                    && skip_ds_after_fs
+                    && !state.sample_locations_custom
+                {
+                    if let Some(fast_fn) = fs.fast_affine_nodepth_fn.filter(|_| {
+                        w_exec_eff == u64::MAX
+                            && tri.q1 == tri.q0
+                            && tri.q2 == tri.q0
+                            && tri.q0.abs() >= 1e-20
+                    }) {
                         fast_fn
+                    } else if let Some(fast_persp_fn) = fs.fast_persp_nodepth_fn {
+                        fast_persp_fn
                     } else {
                         fs.entry_fn
                     }
@@ -708,12 +714,13 @@ impl GraphicsArena {
             live_mask = next;
         }
         if fs_writes_sample_mask && live_mask != 0 {
+            let sm_out = unsafe { sm_out_buf.assume_init_ref() };
             let mut m = live_mask;
             let mut next = 0u64;
             while m != 0 {
                 let lane = m.trailing_zeros() as usize;
                 m &= m - 1;
-                if (sm_out_buf[lane] & 1) != 0 {
+                if (sm_out[lane] & 1) != 0 {
                     next |= 1u64 << lane;
                 }
             }
@@ -774,7 +781,7 @@ impl GraphicsArena {
             };
             let out_depth_slice: &[f32; 64] = unsafe { &*(out_depth_ptr as *const [f32; 64]) };
             let out_sref_opt = if fs_writes_stencil_ref {
-                Some(&sref_out_buf)
+                Some(unsafe { sref_out_buf.assume_init_ref() })
             } else {
                 None
             };
@@ -2151,17 +2158,22 @@ impl GraphicsArena {
                         state.view_index
                     },
                 };
-                let entry = if let Some(fast_fn) = fs.fast_affine_nodepth_fn {
-                    if state.wave_width == 64
-                        && quad_base == 0
-                        && w_exec_eff == u64::MAX
-                        && !fs_writes_depth
-                        && c_dx_ptr.is_null()
-                        && tri.q1 == tri.q0
-                        && tri.q2 == tri.q0
-                        && tri.q0.abs() >= 1e-20
-                    {
+                let entry = if state.wave_width == 64
+                    && quad_base == 0
+                    && !fs_writes_depth
+                    && c_dx_ptr.is_null()
+                {
+                    if let Some(fast_fn) = fs.fast_affine_nodepth_fn.filter(|_| {
+                        w_exec_eff == u64::MAX
+                            && tri.q1 == tri.q0
+                            && tri.q2 == tri.q0
+                            && tri.q0.abs() >= 1e-20
+                    }) {
                         fast_fn
+                    } else if let Some(fast_persp_fn) =
+                        fs.fast_persp_nodepth_fn.filter(|_| fs_flags == FS_FLAG_SKIP_DEPTH)
+                    {
+                        fast_persp_fn
                     } else {
                         fs.entry_fn
                     }
@@ -2251,7 +2263,7 @@ impl GraphicsArena {
         }
 
         // Wave-level 4× MSAA Depth/Stencil ROP.
-        let t_ds = if stats_on {
+        let t_ds = if stats_on && !skip_ds_after_fs {
             Some(std::time::Instant::now())
         } else {
             None

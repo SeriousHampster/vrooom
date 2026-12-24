@@ -45,6 +45,7 @@ pub(super) struct MathHelperIds {
     pub(super) gs_emit_vertex: FuncId,
     pub(super) gs_end_primitive: FuncId,
     pub(super) idot_accsat_64: FuncId,
+    pub(super) eval_wave_persp_varyings: FuncId,
     pub(super) rq_zero: FuncId,
     pub(super) rq_init: FuncId,
     pub(super) rq_proceed: FuncId,
@@ -89,6 +90,7 @@ pub(super) struct MathHelperRefs {
     pub(super) gs_emit_vertex: FuncRef,
     pub(super) gs_end_primitive: FuncRef,
     pub(super) idot_accsat_64: FuncRef,
+    pub(super) eval_wave_persp_varyings: FuncRef,
     pub(super) rq_zero: FuncRef,
     pub(super) rq_init: FuncRef,
     pub(super) rq_proceed: FuncRef,
@@ -459,6 +461,24 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .declare_function("vrooom_ray_query_get_quad", Linkage::Import, &rq_get_sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
+    // (tri, tile_px_x, tile_px_y, active_qmask, out_pi, out_pj, dsts, num_slots) -> void
+    let mut wave_bary_sig = Signature::new(cc);
+    wave_bary_sig.params.push(AbiParam::new(ptr_ty));
+    wave_bary_sig.params.push(AbiParam::new(types::I32));
+    wave_bary_sig.params.push(AbiParam::new(types::I32));
+    wave_bary_sig.params.push(AbiParam::new(types::I32));
+    wave_bary_sig.params.push(AbiParam::new(ptr_ty));
+    wave_bary_sig.params.push(AbiParam::new(ptr_ty));
+    wave_bary_sig.params.push(AbiParam::new(ptr_ty));
+    wave_bary_sig.params.push(AbiParam::new(types::I32));
+    let eval_wave_persp_varyings = module
+        .declare_function(
+            "vrooom_eval_wave_persp_varyings",
+            Linkage::Import,
+            &wave_bary_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     #[cfg(feature = "workload-hist")]
     let (hist_inline_sample, hist_inline_img_op) = {
         let mut hs_sig = Signature::new(cc);
@@ -503,6 +523,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         gs_emit_vertex,
         gs_end_primitive,
         idot_accsat_64,
+        eval_wave_persp_varyings,
         rq_zero,
         rq_init,
         rq_proceed,
@@ -560,6 +581,8 @@ pub(super) fn import_math_helpers(
     let gs_emit_vertex = module.declare_func_in_func(ids.gs_emit_vertex, func);
     let gs_end_primitive = module.declare_func_in_func(ids.gs_end_primitive, func);
     let idot_accsat_64 = module.declare_func_in_func(ids.idot_accsat_64, func);
+    let eval_wave_persp_varyings =
+        module.declare_func_in_func(ids.eval_wave_persp_varyings, func);
     let rq_zero = module.declare_func_in_func(ids.rq_zero, func);
     let rq_init = module.declare_func_in_func(ids.rq_init, func);
     let rq_proceed = module.declare_func_in_func(ids.rq_proceed, func);
@@ -602,6 +625,7 @@ pub(super) fn import_math_helpers(
         gs_emit_vertex,
         gs_end_primitive,
         idot_accsat_64,
+        eval_wave_persp_varyings,
         rq_zero,
         rq_init,
         rq_proceed,

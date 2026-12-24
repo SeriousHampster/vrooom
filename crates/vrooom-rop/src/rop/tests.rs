@@ -707,14 +707,14 @@ fn simd_rop_blend_and_resolve_match_scalar() {
     soa[64] = 1.5;
     soa[128] = f32::NAN;
 
-    // 1. Opaque + AlphaOver + AlphaOverSame + PremulOver + Additive (RGBA8 & BGRA8)
+    // 1. Opaque + AlphaOver + AlphaOverSame + PremulOver + Additive (RGBA8 & BGRA8, full & partial masks)
     for is_bgra in [false, true] {
         let mut t_op = init;
         unsafe {
             if is_bgra {
-                rt_tile_opaque_full_fast::<true>(&mut t_op, &soa);
+                rt_tile_opaque_full_fast::<true, true>(&mut t_op, u64::MAX, &soa);
             } else {
-                rt_tile_opaque_full_fast::<false>(&mut t_op, &soa);
+                rt_tile_opaque_full_fast::<false, true>(&mut t_op, u64::MAX, &soa);
             }
         }
         for i in 0..64 {
@@ -740,17 +740,24 @@ fn simd_rop_blend_and_resolve_match_scalar() {
         let mut t_aos = init;
         let mut t_pm = init;
         let mut t_add = init;
+        let part_mask: u64 = 0x0F0F_A5A5_1234_5678;
+        let mut t_part_op = init;
+        let mut t_part_ao = init;
         unsafe {
             if is_bgra {
-                rt_tile_alpha_over_fast::<true, false>(&mut t_ao, &soa);
-                rt_tile_alpha_over_fast::<true, true>(&mut t_aos, &soa);
-                rt_tile_premul_over_fast::<true>(&mut t_pm, &soa);
-                rt_tile_additive_fast::<true>(&mut t_add, &soa);
+                rt_tile_alpha_over_fast::<true, false, true>(&mut t_ao, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<true, true, true>(&mut t_aos, u64::MAX, &soa);
+                rt_tile_premul_over_fast::<true, true>(&mut t_pm, u64::MAX, &soa);
+                rt_tile_additive_fast::<true, true>(&mut t_add, u64::MAX, &soa);
+                rt_tile_opaque_full_fast::<true, false>(&mut t_part_op, part_mask, &soa);
+                rt_tile_alpha_over_fast::<true, false, false>(&mut t_part_ao, part_mask, &soa);
             } else {
-                rt_tile_alpha_over_fast::<false, false>(&mut t_ao, &soa);
-                rt_tile_alpha_over_fast::<false, true>(&mut t_aos, &soa);
-                rt_tile_premul_over_fast::<false>(&mut t_pm, &soa);
-                rt_tile_additive_fast::<false>(&mut t_add, &soa);
+                rt_tile_alpha_over_fast::<false, false, true>(&mut t_ao, u64::MAX, &soa);
+                rt_tile_alpha_over_fast::<false, true, true>(&mut t_aos, u64::MAX, &soa);
+                rt_tile_premul_over_fast::<false, true>(&mut t_pm, u64::MAX, &soa);
+                rt_tile_additive_fast::<false, true>(&mut t_add, u64::MAX, &soa);
+                rt_tile_opaque_full_fast::<false, false>(&mut t_part_op, part_mask, &soa);
+                rt_tile_alpha_over_fast::<false, false, false>(&mut t_part_ao, part_mask, &soa);
             }
         }
         for i in 0..64 {
@@ -774,6 +781,13 @@ fn simd_rop_blend_and_resolve_match_scalar() {
             assert_eq!(t_aos.0[i], e_aos, "alpha_over_same mismatch bgra={is_bgra} i={i}");
             assert_eq!(t_pm.0[i], e_pm, "premul_over mismatch bgra={is_bgra} i={i}");
             assert_eq!(t_add.0[i], e_add, "additive mismatch bgra={is_bgra} i={i}");
+            if ((part_mask >> i) & 1) != 0 {
+                assert_eq!(t_part_op.0[i], t_op.0[i], "partial opaque active mismatch bgra={is_bgra} i={i}");
+                assert_eq!(t_part_ao.0[i], e_ao, "partial alpha_over active mismatch bgra={is_bgra} i={i}");
+            } else {
+                assert_eq!(t_part_op.0[i], init.0[i], "partial opaque inactive clobbered bgra={is_bgra} i={i}");
+                assert_eq!(t_part_ao.0[i], init.0[i], "partial alpha_over inactive clobbered bgra={is_bgra} i={i}");
+            }
         }
     }
 

@@ -95,14 +95,19 @@ pub(super) fn simd_cmp_i32<S: Simd>(
 
 #[inline(always)]
 pub(super) fn simd_quantize_d24<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
+    #[cfg(target_arch = "x86_64")]
+    let zc = z.max(S::f32s::splat(simd, 0.0)).min(S::f32s::splat(simd, 1.0));
+    #[cfg(not(target_arch = "x86_64"))]
     let zc = z
         .max_precise(S::f32s::splat(simd, 0.0))
         .min_precise(S::f32s::splat(simd, 1.0));
     let scale = S::f64s::splat(simd, D24_MAX_F64);
     let (lo, hi) = zc.widen();
-    let lo_i = S::i64s::truncate_from((lo * scale).round_ties_even());
-    let hi_i = S::i64s::truncate_from((hi * scale).round_ties_even());
-    lo_i.narrow(hi_i)
+    // Every integer in 0..=16_777_215 (24-bit) is bit-exact in f32, so narrowing f64->f32
+    // after rounding uses hardware vcvtpd2ps + vcvttps2dq on AVX2 instead of scalarized f64->i64.
+    let lo_r = (lo * scale).round_ties_even();
+    let hi_r = (hi * scale).round_ties_even();
+    S::i32s::truncate_from(lo_r.narrow(hi_r))
         .max(S::i32s::splat(simd, 0))
         .min(S::i32s::splat(simd, 0x00FF_FFFF))
 }

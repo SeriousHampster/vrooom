@@ -758,7 +758,7 @@ impl GraphicsArena {
         }
 
         // Wave-level Depth/Stencil ROP.
-        let t_ds = if stats_on {
+        let t_ds = if stats_on && !skip_ds_after_fs {
             Some(std::time::Instant::now())
         } else {
             None

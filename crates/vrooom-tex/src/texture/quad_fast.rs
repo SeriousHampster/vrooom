@@ -1037,6 +1037,69 @@ pub(super) unsafe fn wave_level_info(
     Some((img.ptr.add(base_off as usize), mw, mh, stride))
 }
 
+pub(super) enum NearestMipFast {
+    Uniform(u32),
+    Divergent([u8; 16]),
+}
+
+/// Zero-copy fast LOD resolver for standard `GL_LINEAR_MIPMAP_NEAREST` /
+/// `GL_NEAREST_MIPMAP_NEAREST` (matching mag/min filter, zero bias/clamping):
+/// uses bit-exact IEEE-754 exponent shift and iterates only active quads via `trailing_zeros()`.
+#[inline(always)]
+pub(super) unsafe fn resolve_nearest_mip_fast(
+    img: &DescriptorImageBinding,
+    u_ptr: *const f32,
+    v_ptr: *const f32,
+    valid_qmask: u16,
+    max_mip_idx: u32,
+) -> NearestMipFast {
+    if max_mip_idx == 0 {
+        return NearestMipFast::Uniform(0);
+    }
+    let base_w = mip_dim(img.width, img.base_mip) as f32;
+    let base_h = mip_dim(img.height, img.base_mip) as f32;
+    let mut m0_arr = [0u8; 16];
+    let mut uniform = true;
+    let mut u_m0 = 0u32;
+    let mut first_q = true;
+    let mut rem = valid_qmask;
+    while rem != 0 {
+        let q = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let b = q * 4;
+        let u0 = *u_ptr.add(b);
+        let u1 = *u_ptr.add(b + 1);
+        let u2 = *u_ptr.add(b + 2);
+        let v0 = *v_ptr.add(b);
+        let v1 = *v_ptr.add(b + 1);
+        let v2 = *v_ptr.add(b + 2);
+        let dudx = (u1 - u0) * base_w;
+        let dvdx = (v1 - v0) * base_h;
+        let dudy = (u2 - u0) * base_w;
+        let dvdy = (v2 - v0) * base_h;
+        let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
+        let m = if !(rho_sq > 0.5) {
+            0u32
+        } else {
+            let bits = rho_sq.to_bits().wrapping_sub(1);
+            let exp = ((bits >> 23) as i32) - 126;
+            ((exp >> 1).max(0) as u32).min(max_mip_idx)
+        };
+        m0_arr[q] = m as u8;
+        if first_q {
+            u_m0 = m;
+            first_q = false;
+        } else if m != u_m0 {
+            uniform = false;
+        }
+    }
+    if uniform {
+        NearestMipFast::Uniform(u_m0)
+    } else {
+        NearestMipFast::Divergent(m0_arr)
+    }
+}
+
 pub(super) struct WaveLodPlan {
     pub(super) m0: [u32; 16],
     pub(super) m1: [u32; 16],
@@ -1049,7 +1112,7 @@ pub(super) struct WaveLodPlan {
     pub(super) u_lin: bool,
 }
 
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn resolve_wave_lod_for_req(
     img: &DescriptorImageBinding,

@@ -156,70 +156,92 @@ impl GraphicsArena {
             );
 
         if can_early_ds_tile {
-            let t_ds_early = if stats_on {
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            let overwrite_all = pre_live_mask == u64::MAX
-                && state.depth_write_enable
-                && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
-                && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT;
-            let (summary, dirty) = unsafe {
-                let z_tile_ptr = cache.get_depth_tile_ptr_mut(
-                    sub_idx,
-                    tile_px_x,
-                    tile_px_y,
-                    true,
-                    overwrite_all,
-                );
-                early_ds_tile_1x(
-                    z_tile_ptr,
-                    depth_att.format,
-                    tri,
-                    tile_px_x,
-                    tile_px_y,
-                    pre_live_mask,
-                    early_z_passed,
-                    state.depth_write_enable,
-                    state.depth_compare_op,
-                )
-                .unwrap()
-            };
-            if dirty {
-                cache.mark_depth_dirty(sub_idx);
-            }
-            if summary.wrote_any_depth {
-                early_depth_write_info = Some((
-                    summary.written_z_min,
-                    summary.written_z_max,
-                    summary.written_depth_count,
-                ));
-            }
-            if let Some(t0) = t_ds_early {
-                crate::stats::STATS
-                    .worker_ds_ns
-                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                if summary.surviving_mask != 0 {
-                    *stat_ds_surv += 1;
-                }
-            }
-            pre_live_mask = summary.surviving_mask;
-            if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
-                unsafe {
-                    (*state.occlusion_query_counter)
-                        .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
-                }
-            }
-            if pre_live_mask == 0 {
+            if state.depth_compare_op == sys::VK_COMPARE_OP_NEVER {
                 if stats_on {
                     *stat_ez_rej += 1;
                 }
-                return early_depth_write_info;
+                return None;
             }
-            w_exec_eff = expand_to_quad_exec(pre_live_mask);
-            early_z_passed = true;
-            early_ds_done = true;
+            if !state.depth_write_enable
+                && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
+            {
+                if stats_on {
+                    *stat_ds_surv += 1;
+                }
+                if !state.occlusion_query_counter.is_null() {
+                    unsafe {
+                        (*state.occlusion_query_counter)
+                            .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
+                    }
+                }
+                early_z_passed = true;
+                early_ds_done = true;
+            } else {
+                let t_ds_early = if stats_on {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                let overwrite_all = pre_live_mask == u64::MAX
+                    && state.depth_write_enable
+                    && (early_z_passed || state.depth_compare_op == sys::VK_COMPARE_OP_ALWAYS)
+                    && depth_att.format != sys::VK_FORMAT_D24_UNORM_S8_UINT;
+                let (summary, dirty) = unsafe {
+                    let z_tile_ptr = cache.get_depth_tile_ptr_mut(
+                        sub_idx,
+                        tile_px_x,
+                        tile_px_y,
+                        true,
+                        overwrite_all,
+                    );
+                    early_ds_tile_1x(
+                        z_tile_ptr,
+                        depth_att.format,
+                        tri,
+                        tile_px_x,
+                        tile_px_y,
+                        pre_live_mask,
+                        early_z_passed,
+                        state.depth_write_enable,
+                        state.depth_compare_op,
+                    )
+                    .unwrap()
+                };
+                if dirty {
+                    cache.mark_depth_dirty(sub_idx);
+                }
+                if summary.wrote_any_depth {
+                    early_depth_write_info = Some((
+                        summary.written_z_min,
+                        summary.written_z_max,
+                        summary.written_depth_count,
+                    ));
+                }
+                if let Some(t0) = t_ds_early {
+                    crate::stats::STATS
+                        .worker_ds_ns
+                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    if summary.surviving_mask != 0 {
+                        *stat_ds_surv += 1;
+                    }
+                }
+                pre_live_mask = summary.surviving_mask;
+                if pre_live_mask != 0 && !state.occlusion_query_counter.is_null() {
+                    unsafe {
+                        (*state.occlusion_query_counter)
+                            .fetch_add(pre_live_mask.count_ones() as u64, Ordering::Relaxed);
+                    }
+                }
+                if pre_live_mask == 0 {
+                    if stats_on {
+                        *stat_ez_rej += 1;
+                    }
+                    return early_depth_write_info;
+                }
+                w_exec_eff = expand_to_quad_exec(pre_live_mask);
+                early_z_passed = true;
+                early_ds_done = true;
+            }
         }
 
         if !early_ds_done
@@ -937,14 +959,24 @@ impl GraphicsArena {
                 let base = rt * 256;
                 let rt_soa: &[f32; 256] =
                     unsafe { &*(out_color_ptr.add(base) as *const [f32; 256]) };
-                if is_noop_alpha_over_wave(
-                    state.color_targets[rt].format,
-                    &state.color_blends[rt],
-                    pipe.logic_op_enable,
-                    surviving_mask,
-                    rt_soa,
-                    state.alpha_to_one_enable,
-                ) {
+                let blend = &state.color_blends[rt];
+                if blend.enable
+                    && !pipe.logic_op_enable
+                    && !state.alpha_to_one_enable
+                    && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                    && matches!(
+                        blend.src_color,
+                        sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
+                    )
+                    && is_noop_alpha_over_wave(
+                        state.color_targets[rt].format,
+                        blend,
+                        pipe.logic_op_enable,
+                        surviving_mask,
+                        rt_soa,
+                        state.alpha_to_one_enable,
+                    )
+                {
                     continue;
                 }
                 if state.track_subpass_dirty {
@@ -1877,14 +1909,24 @@ impl GraphicsArena {
                         }
                         let rt_soa: &[f32; 256] =
                             unsafe { &*(out_color_ptr.add(rt * 256) as *const [f32; 256]) };
-                        if is_noop_alpha_over_wave(
-                            state.color_targets[rt].format,
-                            &state.color_blends[rt],
-                            pipe.logic_op_enable,
-                            surv,
-                            rt_soa,
-                            state.alpha_to_one_enable,
-                        ) {
+                        let blend = &state.color_blends[rt];
+                        if blend.enable
+                            && !pipe.logic_op_enable
+                            && !state.alpha_to_one_enable
+                            && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                            && matches!(
+                                blend.src_color,
+                                sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
+                            )
+                            && is_noop_alpha_over_wave(
+                                state.color_targets[rt].format,
+                                blend,
+                                pipe.logic_op_enable,
+                                surv,
+                                rt_soa,
+                                state.alpha_to_one_enable,
+                            )
+                        {
                             continue;
                         }
                         if state.track_subpass_dirty {
@@ -2464,14 +2506,24 @@ impl GraphicsArena {
                 }
                 let rt_soa: &[f32; 256] =
                     unsafe { &*(out_color_ptr.add(rt * 256) as *const [f32; 256]) };
-                if is_noop_alpha_over_wave(
-                    state.color_targets[rt].format,
-                    &state.color_blends[rt],
-                    pipe.logic_op_enable,
-                    surviving_mask,
-                    rt_soa,
-                    state.alpha_to_one_enable,
-                ) {
+                let blend = &state.color_blends[rt];
+                if blend.enable
+                    && !pipe.logic_op_enable
+                    && !state.alpha_to_one_enable
+                    && blend.dst_color == sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                    && matches!(
+                        blend.src_color,
+                        sys::VK_BLEND_FACTOR_SRC_ALPHA | sys::VK_BLEND_FACTOR_ONE
+                    )
+                    && is_noop_alpha_over_wave(
+                        state.color_targets[rt].format,
+                        blend,
+                        pipe.logic_op_enable,
+                        surviving_mask,
+                        rt_soa,
+                        state.alpha_to_one_enable,
+                    )
+                {
                     continue;
                 }
                 if state.track_subpass_dirty {

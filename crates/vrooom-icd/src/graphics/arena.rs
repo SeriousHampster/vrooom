@@ -1540,10 +1540,121 @@ impl GraphicsArena {
             None
         };
 
+        // Precompute linear per-tile depth bounds plane once per triangle per super-tile so
+        // per-tile Hi-Z runs in ~5 scalar FP ops (no 4× eval_depth_at or f64 round_ties_even)
+        // and rejects occluded tiles BEFORE `evaluate_tile_8x8` rasterization.
+        let hiz_active = can_hiz && kill != crate::stats::KillStage::AfterBin;
+        let hiz_pre_rast = hiz_active && stencil_allows_ez;
+        let (hiz_z_start_00, hiz_dz_tx, hiz_dz_ty, hiz_z_min_off, hiz_z_max_off, hiz_plane_finite) =
+            if hiz_active {
+                let (off0, span) = if MSAA || state.sample_locations_custom {
+                    (0.0f64, 8.0f64)
+                } else {
+                    (0.5f64, 7.0f64)
+                };
+                let db1_dx64 = tri.db1_dx as f64;
+                let db1_dy64 = tri.db1_dy as f64;
+                let db2_dx64 = tri.db2_dx as f64;
+                let db2_dy64 = tri.db2_dy as f64;
+                let dz10_64 = tri.dz10 as f64;
+                let dz20_64 = tri.dz20 as f64;
+                let dz_dx64 = db1_dx64 * dz10_64 + db2_dx64 * dz20_64;
+                let dz_dy64 = db1_dy64 * dz10_64 + db2_dy64 * dz20_64;
+                let dz_tx = (dz_dx64 * 8.0) as f32;
+                let dz_ty = (dz_dy64 * 8.0) as f32;
+                let span_x = dz_dx64 * span;
+                let span_y = dz_dy64 * span;
+                let z_min_off = (span_x.min(0.0) + span_y.min(0.0)) as f32;
+                let z_max_off = (span_x.max(0.0) + span_y.max(0.0)) as f32;
+                let dx0 = (tx0 * 8) as f64 + off0 - tri.x0 as f64;
+                let dy0 = (ty0 * 8) as f64 + off0 - tri.y0 as f64;
+                let z_start = (tri.z0 as f64
+                    + (dx0 * db1_dx64 + dy0 * db1_dy64) * dz10_64
+                    + (dx0 * db2_dx64 + dy0 * db2_dy64) * dz20_64)
+                    as f32;
+                let finite = z_start.is_finite()
+                    && dz_tx.is_finite()
+                    && dz_ty.is_finite()
+                    && z_min_off.is_finite()
+                    && z_max_off.is_finite();
+                (z_start, dz_tx, dz_ty, z_min_off, z_max_off, finite)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0, false)
+            };
+        let (hiz_is_unorm, hiz_base_margin) = match state.depth_target.format {
+            sys::VK_FORMAT_D24_UNORM_S8_UINT | sys::VK_FORMAT_X8_D24_UNORM_PACK32 => {
+                (true, 1.5f32 / 16_777_215.0)
+            }
+            sys::VK_FORMAT_D16_UNORM | sys::VK_FORMAT_D16_UNORM_S8_UINT => {
+                (true, 1.5f32 / 65_535.0)
+            }
+            _ => (false, 1.0f32 / 16_777_215.0),
+        };
+        let hiz_clamp_active = tri.z_clamp_min.is_finite();
+        let eval_tile_hiz = |tile_idx: usize, z00: f32| -> HiZResult {
+            let (tz_min, tz_max) = if hiz_plane_finite {
+                let mut z_lo = z00 + hiz_z_min_off;
+                let mut z_hi = z00 + hiz_z_max_off;
+                if z_lo.is_finite() && z_hi.is_finite() {
+                    if hiz_clamp_active {
+                        z_lo = z_lo.clamp(tri.z_clamp_min, tri.z_clamp_max);
+                        z_hi = z_hi.clamp(tri.z_clamp_min, tri.z_clamp_max);
+                    }
+                    let scale = z00.abs().max(z_lo.abs()).max(z_hi.abs());
+                    let margin = hiz_base_margin + scale * 2e-6;
+                    if hiz_is_unorm {
+                        (
+                            (z_lo.clamp(0.0, 1.0) - margin).max(0.0),
+                            (z_hi.clamp(0.0, 1.0) + margin).min(1.0),
+                        )
+                    } else {
+                        (z_lo - margin, z_hi + margin)
+                    }
+                } else {
+                    (f32::NEG_INFINITY, f32::INFINITY)
+                }
+            } else {
+                (f32::NEG_INFINITY, f32::INFINITY)
+            };
+            unsafe {
+                self.hiz
+                    .test_tile(tile_idx, state.depth_compare_op, tz_min, tz_max)
+            }
+        };
+
         for ty in ty0..ty1 {
             let tile_px_y = ty * 8;
+            let z_row = hiz_z_start_00 + ((ty - ty0) as f32) * hiz_dz_ty;
             for tx in tx0..tx1 {
                 let tile_px_x = tx * 8;
+                let tile_idx = morton_tile_idx(tx as u32, ty as u32);
+                let z00 = z_row + ((tx - tx0) as f32) * hiz_dz_tx;
+
+                // Pre-rasterization per-8×8-tile Hi-Z check (zero atomics under ST_OWNED!).
+                let tile_hiz_res = if hiz_pre_rast {
+                    let t_hiz = if stats_on {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+                    let res = eval_tile_hiz(tile_idx, z00);
+                    if let Some(t0) = t_hiz {
+                        crate::stats::STATS
+                            .worker_hiz_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    if res == HiZResult::TrivialReject {
+                        if stats_on {
+                            *stat_waves_enq += 1;
+                            *stat_hiz_rej += 1;
+                        }
+                        continue;
+                    }
+                    res
+                } else {
+                    HiZResult::Indeterminate
+                };
+
                 let (tile_exec, tile_live, mut tile_msaa) = if MSAA {
                     let mut eval = if st_full {
                         TileEvalMsaa4::FULL
@@ -1603,54 +1714,28 @@ impl GraphicsArena {
                     }
                     continue;
                 }
-                let tile_idx = morton_tile_idx(tx as u32, ty as u32);
                 if stats_on {
                     *stat_tiles += 1;
                 }
 
-                // Per-8×8-tile Hi-Z check (zero atomics under ST_OWNED!).
-                let t_hiz = if stats_on {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                let tile_hiz_res = if can_hiz {
-                    let (tz_min_raw, tz_max_raw) = if MSAA || state.sample_locations_custom {
-                        tri.tile_depth_bounds_msaa(tile_px_x, tile_px_y)
+                // When stencil prevents early-Z rejection, still query Hi-Z for TrivialAccept
+                // / TrivialReject hints to the depth/stencil ROP stage.
+                let tile_hiz_res = if hiz_active && !hiz_pre_rast {
+                    let t_hiz = if stats_on {
+                        Some(std::time::Instant::now())
                     } else {
-                        tri.tile_depth_bounds(tile_px_x, tile_px_y)
+                        None
                     };
-                    let tz_min = crate::depth_stencil::quantize_depth_for_format(
-                        state.depth_target.format,
-                        tz_min_raw,
-                    );
-                    let tz_max = crate::depth_stencil::quantize_depth_for_format(
-                        state.depth_target.format,
-                        tz_max_raw,
-                    );
-                    let res = unsafe {
-                        self.hiz
-                            .test_tile(tile_idx, state.depth_compare_op, tz_min, tz_max)
-                    };
-                    if res == HiZResult::TrivialReject && stencil_allows_ez {
-                        if let Some(t0) = t_hiz {
-                            *stat_waves_enq += 1;
-                            *stat_hiz_rej += 1;
-                            crate::stats::STATS
-                                .worker_hiz_ns
-                                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        }
-                        continue;
+                    let res = eval_tile_hiz(tile_idx, z00);
+                    if let Some(t0) = t_hiz {
+                        crate::stats::STATS
+                            .worker_hiz_ns
+                            .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     res
                 } else {
-                    HiZResult::Indeterminate
+                    tile_hiz_res
                 };
-                if let Some(t0) = t_hiz {
-                    crate::stats::STATS
-                        .worker_hiz_ns
-                        .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
 
                 let mut tile_wrote_depth = false;
                 let mut tile_z_min = f32::INFINITY;

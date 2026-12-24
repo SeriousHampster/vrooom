@@ -94,34 +94,92 @@ pub(super) fn simd_cmp_i32<S: Simd>(
 }
 
 #[inline(always)]
-pub(super) fn simd_quantize_d24<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
+fn tile_z_plane(tri: &TriangleSetup, tile_px_x: i32, tile_px_y: i32) -> (f32, f32, f32) {
+    let dx0 = tile_px_x as f64 - tri.x0 as f64;
+    let dy0 = tile_px_y as f64 - tri.y0 as f64;
+    let db1_dx = tri.db1_dx as f64;
+    let db1_dy = tri.db1_dy as f64;
+    let db2_dx = tri.db2_dx as f64;
+    let db2_dy = tri.db2_dy as f64;
+    let dz10 = tri.dz10 as f64;
+    let dz20 = tri.dz20 as f64;
+    let dz_dx = (db1_dx * dz10 + db2_dx * dz20) as f32;
+    let dz_dy = (db1_dy * dz10 + db2_dy * dz20) as f32;
+    let b1_0 = dx0 * db1_dx + dy0 * db1_dy;
+    let b2_0 = dx0 * db2_dx + dy0 * db2_dy;
+    let z_org = (tri.z0 as f64 + b1_0 * dz10 + b2_0 * dz20) as f32;
+    (z_org, dz_dx, dz_dy)
+}
+
+#[inline(always)]
+fn clamp_f32_fast<S: Simd>(z: S::f32s, lo: S::f32s, hi: S::f32s) -> S::f32s {
     #[cfg(target_arch = "x86_64")]
-    let zc = z.max(S::f32s::splat(simd, 0.0)).min(S::f32s::splat(simd, 1.0));
+    {
+        z.max(lo).min(hi)
+    }
     #[cfg(not(target_arch = "x86_64"))]
-    let zc = z
-        .max_precise(S::f32s::splat(simd, 0.0))
-        .min_precise(S::f32s::splat(simd, 1.0));
-    let scale = S::f64s::splat(simd, D24_MAX_F64);
+    {
+        z.max_precise(lo).min_precise(hi)
+    }
+}
+
+#[inline(always)]
+fn simd_quantize_d24_bounds<S: Simd>(
+    z: S::f32s,
+    eff_lo: S::f32s,
+    eff_hi: S::f32s,
+    scale: S::f64s,
+    zero_i: S::i32s,
+    max_i: S::i32s,
+) -> S::i32s {
+    let zc = clamp_f32_fast::<S>(z, eff_lo, eff_hi);
     let (lo, hi) = zc.widen();
-    // Every integer in 0..=16_777_215 (24-bit) is bit-exact in f32, so narrowing f64->f32
-    // after rounding uses hardware vcvtpd2ps + vcvttps2dq on AVX2 instead of scalarized f64->i64.
     let lo_r = (lo * scale).round_ties_even();
     let hi_r = (hi * scale).round_ties_even();
     S::i32s::truncate_from(lo_r.narrow(hi_r))
-        .max(S::i32s::splat(simd, 0))
-        .min(S::i32s::splat(simd, 0x00FF_FFFF))
+        .max(zero_i)
+        .min(max_i)
+}
+
+#[inline(always)]
+fn simd_quantize_d16_bounds<S: Simd>(
+    z: S::f32s,
+    eff_lo: S::f32s,
+    eff_hi: S::f32s,
+    d16_max: S::f32s,
+    half: S::f32s,
+    zero_i: S::i32s,
+    max_i: S::i32s,
+) -> S::i32s {
+    let zc = clamp_f32_fast::<S>(z, eff_lo, eff_hi);
+    S::i32s::truncate_from(zc.mul_add(d16_max, half))
+        .max(zero_i)
+        .min(max_i)
+}
+
+#[inline(always)]
+pub(super) fn simd_quantize_d24<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
+    simd_quantize_d24_bounds::<S>(
+        z,
+        S::f32s::splat(simd, 0.0),
+        S::f32s::splat(simd, 1.0),
+        S::f64s::splat(simd, D24_MAX_F64),
+        S::i32s::splat(simd, 0),
+        S::i32s::splat(simd, 0x00FF_FFFF),
+    )
 }
 
 #[inline(always)]
 pub(super) fn simd_quantize_d16<S: Simd>(simd: S, z: S::f32s) -> S::i32s {
-    let zc = z
-        .max_precise(S::f32s::splat(simd, 0.0))
-        .min_precise(S::f32s::splat(simd, 1.0));
-    let d16_max = S::f32s::splat(simd, D16_MAX);
-    let half = S::f32s::splat(simd, 0.5);
-    S::i32s::truncate_from(zc.mul_add(d16_max, half))
-        .max(S::i32s::splat(simd, 0))
-        .min(S::i32s::splat(simd, 0xFFFF))
+    simd_quantize_d16_bounds::<S>(
+        z,
+        S::f32s::splat(simd, 0.0),
+        S::f32s::splat(simd, 1.0),
+        S::f32s::splat(simd, D16_MAX),
+        S::f32s::splat(simd, 0.5),
+        S::i32s::splat(simd, 0),
+        S::i32s::splat(simd, 0xFFFF),
+    )
 }
 
 #[inline(always)]
@@ -171,15 +229,11 @@ fn early_z_tile_d32f_simd<S: Simd>(
     tile_px_y: i32,
     live_mask: u64,
 ) -> u64 {
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let clamp_active = tri.z_clamp_min.is_finite();
     let zmin = S::f32s::splat(simd, tri.z_clamp_min);
     let zmax = S::f32s::splat(simd, tri.z_clamp_max);
 
@@ -189,12 +243,14 @@ fn early_z_tile_d32f_simd<S: Simd>(
     let mut lane = 0usize;
     while lane < 64 {
         if ((live_mask >> lane) & chunk_mask_bits) != 0 {
-            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
+            let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+            let src_z = if clamp_active {
+                clamp_f32_fast::<S>(z_raw, zmin, zmax)
+            } else {
+                z_raw
+            };
             let dst_z = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
             let bits = simd_cmp_f32(simd, src_z, dst_z, cmp).to_bitmask() & chunk_mask_bits;
             pass_mask |= bits << lane;
@@ -214,17 +270,14 @@ fn early_z_tile_d24_simd<S: Simd>(
     tile_px_y: i32,
     live_mask: u64,
 ) -> u64 {
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
-    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
-    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let eff_lo = S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0));
+    let eff_hi = S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0));
+    let scale = S::f64s::splat(simd, D24_MAX_F64);
+    let zero_i = S::i32s::splat(simd, 0);
     let d24_mask = S::i32s::splat(simd, 0x00FF_FFFF);
 
     let w = S::f32s::LEN;
@@ -233,13 +286,10 @@ fn early_z_tile_d24_simd<S: Simd>(
     let mut lane = 0usize;
     while lane < 64 {
         if ((live_mask >> lane) & chunk_mask_bits) != 0 {
-            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
-            let src_q = simd_quantize_d24(simd, src_z);
+            let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+            let src_q = simd_quantize_d24_bounds::<S>(z_raw, eff_lo, eff_hi, scale, zero_i, d24_mask);
             let dst_q =
                 S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>() & d24_mask;
             let bits = simd_cmp_i32(simd, src_q, dst_q, cmp).to_bitmask() & chunk_mask_bits;
@@ -260,17 +310,16 @@ unsafe fn early_z_tile_d16_simd<S: Simd>(
     tile_px_y: i32,
     live_mask: u64,
 ) -> u64 {
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
-    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
-    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let eff_lo = S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0));
+    let eff_hi = S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0));
+    let d16_max = S::f32s::splat(simd, D16_MAX);
+    let half = S::f32s::splat(simd, 0.5);
+    let zero_i = S::i32s::splat(simd, 0);
+    let max_i = S::i32s::splat(simd, 0xFFFF);
 
     let w = S::f32s::LEN;
     let w16 = S::u16s::LEN;
@@ -286,13 +335,12 @@ unsafe fn early_z_tile_d16_simd<S: Simd>(
             for (half_i, dst_u32) in [(0usize, dst_lo), (w, dst_hi)] {
                 let l = lane + half_i;
                 if ((live_mask >> l) & chunk_mask_w) != 0 {
-                    let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[l..l + w]);
-                    let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[l..l + w]);
-                    let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-                    let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-                    let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-                    let src_z = z_raw.max_precise(zmin).min_precise(zmax);
-                    let src_q = simd_quantize_d16(simd, src_z);
+                    let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[l..l + w]);
+                    let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[l..l + w]);
+                    let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+                    let src_q = simd_quantize_d16_bounds::<S>(
+                        z_raw, eff_lo, eff_hi, d16_max, half, zero_i, max_i,
+                    );
                     let dst_q = dst_u32.bitcast::<S::i32s>();
                     let bits = simd_cmp_i32(simd, src_q, dst_q, cmp).to_bitmask() & chunk_mask_w;
                     pass_mask |= bits << l;
@@ -374,15 +422,11 @@ fn early_ds_tile_d32f_simd<S: Simd>(
         );
     }
 
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let clamp_active = tri.z_clamp_min.is_finite();
     let zmin = S::f32s::splat(simd, tri.z_clamp_min);
     let zmax = S::f32s::splat(simd, tri.z_clamp_max);
 
@@ -397,12 +441,14 @@ fn early_ds_tile_d32f_simd<S: Simd>(
         while lane < 64 {
             let mc = (live_mask >> lane) & chunk_bits;
             if mc != 0 {
-                let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-                let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-                let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-                let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-                let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-                let src_z = z_raw.max_precise(zmin).min_precise(zmax);
+                let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+                let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+                let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+                let src_z = if clamp_active {
+                    clamp_f32_fast::<S>(z_raw, zmin, zmax)
+                } else {
+                    z_raw
+                };
                 if mc == chunk_bits {
                     src_z.store_slice(&mut z_tile[lane..lane + w]);
                     any_nan = any_nan | src_z.is_nan();
@@ -442,12 +488,14 @@ fn early_ds_tile_d32f_simd<S: Simd>(
     while lane < 64 {
         let mc = (live_mask >> lane) & chunk_bits;
         if mc != 0 {
-            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_z = z_raw.max_precise(zmin).min_precise(zmax);
+            let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+            let src_z = if clamp_active {
+                clamp_f32_fast::<S>(z_raw, zmin, zmax)
+            } else {
+                z_raw
+            };
             let dst_z = S::f32s::from_slice(simd, &z_tile[lane..lane + w]);
             let mut cm = simd_cmp_f32(simd, src_z, dst_z, cmp);
             if mc != chunk_bits {
@@ -471,6 +519,88 @@ fn early_ds_tile_d32f_simd<S: Simd>(
         } else {
             (vmin.reduce_min(), vmax.reduce_max())
         }
+    } else {
+        (f32::INFINITY, f32::NEG_INFINITY)
+    };
+    (
+        DepthTileSummary {
+            surviving_mask: surviving,
+            wrote_any_depth: write_cnt > 0,
+            written_z_min,
+            written_z_max,
+            written_depth_count: write_cnt,
+        },
+        write_cnt > 0,
+    )
+}
+
+/// Specialized compare+write loop for `early_ds_tile_d24_simd` so `cmp` is resolved once
+/// outside the 8-iteration loop instead of branching on a jump table per vector.
+#[inline(always)]
+fn early_ds_tile_d24_cmp_loop<S: Simd, const PRESERVE_STENCIL: bool, const CMP_CONST: u32>(
+    simd: S,
+    z_tile: &mut [u32; 64],
+    live_mask: u64,
+    write_depth: bool,
+    cmp_dyn: sys::VkCompareOp,
+    z_org: S::f32s,
+    dz_dx: S::f32s,
+    dz_dy: S::f32s,
+    eff_lo: S::f32s,
+    eff_hi: S::f32s,
+) -> (DepthTileSummary, bool) {
+    let scale = S::f64s::splat(simd, D24_MAX_F64);
+    let zero_i = S::i32s::splat(simd, 0);
+    let d24_mask = S::i32s::splat(simd, 0x00FF_FFFF);
+    let s8_mask = S::i32s::splat(simd, 0xFF00_0000u32 as i32);
+
+    let w = S::f32s::LEN;
+    let chunk_bits = (1u64 << w) - 1;
+    let mut vmin = S::i32s::splat(simd, i32::MAX);
+    let mut vmax = S::i32s::splat(simd, 0);
+    let mut surviving = 0u64;
+    let mut lane = 0usize;
+    while lane < 64 {
+        let mc = (live_mask >> lane) & chunk_bits;
+        if mc != 0 {
+            let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+            let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+            let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+            let src_q =
+                simd_quantize_d24_bounds::<S>(z_raw, eff_lo, eff_hi, scale, zero_i, d24_mask);
+            let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>();
+            let dst_q = dst_w & d24_mask;
+            let mut cm = match CMP_CONST {
+                sys::VK_COMPARE_OP_LESS => src_q.simd_lt(dst_q),
+                sys::VK_COMPARE_OP_LESS_OR_EQUAL => src_q.simd_le(dst_q),
+                _ => simd_cmp_i32(simd, src_q, dst_q, cmp_dyn),
+            };
+            if mc != chunk_bits {
+                cm = cm & S::mask32s::from_bitmask(simd, mc);
+            }
+            let bits = cm.to_bitmask() & chunk_bits;
+            surviving |= bits << lane;
+            if write_depth && bits != 0 {
+                let new_w = if PRESERVE_STENCIL {
+                    (dst_w & s8_mask) | src_q
+                } else {
+                    src_q
+                };
+                cm.select(new_w, dst_w)
+                    .bitcast::<S::u32s>()
+                    .store_slice(&mut z_tile[lane..lane + w]);
+                vmin = cm.select(vmin.min(src_q), vmin);
+                vmax = cm.select(vmax.max(src_q), vmax);
+            }
+        }
+        lane += w;
+    }
+    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
+    let (written_z_min, written_z_max) = if write_cnt > 0 {
+        (
+            d24_to_f32(vmin.reduce_min() as u32),
+            d24_to_f32(vmax.reduce_max() as u32),
+        )
     } else {
         (f32::INFINITY, f32::NEG_INFINITY)
     };
@@ -526,36 +656,33 @@ fn early_ds_tile_d24_simd<S: Simd, const PRESERVE_STENCIL: bool>(
         );
     }
 
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
-    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
-    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
-    let d24_mask = S::i32s::splat(simd, 0x00FF_FFFF);
-    let s8_mask = S::i32s::splat(simd, 0xFF00_0000u32 as i32);
-
-    let w = S::f32s::LEN;
-    let chunk_bits = (1u64 << w) - 1;
-    let mut vmin = S::i32s::splat(simd, i32::MAX);
-    let mut vmax = S::i32s::splat(simd, 0);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let eff_lo = S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0));
+    let eff_hi = S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0));
 
     if trivial_pass {
+        let scale = S::f64s::splat(simd, D24_MAX_F64);
+        let zero_i = S::i32s::splat(simd, 0);
+        let d24_mask = S::i32s::splat(simd, 0x00FF_FFFF);
+        let s8_mask = S::i32s::splat(simd, 0xFF00_0000u32 as i32);
+
+        let w = S::f32s::LEN;
+        let chunk_bits = (1u64 << w) - 1;
+        let mut vmin = S::i32s::splat(simd, i32::MAX);
+        let mut vmax = S::i32s::splat(simd, 0);
+
         let mut lane = 0usize;
         while lane < 64 {
             let mc = (live_mask >> lane) & chunk_bits;
             if mc != 0 {
-                let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-                let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-                let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-                let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-                let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-                let src_q = simd_quantize_d24(simd, z_raw.max_precise(zmin).min_precise(zmax));
+                let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
+                let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
+                let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+                let src_q =
+                    simd_quantize_d24_bounds::<S>(z_raw, eff_lo, eff_hi, scale, zero_i, d24_mask);
                 if mc == chunk_bits {
                     let new_w = if PRESERVE_STENCIL {
                         let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w])
@@ -598,59 +725,52 @@ fn early_ds_tile_d24_simd<S: Simd, const PRESERVE_STENCIL: bool>(
         );
     }
 
-    let mut surviving = 0u64;
-    let mut lane = 0usize;
-    while lane < 64 {
-        let mc = (live_mask >> lane) & chunk_bits;
-        if mc != 0 {
-            let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[lane..lane + w]);
-            let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[lane..lane + w]);
-            let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-            let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-            let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-            let src_q = simd_quantize_d24(simd, z_raw.max_precise(zmin).min_precise(zmax));
-            let dst_w = S::u32s::from_slice(simd, &z_tile[lane..lane + w]).bitcast::<S::i32s>();
-            let dst_q = dst_w & d24_mask;
-            let mut cm = simd_cmp_i32(simd, src_q, dst_q, cmp);
-            if mc != chunk_bits {
-                cm = cm & S::mask32s::from_bitmask(simd, mc);
-            }
-            let bits = cm.to_bitmask() & chunk_bits;
-            surviving |= bits << lane;
-            if write_depth && bits != 0 {
-                let new_w = if PRESERVE_STENCIL {
-                    (dst_w & s8_mask) | src_q
-                } else {
-                    src_q
-                };
-                cm.select(new_w, dst_w)
-                    .bitcast::<S::u32s>()
-                    .store_slice(&mut z_tile[lane..lane + w]);
-                vmin = cm.select(vmin.min(src_q), vmin);
-                vmax = cm.select(vmax.max(src_q), vmax);
-            }
-        }
-        lane += w;
+    match cmp {
+        sys::VK_COMPARE_OP_LESS_OR_EQUAL => early_ds_tile_d24_cmp_loop::<
+            S,
+            PRESERVE_STENCIL,
+            { sys::VK_COMPARE_OP_LESS_OR_EQUAL },
+        >(
+            simd,
+            z_tile,
+            live_mask,
+            write_depth,
+            cmp,
+            z_org,
+            dz_dx,
+            dz_dy,
+            eff_lo,
+            eff_hi,
+        ),
+        sys::VK_COMPARE_OP_LESS => early_ds_tile_d24_cmp_loop::<
+            S,
+            PRESERVE_STENCIL,
+            { sys::VK_COMPARE_OP_LESS },
+        >(
+            simd,
+            z_tile,
+            live_mask,
+            write_depth,
+            cmp,
+            z_org,
+            dz_dx,
+            dz_dy,
+            eff_lo,
+            eff_hi,
+        ),
+        _ => early_ds_tile_d24_cmp_loop::<S, PRESERVE_STENCIL, { u32::MAX }>(
+            simd,
+            z_tile,
+            live_mask,
+            write_depth,
+            cmp,
+            z_org,
+            dz_dx,
+            dz_dy,
+            eff_lo,
+            eff_hi,
+        ),
     }
-    let write_cnt = if write_depth { surviving.count_ones() } else { 0 };
-    let (written_z_min, written_z_max) = if write_cnt > 0 {
-        (
-            d24_to_f32(vmin.reduce_min() as u32),
-            d24_to_f32(vmax.reduce_max() as u32),
-        )
-    } else {
-        (f32::INFINITY, f32::NEG_INFINITY)
-    };
-    (
-        DepthTileSummary {
-            surviving_mask: surviving,
-            wrote_any_depth: write_cnt > 0,
-            written_z_min,
-            written_z_max,
-            written_depth_count: write_cnt,
-        },
-        write_cnt > 0,
-    )
 }
 
 /// Fused native-width SIMD Early Depth Test + Write directly on a D16_UNORM quad-linear tile.
@@ -692,17 +812,16 @@ unsafe fn early_ds_tile_d16_simd<S: Simd>(
         );
     }
 
-    let base_dx = S::f32s::splat(simd, tile_px_x as f32 - tri.x0);
-    let base_dy = S::f32s::splat(simd, tile_px_y as f32 - tri.y0);
-    let db1_dx = S::f32s::splat(simd, tri.db1_dx);
-    let db1_dy = S::f32s::splat(simd, tri.db1_dy);
-    let db2_dx = S::f32s::splat(simd, tri.db2_dx);
-    let db2_dy = S::f32s::splat(simd, tri.db2_dy);
-    let z0 = S::f32s::splat(simd, tri.z0);
-    let dz10 = S::f32s::splat(simd, tri.dz10);
-    let dz20 = S::f32s::splat(simd, tri.dz20);
-    let zmin = S::f32s::splat(simd, tri.z_clamp_min);
-    let zmax = S::f32s::splat(simd, tri.z_clamp_max);
+    let (z_org_s, dz_dx_s, dz_dy_s) = tile_z_plane(tri, tile_px_x, tile_px_y);
+    let z_org = S::f32s::splat(simd, z_org_s);
+    let dz_dx = S::f32s::splat(simd, dz_dx_s);
+    let dz_dy = S::f32s::splat(simd, dz_dy_s);
+    let eff_lo = S::f32s::splat(simd, tri.z_clamp_min.clamp(0.0, 1.0));
+    let eff_hi = S::f32s::splat(simd, tri.z_clamp_max.clamp(0.0, 1.0));
+    let d16_max = S::f32s::splat(simd, D16_MAX);
+    let half = S::f32s::splat(simd, 0.5);
+    let zero_i = S::i32s::splat(simd, 0);
+    let max_i = S::i32s::splat(simd, 0xFFFF);
 
     let w = S::f32s::LEN;
     let w16 = S::u16s::LEN;
@@ -723,12 +842,12 @@ unsafe fn early_ds_tile_d16_simd<S: Simd>(
                 let l = lane + hi_idx * w;
                 let mc = (live_mask >> l) & chunk_w;
                 if mc != 0 {
-                    let dx = base_dx + S::f32s::from_slice(simd, &TILE_CENTER_X[l..l + w]);
-                    let dy = base_dy + S::f32s::from_slice(simd, &TILE_CENTER_Y[l..l + w]);
-                    let b1 = dy.mul_add(db1_dy, dx * db1_dx);
-                    let b2 = dy.mul_add(db2_dy, dx * db2_dx);
-                    let z_raw = b2.mul_add(dz20, b1.mul_add(dz10, z0));
-                    let src_q = simd_quantize_d16(simd, z_raw.max_precise(zmin).min_precise(zmax));
+                    let cx = S::f32s::from_slice(simd, &TILE_CENTER_X[l..l + w]);
+                    let cy = S::f32s::from_slice(simd, &TILE_CENTER_Y[l..l + w]);
+                    let z_raw = cy.mul_add(dz_dy, cx.mul_add(dz_dx, z_org));
+                    let src_q = simd_quantize_d16_bounds::<S>(
+                        z_raw, eff_lo, eff_hi, d16_max, half, zero_i, max_i,
+                    );
                     if trivial_pass {
                         surviving |= mc << l;
                         if write_depth {

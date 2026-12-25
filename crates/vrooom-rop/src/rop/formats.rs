@@ -95,6 +95,17 @@ pub(super) fn encode_ufloat_n(v: f32, mant_bits: u32) -> u32 {
     if v <= 0.0 {
         return 0;
     }
+    // Vulkan fp11/fp10: finite values above max finite saturate; +Inf remains +Inf.
+    if v.is_finite() {
+        let (max_value, max_bits) = if mant_bits == 6 {
+            (65_024.0, 0x7BF)
+        } else {
+            (64_512.0, 0x3DF)
+        };
+        if v > max_value {
+            return max_bits;
+        }
+    }
     let h = f32_to_f16_bits(v) as u32;
     if (h & 0x8000) != 0 {
         return 0;
@@ -1902,5 +1913,42 @@ pub fn read_color_pixel_fast(ptr: *const u8, format: sys::VkFormat) -> [f32; 4] 
             }
             _ => [0.0, 0.0, 0.0, 1.0],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_ufloat_n;
+
+    #[test]
+    fn encode_ufloat_n_saturates_finite_overflow() {
+        // 11-bit (6 mantissa bits): max finite is 65024.0 (0x7BF), +Inf is 0x7C0.
+        // 10-bit (5 mantissa bits): max finite is 64512.0 (0x3DF), +Inf is 0x3E0.
+        // Finite values above max finite must saturate instead of overflowing to +Inf.
+        assert_eq!(encode_ufloat_n(65024.0, 6), 0x7BF);
+        assert_eq!(encode_ufloat_n(65519.0, 6), 0x7BF);
+        assert_eq!(encode_ufloat_n(65520.0, 6), 0x7BF);
+        assert_eq!(encode_ufloat_n(100000.0, 6), 0x7BF);
+        assert_eq!(encode_ufloat_n(1e30, 6), 0x7BF);
+        assert_eq!(encode_ufloat_n(f32::INFINITY, 6), 0x7C0);
+        assert_eq!(encode_ufloat_n(f32::NAN, 6), 0x7E0);
+        assert_eq!(encode_ufloat_n(f32::from_bits(0xFFC0_0000), 6), 0x7E0);
+        assert_eq!(encode_ufloat_n(-1.0, 6), 0);
+        assert_eq!(encode_ufloat_n(f32::NEG_INFINITY, 6), 0);
+        assert_eq!(encode_ufloat_n(-0.0, 6), 0);
+        assert_eq!(encode_ufloat_n(0.0, 6), 0);
+        assert_eq!(encode_ufloat_n(1.0, 6), 0x3C0);
+
+        assert_eq!(encode_ufloat_n(64512.0, 5), 0x3DF);
+        assert_eq!(encode_ufloat_n(65519.0, 5), 0x3DF);
+        assert_eq!(encode_ufloat_n(65520.0, 5), 0x3DF);
+        assert_eq!(encode_ufloat_n(100000.0, 5), 0x3DF);
+        assert_eq!(encode_ufloat_n(1e30, 5), 0x3DF);
+        assert_eq!(encode_ufloat_n(f32::INFINITY, 5), 0x3E0);
+        assert_eq!(encode_ufloat_n(f32::NAN, 5), 0x3F0);
+        assert_eq!(encode_ufloat_n(f32::from_bits(0xFFC0_0000), 5), 0x3F0);
+        assert_eq!(encode_ufloat_n(-1.0, 5), 0);
+        assert_eq!(encode_ufloat_n(f32::NEG_INFINITY, 5), 0);
+        assert_eq!(encode_ufloat_n(1.0, 5), 0x1E0);
     }
 }

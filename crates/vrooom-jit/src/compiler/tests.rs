@@ -3560,3 +3560,229 @@ void main() {
             }
         }
     }
+
+    #[test]
+    fn new_jit_1_helper_param_dynamic_fs_input() {
+        // Regression test (NEW-JIT-1): dynamic OpAccessChain on a StorageClass::Input
+        // OpFunctionParameter inside an inlined helper must set `uses_dynamic_fs_input`
+        // so `FastPerspNoDepth` does not leave barycentrics as dummy I64 and ICE Cranelift.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 32, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[4, 10, 0x6e69_616d, 0, 12, 13, 14]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 7])); // OriginUpperLeft
+        w.extend(spv_inst(Op::Decorate, &[12, 30, 0])); // Location 0
+        w.extend(spv_inst(Op::Decorate, &[13, 30, 4])); // Location 4
+        w.extend(spv_inst(Op::Decorate, &[13, 14])); // Flat
+        w.extend(spv_inst(Op::Decorate, &[14, 30, 0])); // Location 0
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1]));
+        w.extend(spv_inst(Op::Constant, &[4, 5, 4]));
+        w.extend(spv_inst(Op::TypeArray, &[6, 3, 5])); // float[4]
+        w.extend(spv_inst(Op::TypePointer, &[7, 1, 6])); // Input *float[4]
+        w.extend(spv_inst(Op::TypePointer, &[8, 1, 3])); // Input *float
+        w.extend(spv_inst(Op::TypePointer, &[9, 1, 4])); // Input *int
+        w.extend(spv_inst(Op::TypeVector, &[15, 3, 4])); // vec4
+        w.extend(spv_inst(Op::TypePointer, &[16, 3, 15])); // Output *vec4
+        w.extend(spv_inst(Op::TypeFunction, &[17, 3, 7, 4])); // float(Input *float[4], int)
+        w.extend(spv_inst(Op::Variable, &[7, 12, 1])); // in float[4]
+        w.extend(spv_inst(Op::Variable, &[9, 13, 1])); // flat in int
+        w.extend(spv_inst(Op::Variable, &[16, 14, 3])); // out vec4
+        // Helper %20(Input *float[4] %21, int %22) -> float
+        w.extend(spv_inst(Op::Function, &[3, 20, 0, 17]));
+        w.extend(spv_inst(Op::FunctionParameter, &[7, 21]));
+        w.extend(spv_inst(Op::FunctionParameter, &[4, 22]));
+        w.extend(spv_inst(Op::Label, &[23]));
+        w.extend(spv_inst(Op::AccessChain, &[8, 24, 21, 22]));
+        w.extend(spv_inst(Op::Load, &[3, 25, 24]));
+        w.extend(spv_inst(Op::ReturnValue, &[25]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+        // Entry %10()
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[26]));
+        w.extend(spv_inst(Op::Load, &[4, 27, 13]));
+        w.extend(spv_inst(Op::FunctionCall, &[3, 28, 20, 12, 27]));
+        w.extend(spv_inst(Op::CompositeConstruct, &[15, 29, 28, 28, 28, 28]));
+        w.extend(spv_inst(Op::Store, &[14, 29]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let spv2 = SpirvModule::from_words(&w).expect("parse raw FS");
+        let info2 = prepass::analyze_fragment_shader(&spv2, 10);
+        assert!(
+            info2.uses_dynamic_fs_input,
+            "helper Input pointer param dynamic AccessChain must set uses_dynamic_fs_input"
+        );
+        let _fs2 = compile_fragment_shader(&w, "main").expect("compile raw helper-param FS");
+    }
+
+    #[test]
+    fn v4_pointer_provenance_and_bounds_hardening() {
+        // Helper to build a minimal compute SPIR-V with Workgroup u32 %12, StorageBuffer u32 %13,
+        // bool true %14, Null Workgroup ptr %15, and custom body instructions.
+        let build_cs = |extra_types: &[Vec<u32>], body: &[Vec<u32>]| -> Vec<u32> {
+            let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+            w.extend(spv_inst(Op::Capability, &[1])); // Shader
+            w.extend(spv_inst(Op::Capability, &[11])); // Int64
+            w.extend(spv_inst(Op::Capability, &[4441])); // VariablePointersStorageBuffer
+            w.extend(spv_inst(Op::Capability, &[4442])); // VariablePointers
+            w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+            w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+            w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+            w.extend(spv_inst(Op::Decorate, &[13, 34, 0])); // DescriptorSet 0
+            w.extend(spv_inst(Op::Decorate, &[13, 33, 0])); // Binding 0
+            w.extend(spv_inst(Op::Decorate, &[18, 2])); // Block
+            w.extend(spv_inst(Op::MemberDecorate, &[18, 0, 35, 0])); // Offset 0
+            w.extend(spv_inst(Op::TypeVoid, &[1]));
+            w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+            w.extend(spv_inst(Op::TypeInt, &[4, 64, 0])); // u64
+            w.extend(spv_inst(Op::TypeBool, &[5])); // bool
+            w.extend(spv_inst(Op::TypeFloat, &[6, 32])); // f32
+            w.extend(spv_inst(Op::TypePointer, &[7, 4, 3])); // Workgroup *u32
+            w.extend(spv_inst(Op::TypeStruct, &[18, 3])); // struct { u32 }
+            w.extend(spv_inst(Op::TypePointer, &[19, 12, 18])); // StorageBuffer *struct
+            w.extend(spv_inst(Op::TypePointer, &[20, 12, 3])); // StorageBuffer *u32
+            w.extend(spv_inst(Op::TypePointer, &[21, 12, 6])); // StorageBuffer *f32
+            w.extend(spv_inst(Op::TypePointer, &[22, 5349, 3])); // PhysicalStorageBuffer *u32
+            w.extend(spv_inst(Op::TypePointer, &[23, 7, 7])); // Function *(Workgroup *u32)
+            for et in extra_types {
+                w.extend(et);
+            }
+            w.extend(spv_inst(Op::Constant, &[3, 8, 0])); // u32 0
+            w.extend(spv_inst(Op::ConstantTrue, &[5, 14]));
+            w.extend(spv_inst(Op::ConstantNull, &[7, 15])); // null Workgroup *u32
+            w.extend(spv_inst(Op::Variable, &[7, 12, 4])); // Workgroup u32
+            w.extend(spv_inst(Op::Variable, &[19, 13, 12])); // StorageBuffer struct
+            w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+            w.extend(spv_inst(Op::Label, &[11]));
+            for b in body {
+                w.extend(b);
+            }
+            w.extend(spv_inst(Op::Return, &[]));
+            w.extend(spv_inst(Op::FunctionEnd, &[]));
+            w
+        };
+
+        // 1. Spec-legal OpSelect(cond, %wg_ptr, %null_wg) compiles and preserves bounds.
+        let w_sel = build_cs(
+            &[],
+            &[
+                spv_inst(Op::Select, &[7, 30, 14, 12, 15]),
+                spv_inst(Op::Load, &[3, 31, 30]),
+            ],
+        );
+        compile_compute_shader(&w_sel, "main").expect("OpSelect(wg, null_wg) must compile");
+
+        // 2. OpBitcast(StorageBuffer *u32 -> StorageBuffer *f32) compiles cleanly.
+        let w_bc_ok = build_cs(
+            &[],
+            &[
+                spv_inst(Op::AccessChain, &[20, 30, 13, 8]),
+                spv_inst(Op::Bitcast, &[21, 31, 30]),
+                spv_inst(Op::Load, &[6, 32, 31]),
+            ],
+        );
+        compile_compute_shader(&w_bc_ok, "main").expect("same-SC ptr OpBitcast must compile");
+
+        // 3. OpBitcast(Workgroup *u32 -> u64) must be rejected (no ASLR leak).
+        let w_bc_u64 = build_cs(&[], &[spv_inst(Op::Bitcast, &[4, 30, 12])]);
+        assert!(
+            compile_compute_shader(&w_bc_u64, "main").is_err(),
+            "OpBitcast(Workgroup ptr -> u64) must be rejected"
+        );
+
+        // 4. OpBitcast(Workgroup *u32 -> PhysicalStorageBuffer *u32) must be rejected.
+        let w_bc_bda = build_cs(&[], &[spv_inst(Op::Bitcast, &[22, 30, 12])]);
+        assert!(
+            compile_compute_shader(&w_bc_bda, "main").is_err(),
+            "OpBitcast(Workgroup ptr -> BDA ptr) must be rejected"
+        );
+
+        // 5. OpStore / OpLoad of non-BDA pointer through Function var must be rejected.
+        let w_st = build_cs(
+            &[],
+            &[
+                spv_inst(Op::Variable, &[23, 30, 7]),
+                spv_inst(Op::Store, &[30, 12]),
+            ],
+        );
+        assert!(
+            compile_compute_shader(&w_st, "main").is_err(),
+            "OpStore of Workgroup pointer must be rejected"
+        );
+
+        // 6. eval_val materialization via OpIAdd on Workgroup pointer must be rejected.
+        let w_eval = build_cs(&[], &[spv_inst(Op::IAdd, &[4, 30, 12, 12])]);
+        assert!(
+            compile_compute_shader(&w_eval, "main").is_err(),
+            "OpIAdd on Workgroup pointer must be rejected"
+        );
+
+        // 7. OpAccessChain with non-pointer result type (%u64) must be rejected.
+        let w_ac = build_cs(&[], &[spv_inst(Op::AccessChain, &[4, 30, 13, 8])]);
+        assert!(
+            compile_compute_shader(&w_ac, "main").is_err(),
+            "OpAccessChain with non-pointer result type must be rejected"
+        );
+    }
+
+    #[test]
+    fn s9_memoized_call_dag_barriers() {
+        // Regression test (S9): a 14-level call DAG where each function calls the next
+        // level 4 times (4^14 = 268M static call paths) must analyze in linear time without
+        // hanging inside `count_barriers_in_func` or `func_has_cross_strip_subgroup_ops`.
+        const LEVELS: u32 = 14;
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 200, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6e69_616d, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 4, 2])); // Scope::Workgroup
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0x108])); // AcquireRelease | WorkgroupMemory
+
+        // Helper functions %20 .. %(20 + LEVELS)
+        let mut next_id = 60u32;
+        for lv in 0..=LEVELS {
+            let fid = 20 + lv;
+            let lbl = next_id;
+            next_id += 1;
+            w.extend(spv_inst(Op::Function, &[1, fid, 0, 2]));
+            w.extend(spv_inst(Op::Label, &[lbl]));
+            if lv == LEVELS {
+                w.extend(spv_inst(Op::ControlBarrier, &[4, 4, 5]));
+            } else {
+                for _ in 0..4 {
+                    let call_res = next_id;
+                    next_id += 1;
+                    w.extend(spv_inst(Op::FunctionCall, &[1, call_res, fid + 1]));
+                }
+            }
+            w.extend(spv_inst(Op::Return, &[]));
+            w.extend(spv_inst(Op::FunctionEnd, &[]));
+        }
+        // Entry %10 calls %20
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[next_id]));
+        w.extend(spv_inst(Op::FunctionCall, &[1, next_id + 1, 20]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let spv = SpirvModule::from_words(&w).expect("parse call DAG");
+        let entry = &spv.functions[&10];
+        let t0 = std::time::Instant::now();
+        let n_bar = super::lower_core::count_barriers_in_func(&spv, entry, 0);
+        let has_sg = super::lower_core::func_has_cross_strip_subgroup_ops(&spv, entry, 0);
+        assert!(
+            t0.elapsed().as_millis() < 500,
+            "call-DAG barrier analysis must be memoized (took {:?})",
+            t0.elapsed()
+        );
+        assert!(n_bar > 0);
+        assert!(!has_sg);
+    }

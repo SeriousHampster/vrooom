@@ -802,11 +802,24 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
         if entry.generation == 0 {
             entry.generation = 1;
         }
-        reset(unsafe { entry.value.assume_init_mut() });
-        if self.free_queue.try_reserve(1).is_ok() {
-            self.free_queue.push_back(slot);
-        }
         self.live -= 1;
+        // Re-enqueue the slot even if `reset` panics so `live` and `free_queue` stay consistent.
+        struct RecycleGuard<'a> {
+            q: &'a mut VecDeque<u32>,
+            slot: u32,
+        }
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                if self.q.try_reserve(1).is_ok() {
+                    self.q.push_back(self.slot);
+                }
+            }
+        }
+        let _guard = RecycleGuard {
+            q: &mut self.free_queue,
+            slot,
+        };
+        reset(unsafe { entry.value.assume_init_mut() });
         true
     }
 
@@ -1164,14 +1177,26 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
             next_gen = 1;
         }
         entry.state.store(next_gen, Ordering::Release);
+        self.alloc.live -= 1;
+        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
+        struct RecycleGuard<'a> {
+            q: &'a mut VecDeque<u32>,
+            slot: u32,
+        }
+        impl Drop for RecycleGuard<'_> {
+            fn drop(&mut self) {
+                if self.q.try_reserve(1).is_ok() {
+                    self.q.push_back(self.slot);
+                }
+            }
+        }
+        let _guard = RecycleGuard {
+            q: &mut self.alloc.free_queue,
+            slot,
+        };
         unsafe {
             reset((*entry.value.get()).assume_init_mut());
         }
-        if self.alloc.free_queue.try_reserve(1).is_ok() {
-            self.alloc.free_queue.push_back(slot);
-        }
-        self.alloc.live -= 1;
-        self.slab.live_atomic.store(self.alloc.live, Ordering::Relaxed);
         true
     }
 

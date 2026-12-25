@@ -54,6 +54,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(command_pool);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_COMMAND_POOL, h.0);
         if h.matches_kind(HandleKind::CommandPool) {
             let removed = dev
                 .pools
@@ -78,6 +80,8 @@ impl VrooomDriver {
                 // allocated from it.
                 for addr in pool.allocated_cbs {
                     if addr != 0 {
+                        dev.pools
+                            .remove_object_name(sys::VK_OBJECT_TYPE_COMMAND_BUFFER, addr as u64);
                         drop(Box::from_raw(addr as *mut VrooomCommandBuffer));
                     }
                 }
@@ -95,6 +99,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(command_pool);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_COMMAND_POOL, h.0);
         if h.matches_kind(HandleKind::CommandPool) {
             let addrs: Vec<usize> = {
                 let pools = dev.pools.command_pools.lock().unpoisoned();
@@ -217,6 +223,8 @@ impl VrooomDriver {
                 let cb = &*(ptr as *const VrooomCommandBuffer);
                 if !cb.device.is_null() {
                     let dev = &*cb.device;
+                    dev.pools
+                        .remove_object_name(sys::VK_OBJECT_TYPE_COMMAND_BUFFER, ptr as u64);
                     if cb.level == sys::VK_COMMAND_BUFFER_LEVEL_SECONDARY {
                         dev.cp_shared.wait_cp_idle();
                     } else {

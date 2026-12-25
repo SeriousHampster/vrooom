@@ -1861,29 +1861,29 @@ impl CpTokenSink<'_> {
                 let inst_gen = self.state.vs_scratch.vert_cache.gen;
 
                 let mut elem_cursor = 0u32;
-                while elem_cursor + 3 <= count {
+                while count.saturating_sub(elem_cursor) >= 3 {
                     let cur_pin = self.state.vs_scratch.vert_cache.next_pin();
                     let mut chunk_tri_count = 0usize;
                     let mut miss_count = 0usize;
 
-                    while elem_cursor + 3 <= count && chunk_tri_count < CHUNK_MAX_TRIS {
+                    while count.saturating_sub(elem_cursor) >= 3 && chunk_tri_count < CHUNK_MAX_TRIS {
                         let e0 = (first_elem as u64) + (elem_cursor as u64);
                         let r0 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r0 == restart_val {
-                            elem_cursor += 1;
+                            elem_cursor = elem_cursor.saturating_add(1);
                             continue;
                         }
                         let r1 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0 + 1, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r1 == restart_val {
-                            elem_cursor += 2;
+                            elem_cursor = elem_cursor.saturating_add(2);
                             continue;
                         }
                         let r2 =
                             unsafe { read_index_val(ib_ptr, ib_size, e0 + 2, ib_is_u16, ib_is_u8) };
                         if eff_prim_restart && r2 == restart_val {
-                            elem_cursor += 3;
+                            elem_cursor = elem_cursor.saturating_add(3);
                             continue;
                         }
                         let v0 = (r0 as i32).wrapping_add(vertex_offset);
@@ -2302,7 +2302,7 @@ impl CpTokenSink<'_> {
             for inst_off in 0..instance_count {
                 let instance_idx = first_instance.wrapping_add(inst_off);
                 let mut local_v = 0u32;
-                while local_v + 3 <= count {
+                while count.saturating_sub(local_v) >= 3 {
                     let lanes = if is_tri_strip {
                         ((count - local_v) as usize).min(ww_serial)
                     } else {
@@ -2457,9 +2457,9 @@ impl CpTokenSink<'_> {
                         if lanes < ww_serial {
                             break;
                         }
-                        local_v += strip_step;
+                        local_v = local_v.saturating_add(strip_step);
                     } else {
-                        local_v += lanes as u32;
+                        local_v = local_v.saturating_add(lanes as u32);
                     }
                 }
             }

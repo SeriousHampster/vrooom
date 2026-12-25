@@ -732,6 +732,8 @@ impl VrooomDriver {
                 if !pool.allocated_sets.is_empty() {
                     let mut sets = dev.pools.desc_sets.lock().unpoisoned();
                     for sh in pool.allocated_sets {
+                        dev.pools
+                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
                         sets.remove_recycle(
                             sh.slot(),
                             sh.generation(),
@@ -762,6 +764,8 @@ impl VrooomDriver {
                 if !pool.allocated_sets.is_empty() {
                     let mut sets = dev.pools.desc_sets.lock().unpoisoned();
                     for sh in pool.allocated_sets.drain(..) {
+                        dev.pools
+                            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
                         sets.remove_recycle(
                             sh.slot(),
                             sh.generation(),
@@ -977,6 +981,8 @@ impl VrooomDriver {
         };
         for i in 0..descriptor_set_count as usize {
             let h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
+            dev.pools
+                .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, h.0);
             if h.matches_kind(HandleKind::DescriptorSet) {
                 sets.remove_recycle(
                     h.slot(),
@@ -1540,6 +1546,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(descriptor_update_template);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE, h.0);
         if h.matches_kind(HandleKind::DescriptorUpdateTemplate) {
             #[cfg(feature = "hardened")]
             dev.cp_shared.wait_cp_idle();

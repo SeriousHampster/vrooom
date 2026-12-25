@@ -969,13 +969,33 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
             let s_end = src.bound_size as usize;
             let d_end = dst.bound_size as usize;
-            if s_base + (sy_base + out_h * 2).saturating_sub(1) * s_stride + (sx_base + out_w * 2) * 4
-                > s_end
-                || d_base
-                    + ((d_min_y as usize) + out_h).saturating_sub(1) * d_stride
-                    + ((d_min_x as usize) + out_w) * 4
-                    > d_end
-            {
+            let s_ok = out_h
+                .checked_mul(2)
+                .and_then(|h2| sy_base.checked_add(h2))
+                .map(|y| y.saturating_sub(1))
+                .and_then(|y| y.checked_mul(s_stride))
+                .and_then(|ro| {
+                    out_w
+                        .checked_mul(2)
+                        .and_then(|w2| sx_base.checked_add(w2))
+                        .and_then(|x| x.checked_mul(4))
+                        .and_then(|xo| ro.checked_add(xo))
+                })
+                .and_then(|tot| s_base.checked_add(tot))
+                .is_some_and(|end| end <= s_end);
+            let d_ok = (d_min_y as usize)
+                .checked_add(out_h)
+                .map(|y| y.saturating_sub(1))
+                .and_then(|y| y.checked_mul(d_stride))
+                .and_then(|ro| {
+                    (d_min_x as usize)
+                        .checked_add(out_w)
+                        .and_then(|x| x.checked_mul(4))
+                        .and_then(|xo| ro.checked_add(xo))
+                })
+                .and_then(|tot| d_base.checked_add(tot))
+                .is_some_and(|end| end <= d_end);
+            if !s_ok || !d_ok {
                 break;
             }
             unsafe {
@@ -1010,10 +1030,19 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
             let d_base = dst.subresource_offset(dst_mip, p.dst_base_layer + l) as usize;
             let s_end = src.bound_size as usize;
             let d_end = dst.bound_size as usize;
-            if s_base + (sh as usize).saturating_sub(1) * s_stride + (sw as usize) * 4 > s_end
-                || d_base + (d_max_y as usize).saturating_sub(1) * d_stride + (d_max_x as usize) * 4
-                    > d_end
-            {
+            let s_ok = (sh as usize)
+                .saturating_sub(1)
+                .checked_mul(s_stride)
+                .and_then(|ro| (sw as usize).checked_mul(4).and_then(|xo| ro.checked_add(xo)))
+                .and_then(|tot| s_base.checked_add(tot))
+                .is_some_and(|end| end <= s_end);
+            let d_ok = (d_max_y as usize)
+                .saturating_sub(1)
+                .checked_mul(d_stride)
+                .and_then(|ro| (d_max_x as usize).checked_mul(4).and_then(|xo| ro.checked_add(xo)))
+                .and_then(|tot| d_base.checked_add(tot))
+                .is_some_and(|end| end <= d_end);
+            if !s_ok || !d_ok {
                 break;
             }
             unsafe {
@@ -1109,30 +1138,41 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                 let by = cy / bh;
                 let lx = (cx % bw) as u32;
                 let ly = (cy % bh) as u32;
-                let off = s_base + cz * s_slice_stride + by * s_stride + bx * (src.bpp as usize);
-                if off + (src.bpp as usize) <= src.bound_size as usize {
-                    let p = unsafe { src.bound_ptr.add(off) };
-                    return match src.layout_kind {
-                        IMG_LAYOUT_ETC2_EAC => unsafe {
-                            etc2::decode_etc2_eac_texel(src.format as u32, p, lx, ly)
-                        },
-                        IMG_LAYOUT_ASTC_LDR => unsafe {
-                            astc::decode_astc_ldr_texel(src.format as u32, p, lx, ly)
-                        },
-                        IMG_LAYOUT_BC => unsafe {
-                            bc::decode_bc_texel(src.format as u32, p, lx, ly)
-                        },
-                        _ => [0.0, 0.0, 0.0, 1.0],
-                    };
+                let off = cz
+                    .checked_mul(s_slice_stride)
+                    .and_then(|z| by.checked_mul(s_stride).and_then(|y| z.checked_add(y)))
+                    .and_then(|zy| bx.checked_mul(src.bpp as usize).and_then(|x| zy.checked_add(x)))
+                    .and_then(|zyx| s_base.checked_add(zyx));
+                if let Some(off) = off {
+                    if off.checked_add(src.bpp as usize).is_some_and(|end| end <= src.bound_size as usize) {
+                        let p = unsafe { src.bound_ptr.add(off) };
+                        return match src.layout_kind {
+                            IMG_LAYOUT_ETC2_EAC => unsafe {
+                                etc2::decode_etc2_eac_texel(src.format as u32, p, lx, ly)
+                            },
+                            IMG_LAYOUT_ASTC_LDR => unsafe {
+                                astc::decode_astc_ldr_texel(src.format as u32, p, lx, ly)
+                            },
+                            IMG_LAYOUT_BC => unsafe {
+                                bc::decode_bc_texel(src.format as u32, p, lx, ly)
+                            },
+                            _ => [0.0, 0.0, 0.0, 1.0],
+                        };
+                    }
                 }
                 return [0.0, 0.0, 0.0, 1.0];
             }
-            let off = s_base + cz * s_slice_stride + cy * s_stride + cx * (src.bpp as usize);
-            if off + (src.bpp as usize) <= src.bound_size as usize {
-                read_color_pixel(unsafe { src.bound_ptr.add(off) }, src.format)
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
+            let off = cz
+                .checked_mul(s_slice_stride)
+                .and_then(|z| cy.checked_mul(s_stride).and_then(|y| z.checked_add(y)))
+                .and_then(|zy| cx.checked_mul(src.bpp as usize).and_then(|x| zy.checked_add(x)))
+                .and_then(|zyx| s_base.checked_add(zyx));
+            if let Some(off) = off {
+                if off.checked_add(src.bpp as usize).is_some_and(|end| end <= src.bound_size as usize) {
+                    return read_color_pixel(unsafe { src.bound_ptr.add(off) }, src.format);
+                }
             }
+            [0.0, 0.0, 0.0, 1.0]
         };
 
         for dz in d_min_z..d_max_z {
@@ -1142,7 +1182,12 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
             } else {
                 0.0
             };
-            let d_slice_off = d_base + (dz as usize) * d_slice_stride;
+            let Some(d_slice_off) = (dz as usize)
+                .checked_mul(d_slice_stride)
+                .and_then(|z| d_base.checked_add(z))
+            else {
+                break;
+            };
             for dy in d_min_y..d_max_y {
                 let ty = ((dy as f32 + 0.5) - dy0 as f32) / dst_span_y;
                 let sy_f = sy0 + ty * (sy1 - sy0);
@@ -1193,10 +1238,22 @@ pub fn blit_image(src: &ImageState, dst: &ImageState, p: &CmdBlitImagePayload) {
                         }
                     };
 
-                    let d_off = d_slice_off + (dy as usize) * d_stride + (dx as usize) * (dst.bpp as usize);
-                    if d_off + (dst.bpp as usize) <= dst.bound_size as usize {
-                        let out_rgba = clamp_int_for_blit(dst.format, rgba);
-                        write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, out_rgba);
+                    if let Some(d_off) = (dy as usize)
+                        .checked_mul(d_stride)
+                        .and_then(|y| {
+                            (dx as usize)
+                                .checked_mul(dst.bpp as usize)
+                                .and_then(|x| y.checked_add(x))
+                        })
+                        .and_then(|yx| d_slice_off.checked_add(yx))
+                    {
+                        if d_off
+                            .checked_add(dst.bpp as usize)
+                            .is_some_and(|end| end <= dst.bound_size as usize)
+                        {
+                            let out_rgba = clamp_int_for_blit(dst.format, rgba);
+                            write_color_pixel(unsafe { dst.bound_ptr.add(d_off) }, dst.format, out_rgba);
+                        }
                     }
                 }
             }

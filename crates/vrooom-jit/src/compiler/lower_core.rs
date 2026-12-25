@@ -201,6 +201,37 @@ pub(super) enum PtrVal {
 }
 
 impl PtrVal {
+    /// Return a copy of this pointer with its `pointee_ty` updated while preserving
+    /// storage class, buffer/workgroup identity, and bounds provenance (for pointer `OpBitcast`).
+    pub(super) fn with_pointee_ty(mut self, new_pointee: u32) -> Self {
+        match &mut self {
+            PtrVal::Local { pointee_ty, .. }
+            | PtrVal::Builtin { pointee_ty, .. }
+            | PtrVal::VsInput { pointee_ty, .. }
+            | PtrVal::VsOutput { pointee_ty, .. }
+            | PtrVal::GsInputBuiltin { pointee_ty, .. }
+            | PtrVal::GsInputVarying { pointee_ty, .. }
+            | PtrVal::GsOutput { pointee_ty, .. }
+            | PtrVal::FsInput { pointee_ty, .. }
+            | PtrVal::FsOutput { pointee_ty, .. }
+            | PtrVal::Buffer { pointee_ty, .. }
+            | PtrVal::PushConstant { pointee_ty, .. }
+            | PtrVal::Workgroup { pointee_ty, .. }
+            | PtrVal::UniformConstant { pointee_ty, .. }
+            | PtrVal::RawAddr { pointee_ty, .. }
+            | PtrVal::RayQuery { pointee_ty, .. } => {
+                *pointee_ty = new_pointee;
+            }
+            PtrVal::StageBlock { struct_ty, .. } | PtrVal::GsInputBlock { struct_ty, .. } => {
+                *struct_ty = new_pointee;
+            }
+            PtrVal::GsInputArray { array_ty, .. } => {
+                *array_ty = new_pointee;
+            }
+        }
+        self
+    }
+
     /// Invoke `f` on every dynamically-tracked `Variable` carried by this pointer
     /// (excluding `Local::vars`, which are tracked via `local_vars`).
     pub(super) fn for_each_tracked_var(&self, mut f: impl FnMut(Variable)) {
@@ -368,6 +399,13 @@ pub(super) struct SwitchCtx {
     pub(super) merge_label: u32,
     pub(super) active_var: Variable,
     pub(super) target_masks: HashMap<u32, Variable>,
+}
+
+#[derive(Clone)]
+pub(super) struct CallRetSlot {
+    pub(super) ret_ty: u32,
+    pub(super) vars: Vec<Variable>,
+    pub(super) ptr_bounds: Option<([Variable; 4], [Variable; 4])>,
 }
 
 pub(super) struct WaveLowerer<'a> {
@@ -554,7 +592,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) strip_var_opt: Option<Variable>,
     pub(super) phi_vars: HashMap<u32, Vec<Variable>>,
     pub(super) phi_ptr_bounds: HashMap<u32, ([Variable; 4], [Variable; 4])>,
-    pub(super) call_ret_stack: Vec<Vec<Variable>>,
+    pub(super) call_ret_stack: Vec<CallRetSlot>,
     pub(super) call_depth: usize,
     /// Total SPIR-V basic-block emissions across `emit_region` to prevent exponential diamond-CFG DoS.
     pub(super) emitted_blocks: u32,
@@ -645,50 +683,89 @@ pub(super) fn is_cross_strip_subgroup_inst(spv: &SpirvModule, inst: &SpirvInst) 
 
 /// Returns `true` if `func` (or any transitively called helper up to depth 16) executes at least
 /// one instruction that requires cross-strip coordination when `subgroup_size > 4`.
+/// Memoized by `(func_id, depth)` so dense call DAGs run in linear time.
 pub(super) fn func_has_cross_strip_subgroup_ops(
     spv: &SpirvModule,
     func: &SpirvFunction,
     depth: usize,
 ) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    for blk in &func.blocks {
-        for inst in &blk.instructions {
-            if is_cross_strip_subgroup_inst(spv, inst) {
-                return true;
-            }
-            if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
-                if let Some(callee) = spv.functions.get(&inst.operands[2]) {
-                    if func_has_cross_strip_subgroup_ops(spv, callee, depth + 1) {
-                        return true;
+    fn go(
+        spv: &SpirvModule,
+        func: &SpirvFunction,
+        depth: usize,
+        memo: &mut HashMap<(u32, usize), bool>,
+        visiting: &mut HashSet<u32>,
+    ) -> bool {
+        if depth >= 16 {
+            return false;
+        }
+        if let Some(&cached) = memo.get(&(func.id, depth)) {
+            return cached;
+        }
+        if !visiting.insert(func.id) {
+            return false;
+        }
+        let mut found = false;
+        'outer: for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if is_cross_strip_subgroup_inst(spv, inst) {
+                    found = true;
+                    break 'outer;
+                }
+                if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                    if let Some(callee) = spv.functions.get(&inst.operands[2]) {
+                        if go(spv, callee, depth + 1, memo, visiting) {
+                            found = true;
+                            break 'outer;
+                        }
                     }
                 }
             }
         }
+        visiting.remove(&func.id);
+        memo.insert((func.id, depth), found);
+        found
     }
-    false
+    go(spv, func, depth, &mut HashMap::new(), &mut HashSet::new())
 }
 
 /// Count total workgroup-scoped `OpControlBarrier` instructions statically reachable in `func`
 /// (including inlined `OpFunctionCall` callees up to depth 16).
+/// Memoized by `(func_id, depth)` so dense call DAGs cannot trigger exponential $k^{16}$ recursion.
 pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, depth: usize) -> usize {
-    if depth >= 16 {
-        return 0;
-    }
-    let mut n = 0usize;
-    for blk in &func.blocks {
-        for inst in &blk.instructions {
-            if inst.op == Op::ControlBarrier && is_workgroup_control_barrier(spv, &inst.operands) {
-                n += 1;
-            } else if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
-                if let Some(callee) = spv.functions.get(&inst.operands[2]) {
-                    n += count_barriers_in_func(spv, callee, depth + 1);
+    fn go(
+        spv: &SpirvModule,
+        func: &SpirvFunction,
+        depth: usize,
+        memo: &mut HashMap<(u32, usize), usize>,
+        visiting: &mut HashSet<u32>,
+    ) -> usize {
+        if depth >= 16 {
+            return 0;
+        }
+        if let Some(&cached) = memo.get(&(func.id, depth)) {
+            return cached;
+        }
+        if !visiting.insert(func.id) {
+            return 0;
+        }
+        let mut n = 0usize;
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::ControlBarrier && is_workgroup_control_barrier(spv, &inst.operands) {
+                    n = n.saturating_add(1);
+                } else if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                    if let Some(callee) = spv.functions.get(&inst.operands[2]) {
+                        n = n.saturating_add(go(spv, callee, depth + 1, memo, visiting));
+                    }
                 }
             }
         }
+        visiting.remove(&func.id);
+        memo.insert((func.id, depth), n);
+        n
     }
-    n
+    go(spv, func, depth, &mut HashMap::new(), &mut HashSet::new())
 }
 
 pub(super) struct InlineImg2DHeader {
@@ -1915,6 +1992,16 @@ impl<'a> WaveLowerer<'a> {
     }
 
     pub(super) fn eval_val(&mut self, id: u32) -> Result<SimdVal, CompileError> {
+        // Non-BDA logical pointers must never be materialized as raw host virtual addresses
+        // through generic value operations (`OpIAdd`, `OpBitcast`, `OpExpectKHR`, `OpStore`,
+        // `OpCompositeConstruct`, etc.); explicit pointer operations go through `resolve_ptr`.
+        if let Some(sc) = self.ptr_storage_class(id) {
+            if sc != StorageClass::PhysicalStorageBuffer {
+                return Err(CompileError::Unsupported(format!(
+                    "cannot materialize non-PhysicalStorageBuffer pointer %{id} ({sc:?}) as raw value"
+                )));
+            }
+        }
         if let Some(vars) = self.phi_vars.get(&id).cloned() {
             if vars.len() == 1 {
                 return Ok(SimdVal::Scalar(self.fb.use_var(vars[0])));
@@ -1940,9 +2027,11 @@ impl<'a> WaveLowerer<'a> {
             return self.eval_const(&c);
         }
         if self.ptrs.contains_key(&id) || self.spv.global_vars.contains_key(&id) {
-            if let Ok(ptr) = self.resolve_ptr(id) {
-                if let Ok(addrs) = self.emit_ptr_to_raw_addrs(&ptr) {
-                    return Ok(SimdVal::Vector(addrs.to_vec()));
+            if self.ptr_storage_class(id) == Some(StorageClass::PhysicalStorageBuffer) {
+                if let Ok(ptr) = self.resolve_ptr(id) {
+                    if let Ok(addrs) = self.emit_ptr_to_raw_addrs(&ptr) {
+                        return Ok(SimdVal::Vector(addrs.to_vec()));
+                    }
                 }
             }
         }
@@ -1993,7 +2082,9 @@ impl<'a> WaveLowerer<'a> {
             ..
         }) = self.spv.types.get(&expected_ptr_ty)
         else {
-            return Ok(());
+            return Err(CompileError::Unsupported(format!(
+                "{op_name} expected pointer type %{expected_ptr_ty}, got non-pointer"
+            )));
         };
         let actual_sc = self.ptr_storage_class(operand_id);
         if actual_sc != Some(*expected_sc) {

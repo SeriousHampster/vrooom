@@ -135,7 +135,7 @@ impl<'a> WaveLowerer<'a> {
             let eight_u64 = self.fb.ins().iconst(types::I64, 8);
             let val_lanes: [Value; 4] = if let Some(vid) = val_id {
                 let cs = self.eval_val(vid)?.as_components();
-                if cs.len() < 4 {
+                if cs.len() < 4 || self.fb.func.dfg.value_type(cs[0]) != types::I64 {
                     return Err(CompileError::Unsupported(
                         "64-bit atomic value operand must be a 64-bit scalar".into(),
                     ));
@@ -149,7 +149,7 @@ impl<'a> WaveLowerer<'a> {
             };
             let cmp_lanes: [Value; 4] = if let Some(cid) = cmp_id {
                 let cs = self.eval_val(cid)?.as_components();
-                if cs.len() < 4 {
+                if cs.len() < 4 || self.fb.func.dfg.value_type(cs[0]) != types::I64 {
                     return Err(CompileError::Unsupported(
                         "64-bit atomic comparator operand must be a 64-bit scalar".into(),
                     ));

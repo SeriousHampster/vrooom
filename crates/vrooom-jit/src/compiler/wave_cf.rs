@@ -2286,6 +2286,7 @@ impl<'a> WaveLowerer<'a> {
                         };
                         match spv.types.get(&ty_id) {
                             Some(SpirvType::Struct { member_tys, .. }) => {
+                                let mty = *member_tys.get(k)?;
                                 if spv.member_builtins.contains_key(&(ty_id, k as u32))
                                     || spv.member_flat.contains(&(ty_id, k as u32))
                                     || spv.member_no_perspective.contains(&(ty_id, k as u32))
@@ -2294,15 +2295,28 @@ impl<'a> WaveLowerer<'a> {
                                     return None;
                                 }
                                 base_slot = stage_io_member_slot(spv, ty_id, k, base_slot);
-                                ty_id = *member_tys.get(k)?;
+                                ty_id = mty;
                             }
-                            Some(SpirvType::Vector { elem_ty, .. }) => {
-                                base_slot += k;
+                            Some(SpirvType::Vector { elem_ty, count }) => {
+                                if k >= (*count as usize) {
+                                    return None;
+                                }
+                                base_slot = base_slot.checked_add(k)?;
                                 ty_id = *elem_ty;
                             }
-                            Some(SpirvType::Array { elem_ty, .. }) => {
+                            Some(SpirvType::Array {
+                                elem_ty,
+                                len_const_id,
+                                ..
+                            }) => {
+                                if let Some(arr_len) = spv.const_as_u32(*len_const_id) {
+                                    if k >= (arr_len as usize) {
+                                        return None;
+                                    }
+                                }
                                 let locs = stage_io_type_locations(spv, *elem_ty).max(1);
-                                base_slot += k * locs * 4;
+                                let delta = k.checked_mul(locs)?.checked_mul(4)?;
+                                base_slot = base_slot.checked_add(delta)?;
                                 ty_id = *elem_ty;
                             }
                             _ => return None,
@@ -2828,6 +2842,7 @@ impl<'a> WaveLowerer<'a> {
                 let val_id = inst.operands[i];
                 let pred_lbl = inst.operands[i + 1];
                 if pred_lbl == from_label {
+                    let mut is_non_bda_ptr_phi = false;
                     if let Some(res_ty) = self.ssa_types.get(&res_id).copied() {
                         if let Some(SpirvType::Pointer { storage_class, .. }) =
                             self.spv.types.get(&res_ty)
@@ -2838,9 +2853,17 @@ impl<'a> WaveLowerer<'a> {
                                 ));
                             }
                             self.verify_ptr_storage_class(res_ty, val_id, "OpPhi")?;
+                            is_non_bda_ptr_phi =
+                                *storage_class != StorageClass::PhysicalStorageBuffer;
                         }
                     }
-                    let incoming = self.eval_val(val_id)?.as_components();
+                    let (incoming, ptr_bounds_opt) = if is_non_bda_ptr_phi {
+                        let p = self.resolve_ptr(val_id)?;
+                        let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                        (addrs.to_vec(), bounds)
+                    } else {
+                        (self.eval_val(val_id)?.as_components(), None)
+                    };
                     let old_vals: Vec<Value> = vars.iter().map(|&v| self.fb.use_var(v)).collect();
                     if incoming.len() != old_vals.len() {
                         return Err(CompileError::Unsupported(format!(
@@ -2861,7 +2884,9 @@ impl<'a> WaveLowerer<'a> {
                     let merged = self.masked_select_slice(mask, &incoming, &old_vals);
                     pending.push((vars.clone(), merged));
                     if let Some((b_vars, e_vars)) = self.phi_ptr_bounds.get(&res_id).copied() {
-                        let (in_b, in_e) = if let Ok(p) = self.resolve_ptr(val_id) {
+                        let (in_b, in_e) = if let Some((bb, ee)) = ptr_bounds_opt {
+                            (bb, ee)
+                        } else if let Ok(p) = self.resolve_ptr(val_id) {
                             if let Ok((_, Some((bb, ee)))) = self.emit_ptr_to_raw_addrs_and_bounds(&p)
                             {
                                 (bb, ee)
@@ -3284,6 +3309,14 @@ impl<'a> WaveLowerer<'a> {
                     let sel_comps = self.eval_val(*selector_id)?.as_components();
                     let sel_is_i64 = sel_comps.len() == 4
                         && self.fb.func.dfg.value_type(sel_comps[0]) == types::I64;
+                    if !sel_is_i64
+                        && (sel_comps.is_empty()
+                            || self.fb.func.dfg.value_type(sel_comps[0]) != types::I32X4)
+                    {
+                        return Err(CompileError::Unsupported(
+                            "OpSwitch selector must be a 32-bit or 64-bit integer scalar".into(),
+                        ));
+                    }
 
                     // Compute per-target initial lane masks + default mask.
                     let mut matched_any = self.splat_i32(0);
@@ -4036,9 +4069,33 @@ impl<'a> WaveLowerer<'a> {
                         }
                     }
                     self.early_exit_events = self.early_exit_events.wrapping_add(1);
-                    let ret_comps = self.eval_val(*val_id)?.as_components();
                     let em = self.fb.use_var(self.exec_mask_var);
-                    if let Some(ret_vars) = self.call_ret_stack.last().cloned() {
+                    if let Some(ret_slot) = self.call_ret_stack.last().cloned() {
+                        let is_non_bda_ptr_ret = matches!(
+                            self.spv.types.get(&ret_slot.ret_ty),
+                            Some(SpirvType::Pointer { storage_class, .. })
+                                if *storage_class != StorageClass::PhysicalStorageBuffer
+                        );
+                        let (ret_comps, ret_bounds_opt) = if is_non_bda_ptr_ret {
+                            self.verify_ptr_storage_class(
+                                ret_slot.ret_ty,
+                                *val_id,
+                                "OpReturnValue",
+                            )?;
+                            let p = self.resolve_ptr(*val_id)?;
+                            let (addrs, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                            (addrs.to_vec(), bounds)
+                        } else {
+                            (self.eval_val(*val_id)?.as_components(), None)
+                        };
+                        let ret_vars = &ret_slot.vars;
+                        if ret_comps.len() != ret_vars.len() {
+                            return Err(CompileError::Unsupported(format!(
+                                "OpReturnValue %{val_id} component count mismatch ({} vs {})",
+                                ret_comps.len(),
+                                ret_vars.len()
+                            )));
+                        }
                         if self.is_uncond_local_lane() {
                             for (&var, &val) in ret_vars.iter().zip(ret_comps.iter()) {
                                 self.fb.def_var(var, val);
@@ -4051,7 +4108,9 @@ impl<'a> WaveLowerer<'a> {
                                 let rt = self.fb.func.dfg.value_type(rv);
                                 let ot = self.fb.func.dfg.value_type(ov);
                                 if rt != ot {
-                                    eprintln!("[vrooom-jit] OpReturnValue %{val_id} comp {ci}: ret_var={ot} vs val={rt}");
+                                    return Err(CompileError::Unsupported(format!(
+                                        "OpReturnValue %{val_id} comp {ci} type mismatch: ret_var={ot} vs val={rt}"
+                                    )));
                                 }
                             }
                             let blended = self.masked_select_slice(em, &ret_comps, &old_vals);
@@ -4059,6 +4118,35 @@ impl<'a> WaveLowerer<'a> {
                                 self.fb.def_var(var, val);
                             }
                         }
+                        if let Some((b_vars, e_vars)) = ret_slot.ptr_bounds {
+                            let (in_b, in_e) = ret_bounds_opt.unwrap_or_else(|| {
+                                let z = self.fb.ins().iconst(types::I64, 0);
+                                ([z; 4], [z; 4])
+                            });
+                            if self.is_uncond_local_lane() {
+                                for (&var, &val) in b_vars.iter().zip(in_b.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
+                                for (&var, &val) in e_vars.iter().zip(in_e.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
+                            } else {
+                                let old_b: Vec<Value> =
+                                    b_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                let old_e: Vec<Value> =
+                                    e_vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                                let mb = self.masked_select_slice(em, &in_b, &old_b);
+                                let me = self.masked_select_slice(em, &in_e, &old_e);
+                                for (&var, &val) in b_vars.iter().zip(mb.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
+                                for (&var, &val) in e_vars.iter().zip(me.iter()) {
+                                    self.fb.def_var(var, val);
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = self.eval_val(*val_id)?;
                     }
                     let not_em = self.fb.ins().bnot(em);
                     let alive = self.fb.use_var(self.alive_mask_var);
@@ -4341,14 +4429,53 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let is_void = matches!(self.spv.types.get(&ret_ty), Some(SpirvType::Void));
+        let mut ret_ptr_info: Option<(StorageClass, u32)> = None;
         if !is_void {
+            let mut ptr_bounds = None;
+            if let Some(SpirvType::Pointer {
+                storage_class,
+                pointee_ty,
+            }) = self.spv.types.get(&ret_ty).cloned()
+            {
+                if storage_class == StorageClass::Image {
+                    return Err(CompileError::Unsupported(
+                        "OpFunctionCall cannot return StorageClass::Image pointer".into(),
+                    ));
+                }
+                if storage_class != StorageClass::PhysicalStorageBuffer {
+                    if !is_first_class_ptr_sc(storage_class) {
+                        return Err(CompileError::Unsupported(format!(
+                            "OpFunctionCall cannot return non-first-class pointer ({storage_class:?})"
+                        )));
+                    }
+                    let z = self.fb.ins().iconst(types::I64, 0);
+                    let bv = [
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                    ];
+                    let ev = [
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                        self.new_tracked_var(types::I64, z),
+                    ];
+                    ptr_bounds = Some((bv, ev));
+                    ret_ptr_info = Some((storage_class, pointee_ty));
+                }
+            }
             let ret_tys = self.type_component_types(ret_ty);
             let mut rvars = Vec::with_capacity(ret_tys.len());
             for &vty in &ret_tys {
                 let z = self.zero_vec(vty);
                 rvars.push(self.new_tracked_var(vty, z));
             }
-            self.call_ret_stack.push(rvars);
+            self.call_ret_stack.push(CallRetSlot {
+                ret_ty,
+                vars: rvars,
+                ptr_bounds,
+            });
         }
 
         // 4. Emit callee body inline!
@@ -4383,14 +4510,8 @@ impl<'a> WaveLowerer<'a> {
             self.maybe_seal(fn_done_blk);
         }
 
-        let ret_val_opt = if !is_void {
-            let rvars = self.call_ret_stack.pop().unwrap_or_default();
-            let vals: Vec<Value> = rvars.iter().map(|&v| self.fb.use_var(v)).collect();
-            Some(if vals.len() == 1 {
-                SimdVal::Scalar(vals[0])
-            } else {
-                SimdVal::Vector(vals)
-            })
+        let ret_slot_opt = if !is_void {
+            self.call_ret_stack.pop()
         } else {
             None
         };
@@ -4448,8 +4569,31 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        if let Some(rv) = ret_val_opt {
-            self.define_ssa(rid, ret_ty, rv);
+        if let Some(slot) = ret_slot_opt {
+            if let Some((_sc, pointee_ty)) = ret_ptr_info {
+                if slot.vars.len() == 4 {
+                    self.ptrs.insert(
+                        rid,
+                        PtrVal::RawAddr {
+                            addrs: [slot.vars[0], slot.vars[1], slot.vars[2], slot.vars[3]],
+                            bounds: slot.ptr_bounds,
+                            pointee_ty,
+                            matrix_stride: 0,
+                            row_major: false,
+                            is_image: false,
+                        },
+                    );
+                    self.ssa_types.insert(rid, ret_ty);
+                }
+            } else {
+                let vals: Vec<Value> = slot.vars.iter().map(|&v| self.fb.use_var(v)).collect();
+                let rv = if vals.len() == 1 {
+                    SimdVal::Scalar(vals[0])
+                } else {
+                    SimdVal::Vector(vals)
+                };
+                self.define_ssa(rid, ret_ty, rv);
+            }
         }
         Ok(())
     }

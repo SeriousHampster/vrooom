@@ -2350,23 +2350,15 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 #[cfg(feature = "hardened")]
                 {
-                    let ptr_ty = self.ssa_types.get(&ops[2]).copied().unwrap_or(0);
-                    let is_bda = matches!(
-                        self.spv.types.get(&ptr_ty),
-                        Some(SpirvType::Pointer {
-                            storage_class: StorageClass::PhysicalStorageBuffer,
-                            ..
-                        })
-                    );
-                    if !is_bda {
+                    if self.ptr_storage_class(ops[2]) != Some(StorageClass::PhysicalStorageBuffer) {
                         return Err(CompileError::Unsupported(
                             "hardened: OpConvertPtrToU only permitted on PhysicalStorageBuffer"
                                 .into(),
                         ));
                     }
                 }
-                let addrs = if let Ok(PtrVal::RawAddr { addrs, .. }) = self.resolve_ptr(ops[2]) {
-                    addrs.iter().map(|&v| self.fb.use_var(v)).collect()
+                let addrs = if let Ok(ptr) = self.resolve_ptr(ops[2]) {
+                    self.emit_ptr_to_raw_addrs(&ptr)?.to_vec()
                 } else {
                     self.eval_val(ops[2])?.as_components()
                 };
@@ -3211,11 +3203,18 @@ impl<'a> WaveLowerer<'a> {
                                         is_image: either_image,
                                     },
                                 );
-                                self.define_ssa(rid, rt, SimdVal::Vector(blended_addrs));
+                                if storage_class == StorageClass::PhysicalStorageBuffer {
+                                    self.define_ssa(rid, rt, SimdVal::Vector(blended_addrs));
+                                } else {
+                                    self.ssa_types.insert(rid, rt);
+                                }
                                 return Ok(());
                             }
                         }
                     }
+                    return Err(CompileError::Unsupported(format!(
+                        "OpSelect on unsupported pointer type %{rt} ({storage_class:?})"
+                    )));
                 }
                 let t = self.eval_val(ops[3])?.as_components();
                 let f = self.eval_val(ops[4])?.as_components();
@@ -3458,33 +3457,30 @@ impl<'a> WaveLowerer<'a> {
             Op::Bitcast => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let src_ty_id = self.value_type_id(ops[2]).unwrap_or(0);
-                #[cfg(feature = "hardened")]
+                let src_sc = self.ptr_storage_class(ops[2]);
+                if let Some(SpirvType::Pointer {
+                    storage_class: dst_sc,
+                    pointee_ty: dst_pt,
+                }) = self.spv.types.get(&rt).cloned()
                 {
-                    // Prevent leaking raw host virtual addresses from non-BDA pointers
-                    // (`StorageBuffer`, `Workgroup`, `Image`, etc.) via OpBitcast.
-                    let src_is_non_bda_ptr = matches!(
-                        self.spv.types.get(&src_ty_id),
-                        Some(SpirvType::Pointer { storage_class, .. })
-                            if *storage_class != StorageClass::PhysicalStorageBuffer
-                    ) || (self.ptrs.contains_key(&ops[2])
-                        && !matches!(
-                            self.spv.types.get(&src_ty_id),
-                            Some(SpirvType::Pointer {
-                                storage_class: StorageClass::PhysicalStorageBuffer,
-                                ..
-                            })
-                        ));
-                    if src_is_non_bda_ptr
-                        && !matches!(
-                            self.spv.types.get(&rt),
-                            Some(SpirvType::Pointer { storage_class, .. })
-                                if *storage_class != StorageClass::PhysicalStorageBuffer
-                        )
-                    {
-                        return Err(CompileError::Unsupported(
-                            "hardened: OpBitcast cannot expose non-BDA pointer addresses".into(),
-                        ));
+                    if dst_sc != StorageClass::PhysicalStorageBuffer {
+                        // Pointer-to-pointer cast within the same logical storage class:
+                        // preserve pointer provenance, bounds, and `is_image`.
+                        self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
+                        let p = self.resolve_ptr(ops[2])?;
+                        let cloned = self.clone_ptr_fresh(p).with_pointee_ty(dst_pt);
+                        self.ptrs.insert(rid, cloned);
+                        self.ssa_types.insert(rid, rt);
+                        return Ok(());
+                    } else if src_sc.is_some() {
+                        // Casting any pointer to `PhysicalStorageBuffer` requires matching BDA class.
+                        self.verify_ptr_storage_class(rt, ops[2], "OpBitcast")?;
                     }
+                } else if src_sc.is_some_and(|sc| sc != StorageClass::PhysicalStorageBuffer) {
+                    return Err(CompileError::Unsupported(
+                        "OpBitcast cannot convert non-PhysicalStorageBuffer pointer to non-pointer"
+                            .into(),
+                    ));
                 }
                 let src = self.eval_val(ops[2])?.as_components();
                 let dst_tys = self.type_component_types(rt);
@@ -3789,10 +3785,13 @@ impl<'a> WaveLowerer<'a> {
             }
             Op::CopyObject | Op::CopyLogical => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
-                if let Some(SpirvType::Pointer { .. }) = self.spv.types.get(&rt) {
+                if let Some(SpirvType::Pointer { storage_class, .. }) =
+                    self.spv.types.get(&rt).cloned()
+                {
                     self.verify_ptr_storage_class(rt, ops[2], "OpCopyObject")?;
-                    if let Ok(p) = self.resolve_ptr(ops[2]) {
-                        let cloned = self.clone_ptr_fresh(p);
+                    let p = self.resolve_ptr(ops[2])?;
+                    let cloned = self.clone_ptr_fresh(p);
+                    if storage_class == StorageClass::PhysicalStorageBuffer {
                         if let PtrVal::RawAddr { addrs, .. } = &cloned {
                             let vals: Vec<Value> =
                                 addrs.iter().map(|&v| self.fb.use_var(v)).collect();
@@ -3800,9 +3799,11 @@ impl<'a> WaveLowerer<'a> {
                         } else {
                             self.ssa_types.insert(rid, rt);
                         }
-                        self.ptrs.insert(rid, cloned);
-                        return Ok(());
+                    } else {
+                        self.ssa_types.insert(rid, rt);
                     }
+                    self.ptrs.insert(rid, cloned);
+                    return Ok(());
                 }
                 if let Ok(res) = self.resolve_resource(ops[2]) {
                     self.resources.insert(rid, res);

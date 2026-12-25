@@ -779,14 +779,15 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         let bufs = pools.buffers.lock().unpoisoned();
                         let as_guard = pools.accel_structs.lock().unpoisoned();
                         resolved_host_insts.reserve(tgeoms.len());
+                        const MAX_HOST_TLAS_INSTS: u32 = 1 << 24;
                         for g in &mut tgeoms {
-                            let mut resolved =
-                                Vec::with_capacity(g.primitive_count as usize);
-                            if g.primitive_count > 0 && g.data != 0 {
+                            let prim_count = g.primitive_count.min(MAX_HOST_TLAS_INSTS) as usize;
+                            let mut resolved = Vec::new();
+                            if prim_count > 0 && g.data != 0 && resolved.try_reserve_exact(prim_count).is_ok() {
                                 let base = unsafe {
                                     (g.data as *const u8).add(g.primitive_offset as usize)
                                 };
-                                for idx in 0..g.primitive_count as usize {
+                                for idx in 0..prim_count {
                                     let mut raw = unsafe {
                                         if g.array_of_pointers {
                                             let pp =

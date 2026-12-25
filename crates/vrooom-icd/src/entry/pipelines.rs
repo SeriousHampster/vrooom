@@ -1828,6 +1828,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(pipeline_binary);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PIPELINE_BINARY_KHR, h.0);
         if h.matches_kind(HandleKind::PipelineBinaryKHR) {
             dev.pools
                 .pipeline_binaries

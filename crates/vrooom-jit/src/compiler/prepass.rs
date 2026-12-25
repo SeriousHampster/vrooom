@@ -3328,6 +3328,22 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         .filter(|gv| gv.storage_class == StorageClass::Input && gv.decorations.builtin.is_none())
         .map(|gv| gv.id)
         .collect();
+    // Also seed helper function parameters typed as `Pointer<Input, _>` so dynamic
+    // `OpAccessChain` inside an inlined helper disables `FastPerspNoDepth` barycentric skipping.
+    for &fid in &reachable_funcs {
+        let f = &spv.functions[&fid];
+        for &(param_ty, param_id) in &f.params {
+            if matches!(
+                spv.types.get(&param_ty),
+                Some(SpirvType::Pointer {
+                    storage_class: StorageClass::Input,
+                    ..
+                })
+            ) {
+                fs_input_ptrs.insert(param_id);
+            }
+        }
+    }
     if !fs_input_ptrs.is_empty() {
         let mut changed = true;
         while changed {

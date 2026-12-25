@@ -721,6 +721,8 @@ impl VrooomDriver {
         let _ = Self::device_wait_idle(device);
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(swapchain);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SWAPCHAIN_KHR, h.0);
         if !h.matches_kind(HandleKind::SwapchainKHR) {
             return;
         }
@@ -734,6 +736,8 @@ impl VrooomDriver {
             let mut imgs = dev.pools.images.lock().unpoisoned();
             for i in 0..sc.image_count {
                 let ih = sc.image_handles[i];
+                dev.pools
+                    .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, ih.0);
                 imgs.remove(ih.slot(), ih.generation());
             }
         }
@@ -1410,6 +1414,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(operation);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_DEFERRED_OPERATION_KHR, h.0);
         if h.matches_kind(HandleKind::DeferredOperationKHR) {
             dev.pools
                 .deferred_ops

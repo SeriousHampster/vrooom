@@ -292,23 +292,51 @@ impl<'a> WaveLowerer<'a> {
             {
                 if is_first_class_ptr_sc(*storage_class) {
                     let pointee_ty = *pointee_ty;
-                    let comps = self.eval_val(id)?.as_components();
-                    if comps.len() >= 4 {
-                        let addrs = [
-                            self.new_opt_tracked_var(types::I64, comps[0]),
-                            self.new_opt_tracked_var(types::I64, comps[1]),
-                            self.new_opt_tracked_var(types::I64, comps[2]),
-                            self.new_opt_tracked_var(types::I64, comps[3]),
-                        ];
-                        let bounds = self.phi_ptr_bounds.get(&id).copied();
-                        return Ok(PtrVal::RawAddr {
-                            addrs,
-                            bounds,
-                            pointee_ty,
-                            matrix_stride: 0,
-                            row_major: false,
-                            is_image: *storage_class == StorageClass::Image,
-                        });
+                    let is_bda = *storage_class == StorageClass::PhysicalStorageBuffer;
+                    // Read phi variables directly (without calling `eval_val`, which forbids
+                    // materializing non-BDA pointers as raw integers); only BDA pointers may
+                    // reside in `ssa_vars`.
+                    let comps_opt: Option<Vec<Value>> =
+                        if let Some(vars) = self.phi_vars.get(&id).cloned() {
+                            Some(vars.into_iter().map(|v| self.fb.use_var(v)).collect())
+                        } else if is_bda {
+                            self.eval_val(id).ok().map(|v| v.as_components())
+                        } else {
+                            None
+                        };
+                    if let Some(comps) = comps_opt {
+                        if comps.len() >= 4 {
+                            let addrs = [
+                                self.new_opt_tracked_var(types::I64, comps[0]),
+                                self.new_opt_tracked_var(types::I64, comps[1]),
+                                self.new_opt_tracked_var(types::I64, comps[2]),
+                                self.new_opt_tracked_var(types::I64, comps[3]),
+                            ];
+                            let bounds = if let Some(b) = self.phi_ptr_bounds.get(&id).copied() {
+                                Some(b)
+                            } else if !is_bda {
+                                // Fail closed: non-BDA pointers without tracked bounds must
+                                // never fall back to `bounds: None` (unbounded raw address).
+                                let z = self.fb.ins().iconst(types::I64, 0);
+                                let zb = [
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                ];
+                                Some((zb, zb))
+                            } else {
+                                None
+                            };
+                            return Ok(PtrVal::RawAddr {
+                                addrs,
+                                bounds,
+                                pointee_ty,
+                                matrix_stride: 0,
+                                row_major: false,
+                                is_image: *storage_class == StorageClass::Image,
+                            });
+                        }
                     }
                 }
             }
@@ -322,6 +350,7 @@ impl<'a> WaveLowerer<'a> {
                 {
                     if is_first_class_ptr_sc(*storage_class) {
                         let pointee_ty = *pointee_ty;
+                        let is_bda = *storage_class == StorageClass::PhysicalStorageBuffer;
                         let comps = self.eval_const(&c)?.as_components();
                         if comps.len() >= 4 {
                             let addrs = [
@@ -330,13 +359,28 @@ impl<'a> WaveLowerer<'a> {
                                 self.new_opt_tracked_var(types::I64, comps[2]),
                                 self.new_opt_tracked_var(types::I64, comps[3]),
                             ];
+                            // Non-BDA `OpConstantNull` / `OpUndef` pointers carry empty `[0, 0)`
+                            // bounds so `OpSelect(cond, %wg_ptr, %null_wg)` preserves the live
+                            // arm's bounds instead of dropping `bounds` to `None`.
+                            let bounds = if !is_bda {
+                                let z = self.fb.ins().iconst(types::I64, 0);
+                                let zb = [
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                    self.new_opt_tracked_var(types::I64, z),
+                                ];
+                                Some((zb, zb))
+                            } else {
+                                None
+                            };
                             return Ok(PtrVal::RawAddr {
                                 addrs,
-                                bounds: None,
+                                bounds,
                                 pointee_ty,
                                 matrix_stride: 0,
                                 row_major: false,
-                                is_image: false,
+                                is_image: *storage_class == StorageClass::Image,
                             });
                         }
                     }
@@ -2925,6 +2969,9 @@ impl<'a> WaveLowerer<'a> {
         w1_v: Value,
         w2_v: Value,
     ) -> Value {
+        let flat_eff = flat
+            || self.fb.func.dfg.value_type(w1_v) != types::F32X4
+            || self.fb.func.dfg.value_type(w2_v) != types::F32X4;
         let ro_flags = MemFlagsData::trusted().with_readonly();
         let zero_i = self.fb.ins().iconst(types::I32, 0);
         let max_s = self
@@ -2946,7 +2993,7 @@ impl<'a> WaveLowerer<'a> {
             let off = self.fb.ins().imul_imm_u(s64, 12);
             let addr = self.fb.ins().iadd(self.fs_tri_ptr, off);
             let p0 = self.fb.ins().load(types::F32, ro_flags, addr, base_v_off);
-            let val = if flat {
+            let val = if flat_eff {
                 p0
             } else {
                 let p10 = self

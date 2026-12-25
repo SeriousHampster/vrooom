@@ -20,6 +20,15 @@ use super::*;
 impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_load(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (res_ty, res_id) = self.inst_result_pair(inst)?;
+        if matches!(
+            self.spv.types.get(&res_ty),
+            Some(SpirvType::Pointer { storage_class, .. })
+                if *storage_class != StorageClass::PhysicalStorageBuffer
+        ) {
+            return Err(CompileError::Unsupported(format!(
+                "OpLoad cannot load non-PhysicalStorageBuffer pointer type %{res_ty}"
+            )));
+        }
         let ptr_id = inst.operands[2];
         // Vulkan Memory Model (`VK_KHR_vulkan_memory_model`): `MakePointerVisible` (0x10)
         // requires a memory fence before reading so device/workgroup writes become visible.
@@ -2511,6 +2520,13 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_store(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ptr_id = inst.operands[0];
         let val_id = inst.operands[1];
+        if let Some(sc) = self.ptr_storage_class(val_id) {
+            if sc != StorageClass::PhysicalStorageBuffer {
+                return Err(CompileError::Unsupported(format!(
+                    "OpStore cannot store non-PhysicalStorageBuffer pointer %{val_id} ({sc:?})"
+                )));
+            }
+        }
         let ptr = self.resolve_ptr(ptr_id)?;
         let val = self.eval_val(val_id)?;
         let comps = val.as_components();

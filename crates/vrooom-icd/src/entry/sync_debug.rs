@@ -342,6 +342,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(ycbcr_conversion);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_SAMPLER_YCBCR_CONVERSION, h.0);
         if h.matches_kind(HandleKind::SamplerYcbcrConversion) {
             let mut guard = dev.pools.ycbcr_conversions.lock().unpoisoned();
             guard.remove(h.slot(), h.generation());
@@ -1075,6 +1077,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(private_data_slot);
+        dev.pools
+            .remove_object_name(sys::VK_OBJECT_TYPE_PRIVATE_DATA_SLOT, h.0);
         if h.matches_kind(HandleKind::PrivateDataSlot) {
             dev.pools
                 .private_data_slots

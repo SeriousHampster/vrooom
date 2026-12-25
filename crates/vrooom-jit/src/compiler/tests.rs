@@ -2629,69 +2629,134 @@ void main() {
 
     #[test]
     fn simd_integer_dot_bitcast_shift_div_accuracy() {
-        let spv = compile_glsl(
-            "comp",
-            r#"
-            #version 450
-            #extension GL_EXT_integer_dot_product : require
-            #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-            #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-            #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
-            #extension GL_EXT_shader_16bit_storage : require
-            #extension GL_EXT_shader_8bit_storage : require
-            layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
-            layout(set = 0, binding = 0) readonly buffer InA { int32_t a[]; };
-            layout(set = 0, binding = 1) readonly buffer InB { int32_t b[]; };
-            layout(set = 0, binding = 2) writeonly buffer Out { int32_t out_buf[]; };
-            void main() {
-                uint tid = gl_GlobalInvocationID.x;
-                int32_t va = a[tid];
-                int32_t vb = b[tid];
-                // Packed 4x8-bit signed, unsigned, and mixed dot products (+ accumulator add)
-                int32_t sdot = dotPacked4x8EXT(va, vb);
-                uint32_t udot = dotPacked4x8EXT(uint32_t(va), uint32_t(vb));
-                int32_t sudot = dotPacked4x8EXT(va, uint32_t(vb));
-                int32_t usdot = dotPacked4x8EXT(uint32_t(va), vb);
-                int32_t acc = int32_t(tid) * 100;
-                acc += dotPacked4x8EXT(va, vb);
-                acc += dotPacked4x8EXT(va, uint32_t(vb));
-
-                // Unpacked vector dot products (i8vec4, u8vec4, i16vec2)
-                i8vec4 a8 = unpack8(va);
-                i8vec4 b8 = unpack8(vb);
-                int32_t v_sdot8 = dotEXT(a8, b8);
-                u8vec4 ua8 = unpack8(uint32_t(va));
-                u8vec4 ub8 = unpack8(uint32_t(vb));
-                uint32_t v_udot8 = dotEXT(ua8, ub8);
-                i16vec2 a16 = unpack16(va);
-                i16vec2 b16 = unpack16(vb);
-                int32_t v_sdot16 = dotEXT(a16, b16);
-
-                // Bitcast roundtrips (pack32/unpack16/unpack8), constant shifts, pow2 udiv/umod
-                uint32_t rp16 = pack32(u16vec2(uint16_t(a16.x), uint16_t(a16.y)));
-                int32_t rp8 = pack32(a8);
-                uint32_t sh = (uint32_t(va) >> 4u) ^ (uint32_t(vb) << 3u);
-                uint32_t qm = ((uint32_t(va) / 32u) << 8u) | (uint32_t(vb) % 16u);
-
-                // Also exercise OOB masked SSBO read (must branchlessly yield 0)
-                int32_t oob = a[tid + 1000u];
-
-                uint base = tid * 12u;
-                out_buf[base + 0u] = sdot;
-                out_buf[base + 1u] = int32_t(udot);
-                out_buf[base + 2u] = sudot;
-                out_buf[base + 3u] = usdot;
-                out_buf[base + 4u] = acc;
-                out_buf[base + 5u] = v_sdot8;
-                out_buf[base + 6u] = int32_t(v_udot8);
-                out_buf[base + 7u] = v_sdot16;
-                out_buf[base + 8u] = int32_t(rp16) ^ rp8;
-                out_buf[base + 9u] = int32_t(sh);
-                out_buf[base + 10u] = int32_t(qm);
-                out_buf[base + 11u] = oob;
-            }
-            "#,
-        );
+        // Construct self-contained SPIR-V 1.6 directly so this test does not depend on
+        // `glslangValidator` >= 15.3 (`GL_EXT_integer_dot_product`) and directly exercises
+        // raw `OpSDot`/`OpUDot`/`OpSUDot` (packed 4x8 + unpacked i8vec4/u8vec4/i16vec2),
+        // `OpBitcast` (pack32/unpack8/unpack16), constant shifts, pow2 `OpUDiv`/`OpUMod`,
+        // and OOB branchless SSBO loads.
+        let mut spv = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 160, 0];
+        spv.extend(spv_inst(Op::Capability, &[1])); // Shader
+        spv.extend(spv_inst(Op::Capability, &[22])); // Int16
+        spv.extend(spv_inst(Op::Capability, &[39])); // Int8
+        spv.extend(spv_inst(Op::Capability, &[6016])); // DotProductInputAll
+        spv.extend(spv_inst(Op::Capability, &[6017])); // DotProductInput4x8Bit
+        spv.extend(spv_inst(Op::Capability, &[6018])); // DotProductInput4x8BitPacked
+        spv.extend(spv_inst(Op::Capability, &[6019])); // DotProduct
+        spv.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        spv.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 30, 31, 32, 40]));
+        spv.extend(spv_inst(Op::ExecutionMode, &[10, 17, 8, 1, 1])); // LocalSize 8,1,1
+        spv.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
+        spv.extend(spv_inst(Op::Decorate, &[21, 6, 4])); // ArrayStride 4
+        spv.extend(spv_inst(Op::MemberDecorate, &[20, 0, 35, 0])); // Offset 0
+        spv.extend(spv_inst(Op::Decorate, &[30, 34, 0])); // set 0, binding 0 (InA)
+        spv.extend(spv_inst(Op::Decorate, &[30, 33, 0]));
+        spv.extend(spv_inst(Op::Decorate, &[31, 34, 0])); // set 0, binding 1 (InB)
+        spv.extend(spv_inst(Op::Decorate, &[31, 33, 1]));
+        spv.extend(spv_inst(Op::Decorate, &[32, 34, 0])); // set 0, binding 2 (Out)
+        spv.extend(spv_inst(Op::Decorate, &[32, 33, 2]));
+        spv.extend(spv_inst(Op::Decorate, &[40, 11, 28])); // BuiltIn GlobalInvocationId
+        // Types
+        spv.extend(spv_inst(Op::TypeVoid, &[1]));
+        spv.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        spv.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        spv.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        spv.extend(spv_inst(Op::TypeVector, &[5, 3, 3])); // uvec3
+        spv.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        spv.extend(spv_inst(Op::TypePointer, &[7, StorageClass::Input as u32, 3]));
+        spv.extend(spv_inst(Op::TypeInt, &[8, 8, 1])); // i8
+        spv.extend(spv_inst(Op::TypeInt, &[9, 8, 0])); // u8
+        spv.extend(spv_inst(Op::TypeInt, &[11, 16, 1])); // i16
+        spv.extend(spv_inst(Op::TypeInt, &[12, 16, 0])); // u16
+        spv.extend(spv_inst(Op::TypeVector, &[13, 8, 4])); // i8vec4
+        spv.extend(spv_inst(Op::TypeVector, &[14, 9, 4])); // u8vec4
+        spv.extend(spv_inst(Op::TypeVector, &[15, 11, 2])); // i16vec2
+        spv.extend(spv_inst(Op::TypeVector, &[16, 12, 2])); // u16vec2
+        spv.extend(spv_inst(Op::TypeRuntimeArray, &[21, 3]));
+        spv.extend(spv_inst(Op::TypeStruct, &[20, 21]));
+        spv.extend(spv_inst(Op::TypePointer, &[22, StorageClass::StorageBuffer as u32, 20]));
+        spv.extend(spv_inst(Op::TypePointer, &[23, StorageClass::StorageBuffer as u32, 3]));
+        // Constants (u32 %3)
+        for (id, val) in [
+            (50u32, 0u32), (51, 1), (52, 2), (53, 3), (54, 4), (55, 5), (56, 6), (57, 7),
+            (58, 8), (59, 9), (60, 10), (61, 11), (62, 12), (63, 16), (64, 32), (65, 100),
+            (66, 1000),
+        ] {
+            spv.extend(spv_inst(Op::Constant, &[3, id, val]));
+        }
+        // Variables
+        spv.extend(spv_inst(Op::Variable, &[22, 30, StorageClass::StorageBuffer as u32]));
+        spv.extend(spv_inst(Op::Variable, &[22, 31, StorageClass::StorageBuffer as u32]));
+        spv.extend(spv_inst(Op::Variable, &[22, 32, StorageClass::StorageBuffer as u32]));
+        spv.extend(spv_inst(Op::Variable, &[6, 40, StorageClass::Input as u32]));
+        // Function main()
+        spv.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        spv.extend(spv_inst(Op::Label, &[70]));
+        spv.extend(spv_inst(Op::AccessChain, &[7, 71, 40, 50]));
+        spv.extend(spv_inst(Op::Load, &[3, 72, 71])); // tid
+        spv.extend(spv_inst(Op::AccessChain, &[23, 73, 30, 50, 72]));
+        spv.extend(spv_inst(Op::Load, &[3, 74, 73])); // va
+        spv.extend(spv_inst(Op::AccessChain, &[23, 75, 31, 50, 72]));
+        spv.extend(spv_inst(Op::Load, &[3, 76, 75])); // vb
+        // Packed 4x8-bit signed, unsigned, and mixed dot products (+ accumulator add)
+        spv.extend(spv_inst(Op::SDot, &[4, 80, 74, 76, 0])); // PackedVectorFormat4x8Bit = 0
+        spv.extend(spv_inst(Op::UDot, &[3, 81, 74, 76, 0]));
+        spv.extend(spv_inst(Op::SUDot, &[4, 82, 74, 76, 0])); // s * u
+        spv.extend(spv_inst(Op::SUDot, &[4, 83, 76, 74, 0])); // u * s (swapped operands)
+        spv.extend(spv_inst(Op::IMul, &[3, 84, 72, 65])); // tid * 100
+        spv.extend(spv_inst(Op::Bitcast, &[4, 85, 84]));
+        spv.extend(spv_inst(Op::IAdd, &[4, 86, 85, 80]));
+        spv.extend(spv_inst(Op::IAdd, &[4, 87, 86, 82])); // acc = tid*100 + sdot + sudot
+        // Unpacked vector dot products (i8vec4, u8vec4, i16vec2)
+        spv.extend(spv_inst(Op::Bitcast, &[13, 88, 74])); // a8
+        spv.extend(spv_inst(Op::Bitcast, &[13, 89, 76])); // b8
+        spv.extend(spv_inst(Op::SDot, &[4, 90, 88, 89])); // v_sdot8
+        spv.extend(spv_inst(Op::Bitcast, &[14, 91, 74])); // ua8
+        spv.extend(spv_inst(Op::Bitcast, &[14, 92, 76])); // ub8
+        spv.extend(spv_inst(Op::UDot, &[3, 93, 91, 92])); // v_udot8
+        spv.extend(spv_inst(Op::Bitcast, &[15, 94, 74])); // a16
+        spv.extend(spv_inst(Op::Bitcast, &[15, 95, 76])); // b16
+        spv.extend(spv_inst(Op::SDot, &[4, 96, 94, 95])); // v_sdot16
+        // Bitcast roundtrips (pack32/unpack16/unpack8), constant shifts, pow2 udiv/umod, OOB load
+        spv.extend(spv_inst(Op::Bitcast, &[16, 97, 74])); // u16vec2(va)
+        spv.extend(spv_inst(Op::Bitcast, &[3, 98, 97])); // rp16
+        spv.extend(spv_inst(Op::Bitcast, &[3, 99, 88])); // rp8
+        spv.extend(spv_inst(Op::BitwiseXor, &[3, 100, 98, 99])); // rp16 ^ rp8
+        spv.extend(spv_inst(Op::ShiftRightLogical, &[3, 101, 74, 54])); // va >> 4u
+        spv.extend(spv_inst(Op::ShiftLeftLogical, &[3, 102, 76, 53])); // vb << 3u
+        spv.extend(spv_inst(Op::BitwiseXor, &[3, 103, 101, 102])); // sh
+        spv.extend(spv_inst(Op::UDiv, &[3, 104, 74, 64])); // va / 32u
+        spv.extend(spv_inst(Op::ShiftLeftLogical, &[3, 105, 104, 58])); // (va / 32u) << 8u
+        spv.extend(spv_inst(Op::UMod, &[3, 106, 76, 63])); // vb % 16u
+        spv.extend(spv_inst(Op::BitwiseOr, &[3, 107, 105, 106])); // qm
+        spv.extend(spv_inst(Op::IAdd, &[3, 108, 72, 66])); // tid + 1000u
+        spv.extend(spv_inst(Op::AccessChain, &[23, 109, 30, 50, 108]));
+        spv.extend(spv_inst(Op::Load, &[3, 110, 109])); // oob
+        // Cast signed outputs to u32 and store 12 elements at out_buf[tid * 12 + 0..11]
+        spv.extend(spv_inst(Op::Bitcast, &[3, 111, 80]));
+        spv.extend(spv_inst(Op::Bitcast, &[3, 112, 82]));
+        spv.extend(spv_inst(Op::Bitcast, &[3, 113, 83]));
+        spv.extend(spv_inst(Op::Bitcast, &[3, 114, 87]));
+        spv.extend(spv_inst(Op::Bitcast, &[3, 115, 90]));
+        spv.extend(spv_inst(Op::Bitcast, &[3, 116, 96]));
+        spv.extend(spv_inst(Op::IMul, &[3, 120, 72, 62])); // base = tid * 12
+        let vals = [111u32, 81, 112, 113, 114, 115, 93, 116, 100, 103, 107, 110];
+        let mut next_id = 121u32;
+        for (slot, &val_id) in vals.iter().enumerate() {
+            let idx_id = if slot == 0 {
+                120
+            } else {
+                let id = next_id;
+                next_id += 1;
+                spv.extend(spv_inst(Op::IAdd, &[3, id, 120, 50 + slot as u32]));
+                id
+            };
+            let ptr_id = next_id;
+            next_id += 1;
+            spv.extend(spv_inst(Op::AccessChain, &[23, ptr_id, 32, 50, idx_id]));
+            spv.extend(spv_inst(Op::Store, &[ptr_id, val_id]));
+        }
+        spv.extend(spv_inst(Op::Return, &[]));
+        spv.extend(spv_inst(Op::FunctionEnd, &[]));
         let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
         let in_a: [u32; 8] = [
             0x8080_8080, // -128 * 4
@@ -2919,76 +2984,33 @@ void main() {
             "comp",
             r#"
             #version 450
-            #extension GL_EXT_integer_dot_product : require
-            #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
-            #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
             #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
             #extension GL_EXT_shader_16bit_storage : require
             #extension GL_KHR_shader_subgroup_ballot : require
             #extension GL_EXT_shader_subgroup_extended_types_float16 : require
             layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
-            layout(set = 0, binding = 0) readonly buffer InA { int32_t a[]; };
-            layout(set = 0, binding = 1) readonly buffer InB { int32_t b[]; };
-            layout(set = 0, binding = 2) readonly buffer InAcc { int32_t acc[]; };
-            layout(set = 0, binding = 3) readonly buffer InH { float16_t h_in[]; };
-            layout(set = 0, binding = 4) writeonly buffer OutH { float16_t h_out[]; };
-            layout(set = 0, binding = 5) writeonly buffer Out { int32_t out_buf[]; };
+            layout(set = 0, binding = 0) readonly buffer InH { float16_t h_in[]; };
+            layout(set = 0, binding = 1) writeonly buffer OutH { float16_t h_out[]; };
             void main() {
                 uint tid = gl_GlobalInvocationID.x;
-                int32_t va = a[tid];
-                int32_t vb = b[tid];
-                int32_t vc = acc[tid];
-                // Packed 4x8-bit saturating dot products
-                int32_t s_sat = dotPacked4x8EXT(va, vb);
-                // Force OpSDotAccSat / OpUDotAccSat / OpSUDotAccSat via unpacked & packed builtins:
-                i8vec4 a8 = unpack8(va);
-                i8vec4 b8 = unpack8(vb);
-                u8vec4 ua8 = unpack8(uint32_t(va));
-                u8vec4 ub8 = unpack8(uint32_t(vb));
                 // Exercise f16 sNaN preservation across load -> subgroupBroadcast -> store
                 float16_t hv = subgroupBroadcast(h_in[tid], tid);
                 h_out[tid] = hv;
-
-                uint base = tid * 4u;
-                out_buf[base + 0u] = s_sat;
-                out_buf[base + 1u] = dotEXT(a8, b8);
-                out_buf[base + 2u] = int32_t(dotEXT(ua8, ub8));
-                out_buf[base + 3u] = vc;
             }
             "#,
         );
         let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
-        let in_a: [u32; 4] = [0x7F7F_7F7F, 0x8080_8080, 0xFFFF_FFFF, 0x0102_0304];
-        let in_b: [u32; 4] = [0x7F7F_7F7F, 0x7F7F_7F7F, 0xFFFF_FFFF, 0x0506_0708];
-        let in_acc: [i32; 4] = [i32::MAX - 10, i32::MIN + 10, -1, 42];
         // Include signaling NaNs (bit 9 == 0: 0x7DAB, 0xFCEE, 0x7C01) and quiet NaN (0x7E55)
         let h_in: [u16; 4] = [0x7DAB, 0xFCEE, 0x7C01, 0x7E55];
         let mut h_out = [0u16; 4];
-        let mut out = [0i32; 16];
         let mut desc = Box::new(DescriptorTable::default());
         desc.buffers[0][0] = DescriptorBufferBinding {
-            ptr: in_a.as_ptr() as *mut u8,
-            size: core::mem::size_of_val(&in_a) as u64,
-        };
-        desc.buffers[0][1] = DescriptorBufferBinding {
-            ptr: in_b.as_ptr() as *mut u8,
-            size: core::mem::size_of_val(&in_b) as u64,
-        };
-        desc.buffers[0][2] = DescriptorBufferBinding {
-            ptr: in_acc.as_ptr() as *mut u8,
-            size: core::mem::size_of_val(&in_acc) as u64,
-        };
-        desc.buffers[0][3] = DescriptorBufferBinding {
             ptr: h_in.as_ptr() as *mut u8,
             size: core::mem::size_of_val(&h_in) as u64,
         };
-        desc.buffers[0][4] = DescriptorBufferBinding {
+        desc.buffers[0][1] = DescriptorBufferBinding {
             ptr: h_out.as_mut_ptr() as *mut u8,
             size: core::mem::size_of_val(&h_out) as u64,
-        };
-        desc.buffers[0][5] = DescriptorBufferBinding {
-            ptr: out.as_mut_ptr() as *mut u8,
-            size: core::mem::size_of_val(&out) as u64,
         };
         let mut ctx = ComputeWaveContext {
             wave_width: 4,
@@ -3014,13 +3036,13 @@ void main() {
         unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(h_out, h_in, "f16 sNaN payloads must round-trip bit-exact");
 
-        // Also directly test raw SPIR-V OpSDotAccSat, OpUDotAccSat, OpSUDotAccSat saturation!
+        // Directly test raw SPIR-V OpSDotAccSat, OpUDotAccSat, OpSUDotAccSat saturation!
         let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 128, 0];
         w.extend(spv_inst(Op::Capability, &[1])); // Shader
-        w.extend(spv_inst(Op::Capability, &[6016])); // DotProduct
-        w.extend(spv_inst(Op::Capability, &[6019])); // DotProductInput4x8BitPacked
+        w.extend(spv_inst(Op::Capability, &[6018])); // DotProductInput4x8BitPacked
+        w.extend(spv_inst(Op::Capability, &[6019])); // DotProduct
         w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
-        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0, 30, 31, 32, 33, 40]));
         w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
         w.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
         w.extend(spv_inst(Op::Decorate, &[21, 6, 4])); // ArrayStride 4

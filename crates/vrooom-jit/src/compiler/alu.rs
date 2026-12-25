@@ -3311,52 +3311,36 @@ impl<'a> WaveLowerer<'a> {
                             ) {
                                 let c = cond[0];
                                 let blended_addrs = self.masked_select_slice(c, &at, &af);
-                                let addr_vars = [
-                                    self.new_opt_tracked_var(types::I64, blended_addrs[0]),
-                                    self.new_opt_tracked_var(types::I64, blended_addrs[1]),
-                                    self.new_opt_tracked_var(types::I64, blended_addrs[2]),
-                                    self.new_opt_tracked_var(types::I64, blended_addrs[3]),
-                                ];
                                 // Only keep static bounds when BOTH arms are bounded; never
                                 // synthesize `[0, u64::MAX]` for an unbounded BDA arm (which
                                 // would bypass `hardened_check_bda`).
-                                let bounds_vars = if let (Some((bt_lo, bt_hi)), Some((bf_lo, bf_hi))) = (bt, bf) {
+                                let bounds_vals = if let (Some((bt_lo, bt_hi)), Some((bf_lo, bf_hi))) = (bt, bf) {
                                     let blo = self.masked_select_slice(c, &bt_lo, &bf_lo);
                                     let bhi = self.masked_select_slice(c, &bt_hi, &bf_hi);
                                     Some((
-                                        [
-                                            self.new_opt_tracked_var(types::I64, blo[0]),
-                                            self.new_opt_tracked_var(types::I64, blo[1]),
-                                            self.new_opt_tracked_var(types::I64, blo[2]),
-                                            self.new_opt_tracked_var(types::I64, blo[3]),
-                                        ],
-                                        [
-                                            self.new_opt_tracked_var(types::I64, bhi[0]),
-                                            self.new_opt_tracked_var(types::I64, bhi[1]),
-                                            self.new_opt_tracked_var(types::I64, bhi[2]),
-                                            self.new_opt_tracked_var(types::I64, bhi[3]),
-                                        ],
+                                        [blo[0], blo[1], blo[2], blo[3]],
+                                        [bhi[0], bhi[1], bhi[2], bhi[3]],
                                     ))
                                 } else {
                                     None
                                 };
                                 let either_image = matches!(pt, PtrVal::RawAddr { is_image: true, .. })
                                     || matches!(pf, PtrVal::RawAddr { is_image: true, .. });
-                                self.ptrs.insert(
+                                self.define_raw_addr_ptr(
                                     rid,
-                                    PtrVal::RawAddr {
-                                        addrs: addr_vars,
-                                        bounds: bounds_vars,
-                                        pointee_ty,
-                                        matrix_stride: 0,
-                                        row_major: false,
-                                        is_image: either_image,
-                                    },
+                                    rt,
+                                    [
+                                        blended_addrs[0],
+                                        blended_addrs[1],
+                                        blended_addrs[2],
+                                        blended_addrs[3],
+                                    ],
+                                    bounds_vals,
+                                    pointee_ty,
+                                    either_image,
                                 );
                                 if storage_class == StorageClass::PhysicalStorageBuffer {
                                     self.define_ssa(rid, rt, SimdVal::Vector(blended_addrs));
-                                } else {
-                                    self.ssa_types.insert(rid, rt);
                                 }
                                 return Ok(());
                             }

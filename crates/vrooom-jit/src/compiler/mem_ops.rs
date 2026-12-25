@@ -20,15 +20,6 @@ use super::*;
 impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_load(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (res_ty, res_id) = self.inst_result_pair(inst)?;
-        if matches!(
-            self.spv.types.get(&res_ty),
-            Some(SpirvType::Pointer { storage_class, .. })
-                if *storage_class != StorageClass::PhysicalStorageBuffer
-        ) {
-            return Err(CompileError::Unsupported(format!(
-                "OpLoad cannot load non-PhysicalStorageBuffer pointer type %{res_ty}"
-            )));
-        }
         let ptr_id = inst.operands[2];
         // Vulkan Memory Model (`VK_KHR_vulkan_memory_model`): `MakePointerVisible` (0x10)
         // requires a memory fence before reading so device/workgroup writes become visible.
@@ -36,6 +27,94 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().fence();
         }
         let ptr = self.resolve_ptr(ptr_id)?;
+
+        // SPV_KHR_variable_pointers: loading a logical pointer (`StorageBuffer`/`Workgroup`/
+        // `Uniform`) is ONLY permitted from a typed `Function`/`Private` variable (or aggregate
+        // element thereof) carrying companion bounds, never from memory buffers or integer vars.
+        if let Some(SpirvType::Pointer {
+            storage_class: res_sc,
+            pointee_ty: res_pt,
+        }) = self.spv.types.get(&res_ty).cloned()
+        {
+            if res_sc != StorageClass::PhysicalStorageBuffer {
+                if let PtrVal::Local {
+                    vars,
+                    comp_offset,
+                    dyn_comp_offset,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                    ptr_bounds: Some((b_vars, e_vars)),
+                } = ptr
+                {
+                    let matches_sc = matches!(
+                        self.spv.types.get(&pointee_ty),
+                        Some(SpirvType::Pointer { storage_class, .. }) if *storage_class == res_sc
+                    );
+                    if matches_sc
+                        && comp_offset + 4 <= vars.len()
+                        && b_vars.len() == vars.len()
+                        && e_vars.len() == vars.len()
+                    {
+                        let load_quad = |s: &mut Self, vs: &[Variable]| -> [Value; 4] {
+                            if let Some(dyn_var) = dyn_comp_offset {
+                                let dyn_v = s.fb.use_var(dyn_var);
+                                let step = if dyn_stride > 0 { dyn_stride } else { 4 };
+                                let avail_max = vs.len().saturating_sub(comp_offset + 4);
+                                let max_k = if dyn_stride > 0 {
+                                    dyn_max_offset.min(avail_max)
+                                } else {
+                                    avail_max
+                                };
+                                let mut acc = [
+                                    s.fb.use_var(vs[comp_offset]),
+                                    s.fb.use_var(vs[comp_offset + 1]),
+                                    s.fb.use_var(vs[comp_offset + 2]),
+                                    s.fb.use_var(vs[comp_offset + 3]),
+                                ];
+                                let mut k = step;
+                                while k <= max_k && comp_offset + k + 4 <= vs.len() {
+                                    let kv = s.splat_i32(k as i32);
+                                    let eq = s.fb.ins().icmp(IntCC::Equal, dyn_v, kv);
+                                    let cand = [
+                                        s.fb.use_var(vs[comp_offset + k]),
+                                        s.fb.use_var(vs[comp_offset + k + 1]),
+                                        s.fb.use_var(vs[comp_offset + k + 2]),
+                                        s.fb.use_var(vs[comp_offset + k + 3]),
+                                    ];
+                                    let blended = s.masked_select_slice(eq, &cand, &acc);
+                                    acc = [blended[0], blended[1], blended[2], blended[3]];
+                                    k += step;
+                                }
+                                acc
+                            } else {
+                                [
+                                    s.fb.use_var(vs[comp_offset]),
+                                    s.fb.use_var(vs[comp_offset + 1]),
+                                    s.fb.use_var(vs[comp_offset + 2]),
+                                    s.fb.use_var(vs[comp_offset + 3]),
+                                ]
+                            }
+                        };
+                        let addrs_vals = load_quad(self, &vars);
+                        let bv_vals = load_quad(self, &b_vars);
+                        let ev_vals = load_quad(self, &e_vars);
+                        self.define_raw_addr_ptr(
+                            res_id,
+                            res_ty,
+                            addrs_vals,
+                            Some((bv_vals, ev_vals)),
+                            res_pt,
+                            res_sc == StorageClass::Image,
+                        );
+                        return Ok(());
+                    }
+                }
+                return Err(CompileError::Unsupported(format!(
+                    "OpLoad cannot load non-PhysicalStorageBuffer pointer type %{res_ty} from non-pointer-local storage"
+                )));
+            }
+        }
 
         if let PtrVal::UniformConstant {
             set,
@@ -2520,14 +2599,90 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_store(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ptr_id = inst.operands[0];
         let val_id = inst.operands[1];
+        let ptr = self.resolve_ptr(ptr_id)?;
         if let Some(sc) = self.ptr_storage_class(val_id) {
             if sc != StorageClass::PhysicalStorageBuffer {
+                // SPV_KHR_variable_pointers: logical pointers may only be stored into
+                // matching-storage-class `Function`/`Private` variables (or aggregate elements
+                // thereof), preserving bounds, never into memory buffers or integer variables.
+                if let PtrVal::Local {
+                    vars,
+                    comp_offset,
+                    dyn_comp_offset,
+                    dyn_stride,
+                    dyn_max_offset,
+                    pointee_ty,
+                    ptr_bounds: Some((b_vars, e_vars)),
+                } = ptr
+                {
+                    self.verify_ptr_storage_class(pointee_ty, val_id, "OpStore")?;
+                    if comp_offset + 4 <= vars.len()
+                        && b_vars.len() == vars.len()
+                        && e_vars.len() == vars.len()
+                    {
+                        let vp = self.resolve_ptr(val_id)?;
+                        let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&vp)?;
+                        let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
+                            let z = self.fb.ins().iconst(types::I64, 0);
+                            ([z; 4], [z; 4])
+                        });
+                        let store_quad =
+                            |s: &mut Self, vs: &[Variable], new_vals: &[Value; 4]| {
+                                if let Some(dyn_var) = dyn_comp_offset {
+                                    let mask = s.fb.use_var(s.exec_mask_var);
+                                    let dyn_v = s.fb.use_var(dyn_var);
+                                    let step = if dyn_stride > 0 { dyn_stride } else { 4 };
+                                    let avail_max = vs.len().saturating_sub(comp_offset + 4);
+                                    let max_k = if dyn_stride > 0 {
+                                        dyn_max_offset.min(avail_max)
+                                    } else {
+                                        avail_max
+                                    };
+                                    let mut k = 0usize;
+                                    while k <= max_k && comp_offset + k + 4 <= vs.len() {
+                                        let kv = s.splat_i32(k as i32);
+                                        let eq = s.fb.ins().icmp(IntCC::Equal, dyn_v, kv);
+                                        let eff = s.fb.ins().band(mask, eq);
+                                        let old: Vec<Value> = vs[comp_offset + k..comp_offset + k + 4]
+                                            .iter()
+                                            .map(|&v| s.fb.use_var(v))
+                                            .collect();
+                                        let m = s.masked_select_slice(eff, new_vals, &old);
+                                        for i in 0..4 {
+                                            s.fb.def_var(vs[comp_offset + k + i], m[i]);
+                                        }
+                                        k += step;
+                                    }
+                                } else if s.is_uncond_local_lane() {
+                                    for i in 0..4 {
+                                        s.fb.def_var(vs[comp_offset + i], new_vals[i]);
+                                    }
+                                } else {
+                                    let mask = s.fb.use_var(s.exec_mask_var);
+                                    let old: Vec<Value> = vs[comp_offset..comp_offset + 4]
+                                        .iter()
+                                        .map(|&v| s.fb.use_var(v))
+                                        .collect();
+                                    let m = s.masked_select_slice(mask, new_vals, &old);
+                                    for i in 0..4 {
+                                        s.fb.def_var(vs[comp_offset + i], m[i]);
+                                    }
+                                }
+                            };
+                        store_quad(self, &vars, &addrs);
+                        store_quad(self, &b_vars, &in_b);
+                        store_quad(self, &e_vars, &in_e);
+                        if inst.operands.get(2).is_some_and(|&m| (m & 0x08) != 0) {
+                            self.fb.ins().fence();
+                        }
+                        return Ok(());
+                    }
+                }
                 return Err(CompileError::Unsupported(format!(
-                    "OpStore cannot store non-PhysicalStorageBuffer pointer %{val_id} ({sc:?})"
+                    "OpStore cannot store non-PhysicalStorageBuffer pointer %{val_id} ({sc:?}) into non-pointer-local storage"
                 )));
             }
         }
-        let ptr = self.resolve_ptr(ptr_id)?;
         let val = self.eval_val(val_id)?;
         let comps = val.as_components();
         self.emit_store_to_ptr(ptr, &comps)?;

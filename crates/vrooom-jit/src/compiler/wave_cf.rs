@@ -825,8 +825,19 @@ impl<'a> WaveLowerer<'a> {
                 let var = self.new_tracked_var(vty, z);
                 vars.push(var);
             }
+            let n_vars = vars.len();
             self.local_vars.insert(lv.id, vars);
             self.local_var_tys.insert(lv.id, lv.pointee_ty);
+            if self.type_contains_non_bda_ptr(lv.pointee_ty) {
+                let z = self.fb.ins().iconst(types::I64, 0);
+                let bv: Vec<Variable> = (0..n_vars)
+                    .map(|_| self.new_tracked_var(types::I64, z))
+                    .collect();
+                let ev: Vec<Variable> = (0..n_vars)
+                    .map(|_| self.new_tracked_var(types::I64, z))
+                    .collect();
+                self.local_ptr_bounds.insert(lv.id, (bv, ev));
+            }
         }
         // Also pre-declare module-scope Private storage-class variables (e.g. GLSL globals).
         let private_globals: Vec<(u32, u32)> = self
@@ -850,8 +861,19 @@ impl<'a> WaveLowerer<'a> {
                 let var = self.new_tracked_var(vty, z);
                 vars.push(var);
             }
+            let n_vars = vars.len();
             self.local_vars.insert(gv_id, vars);
             self.local_var_tys.insert(gv_id, pointee_ty);
+            if self.type_contains_non_bda_ptr(pointee_ty) {
+                let z = self.fb.ins().iconst(types::I64, 0);
+                let bv: Vec<Variable> = (0..n_vars)
+                    .map(|_| self.new_tracked_var(types::I64, z))
+                    .collect();
+                let ev: Vec<Variable> = (0..n_vars)
+                    .map(|_| self.new_tracked_var(types::I64, z))
+                    .collect();
+                self.local_ptr_bounds.insert(gv_id, (bv, ev));
+            }
         }
 
         // Bottom-tested do-while strip loop: `strip = 0 .. (wave_width >> 2)` (1 for W=4, 4 for W=16, 16 for W=64).
@@ -1455,7 +1477,44 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let vars = self.local_vars[&lv_id].clone();
-            if let Some(init_id) = init_opt {
+            if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&lv_id).cloned() {
+                let pty = self.local_var_tys[&lv_id];
+                if let Some(init_id) = init_opt {
+                    if matches!(self.spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
+                        self.verify_ptr_storage_class(pty, init_id, "OpVariable")?;
+                        let p = self.resolve_ptr(init_id)?;
+                        let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                        let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
+                            let z = self.fb.ins().iconst(types::I64, 0);
+                            ([z; 4], [z; 4])
+                        });
+                        for i in 0..4.min(vars.len()) {
+                            self.fb.def_var(vars[i], addrs[i]);
+                            self.fb.def_var(b_vars[i], in_b[i]);
+                            self.fb.def_var(e_vars[i], in_e[i]);
+                        }
+                    } else {
+                        // Aggregate of pointers initialized to Null/Undef (e.g. OpConstantNull).
+                        let comp_tys = self.type_component_types(pty);
+                        let z64 = self.fb.ins().iconst(types::I64, 0);
+                        for (i, (&var, &vty)) in vars.iter().zip(comp_tys.iter()).enumerate() {
+                            let z = self.zero_vec(vty);
+                            self.fb.def_var(var, z);
+                            self.fb.def_var(b_vars[i], z64);
+                            self.fb.def_var(e_vars[i], z64);
+                        }
+                    }
+                } else {
+                    let comp_tys = self.type_component_types(pty);
+                    let z64 = self.fb.ins().iconst(types::I64, 0);
+                    for (i, (&var, &vty)) in vars.iter().zip(comp_tys.iter()).enumerate() {
+                        let z = self.zero_vec(vty);
+                        self.fb.def_var(var, z);
+                        self.fb.def_var(b_vars[i], z64);
+                        self.fb.def_var(e_vars[i], z64);
+                    }
+                }
+            } else if let Some(init_id) = init_opt {
                 let init_comps = self.eval_val(init_id)?.as_components();
                 for (&var, &val) in vars.iter().zip(init_comps.iter()) {
                     self.fb.def_var(var, val);
@@ -1483,7 +1542,43 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let vars = self.local_vars[&gv_id].clone();
-            if let Some(init_id) = init_opt {
+            if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&gv_id).cloned() {
+                let pty = self.local_var_tys[&gv_id];
+                if let Some(init_id) = init_opt {
+                    if matches!(self.spv.types.get(&pty), Some(SpirvType::Pointer { .. })) {
+                        self.verify_ptr_storage_class(pty, init_id, "OpVariable")?;
+                        let p = self.resolve_ptr(init_id)?;
+                        let (addrs, bounds_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                        let (in_b, in_e) = bounds_opt.unwrap_or_else(|| {
+                            let z = self.fb.ins().iconst(types::I64, 0);
+                            ([z; 4], [z; 4])
+                        });
+                        for i in 0..4.min(vars.len()) {
+                            self.fb.def_var(vars[i], addrs[i]);
+                            self.fb.def_var(b_vars[i], in_b[i]);
+                            self.fb.def_var(e_vars[i], in_e[i]);
+                        }
+                    } else {
+                        let comp_tys = self.type_component_types(pty);
+                        let z64 = self.fb.ins().iconst(types::I64, 0);
+                        for (i, (&var, &vty)) in vars.iter().zip(comp_tys.iter()).enumerate() {
+                            let z = self.zero_vec(vty);
+                            self.fb.def_var(var, z);
+                            self.fb.def_var(b_vars[i], z64);
+                            self.fb.def_var(e_vars[i], z64);
+                        }
+                    }
+                } else {
+                    let comp_tys = self.type_component_types(pty);
+                    let z64 = self.fb.ins().iconst(types::I64, 0);
+                    for (i, (&var, &vty)) in vars.iter().zip(comp_tys.iter()).enumerate() {
+                        let z = self.zero_vec(vty);
+                        self.fb.def_var(var, z);
+                        self.fb.def_var(b_vars[i], z64);
+                        self.fb.def_var(e_vars[i], z64);
+                    }
+                }
+            } else if let Some(init_id) = init_opt {
                 let init_comps = self.eval_val(init_id)?.as_components();
                 for (&var, &val) in vars.iter().zip(init_comps.iter()) {
                     self.fb.def_var(var, val);
@@ -4365,6 +4460,7 @@ impl<'a> WaveLowerer<'a> {
         let saved_resources = core::mem::take(&mut self.resources);
         let saved_local_vars = self.local_vars.clone();
         let saved_local_var_tys = self.local_var_tys.clone();
+        let saved_local_ptr_bounds = self.local_ptr_bounds.clone();
         let saved_ray_query_vars = self.ray_query_vars.clone();
         let saved_phi_vars = core::mem::take(&mut self.phi_vars);
         let saved_phi_ptr_bounds = core::mem::take(&mut self.phi_ptr_bounds);
@@ -4441,9 +4537,46 @@ impl<'a> WaveLowerer<'a> {
                     .insert(lv.id, (storage, rq_count, lv.pointee_ty));
                 continue;
             }
+            let has_non_bda_ptr_lv = self.type_contains_non_bda_ptr(lv.pointee_ty);
             let comp_tys = self.type_component_types(lv.pointee_ty);
             let mut vars = Vec::with_capacity(comp_tys.len());
-            if let Some(init_id) = lv.initializer {
+            if has_non_bda_ptr_lv {
+                let z64 = self.fb.ins().iconst(types::I64, 0);
+                if matches!(self.spv.types.get(&lv.pointee_ty), Some(SpirvType::Pointer { .. })) {
+                    let (addrs, in_b, in_e) = if let Some(init_id) = lv.initializer {
+                        self.verify_ptr_storage_class(lv.pointee_ty, init_id, "OpVariable")?;
+                        let p = self.resolve_ptr(init_id)?;
+                        let (a, b_opt) = self.emit_ptr_to_raw_addrs_and_bounds(&p)?;
+                        let (ib, ie) = b_opt.unwrap_or(([z64; 4], [z64; 4]));
+                        (a, ib, ie)
+                    } else {
+                        ([z64; 4], [z64; 4], [z64; 4])
+                    };
+                    for i in 0..4 {
+                        vars.push(self.new_tracked_var(types::I64, addrs[i]));
+                    }
+                    let bv = (0..4)
+                        .map(|i| self.new_tracked_var(types::I64, in_b[i]))
+                        .collect();
+                    let ev = (0..4)
+                        .map(|i| self.new_tracked_var(types::I64, in_e[i]))
+                        .collect();
+                    self.local_ptr_bounds.insert(lv.id, (bv, ev));
+                } else {
+                    for &vty in &comp_tys {
+                        let z = self.zero_vec(vty);
+                        vars.push(self.new_tracked_var(vty, z));
+                    }
+                    let n_vars = vars.len();
+                    let bv = (0..n_vars)
+                        .map(|_| self.new_tracked_var(types::I64, z64))
+                        .collect();
+                    let ev = (0..n_vars)
+                        .map(|_| self.new_tracked_var(types::I64, z64))
+                        .collect();
+                    self.local_ptr_bounds.insert(lv.id, (bv, ev));
+                }
+            } else if let Some(init_id) = lv.initializer {
                 let init_comps = self.eval_val(init_id)?.as_components();
                 for (&vty, &val) in comp_tys.iter().zip(init_comps.iter()) {
                     vars.push(self.new_tracked_var(vty, val));
@@ -4554,6 +4687,7 @@ impl<'a> WaveLowerer<'a> {
         self.resources = saved_resources;
         self.local_vars = saved_local_vars;
         self.local_var_tys = saved_local_var_tys;
+        self.local_ptr_bounds = saved_local_ptr_bounds;
         self.ray_query_vars = saved_ray_query_vars;
         self.phi_vars = saved_phi_vars;
         self.phi_ptr_bounds = saved_phi_ptr_bounds;

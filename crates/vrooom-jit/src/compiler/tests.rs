@@ -3701,17 +3701,44 @@ void main() {
             "OpBitcast(Workgroup ptr -> BDA ptr) must be rejected"
         );
 
-        // 5. OpStore / OpLoad of non-BDA pointer through Function var must be rejected.
-        let w_st = build_cs(
+        // 5a. Spec-legal SPV_KHR_variable_pointers: OpStore + OpLoad of Workgroup pointer through
+        // matching-type Function variable (initialized null) compiles and preserves bounds.
+        let w_st_ok = build_cs(
             &[],
             &[
-                spv_inst(Op::Variable, &[23, 30, 7]),
+                spv_inst(Op::Variable, &[23, 30, 7, 15]), // Function *(Workgroup *u32) = null
+                spv_inst(Op::Store, &[30, 12]),
+                spv_inst(Op::Load, &[7, 31, 30]),
+                spv_inst(Op::Load, &[3, 32, 31]),
+            ],
+        );
+        compile_compute_shader(&w_st_ok, "main")
+            .expect("SPV_KHR_variable_pointers Function-var pointer Store/Load must compile");
+
+        // 5b. OpStore of Workgroup pointer into Function *u64 (ASLR leak / bounds strip) must be rejected.
+        let w_st_u64 = build_cs(
+            &[spv_inst(Op::TypePointer, &[24, 7, 4])], // Function *u64
+            &[
+                spv_inst(Op::Variable, &[24, 30, 7]),
                 spv_inst(Op::Store, &[30, 12]),
             ],
         );
         assert!(
-            compile_compute_shader(&w_st, "main").is_err(),
-            "OpStore of Workgroup pointer must be rejected"
+            compile_compute_shader(&w_st_u64, "main").is_err(),
+            "OpStore of Workgroup pointer into Function *u64 must be rejected"
+        );
+
+        // 5c. OpLoad of Workgroup pointer from Function *u64 must be rejected.
+        let w_ld_u64 = build_cs(
+            &[spv_inst(Op::TypePointer, &[24, 7, 4])], // Function *u64
+            &[
+                spv_inst(Op::Variable, &[24, 30, 7]),
+                spv_inst(Op::Load, &[7, 31, 30]),
+            ],
+        );
+        assert!(
+            compile_compute_shader(&w_ld_u64, "main").is_err(),
+            "OpLoad of Workgroup pointer from Function *u64 must be rejected"
         );
 
         // 6. eval_val materialization via OpIAdd on Workgroup pointer must be rejected.

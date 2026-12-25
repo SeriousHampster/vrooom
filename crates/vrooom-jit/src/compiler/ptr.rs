@@ -46,6 +46,7 @@ impl<'a> WaveLowerer<'a> {
                 dyn_stride: 0,
                 dyn_max_offset: 0,
                 pointee_ty,
+                ptr_bounds: self.local_ptr_bounds.get(&id).cloned(),
             });
         }
         if let Some(gv) = self.spv.global_vars.get(&id) {
@@ -465,6 +466,7 @@ impl<'a> WaveLowerer<'a> {
                 dyn_stride,
                 dyn_max_offset,
                 pointee_ty,
+                ptr_bounds,
             } => {
                 let d = dyn_comp_offset.map(|v| {
                     let val = self.fb.use_var(v);
@@ -477,6 +479,7 @@ impl<'a> WaveLowerer<'a> {
                     dyn_stride,
                     dyn_max_offset,
                     pointee_ty,
+                    ptr_bounds,
                 }
             }
             PtrVal::Buffer {

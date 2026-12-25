@@ -64,6 +64,9 @@ pub(super) enum PtrVal {
         /// Exact maximum sum of `(dim_len - 1) * elem_stride` across dynamic index terms.
         dyn_max_offset: usize,
         pointee_ty: u32,
+        /// Companion `(base, end)` byte-address bounds parallel to `vars` when this
+        /// `Function`/`Private` variable (or aggregate thereof) holds non-BDA `VariablePointers`.
+        ptr_bounds: Option<(Vec<Variable>, Vec<Variable>)>,
     },
     Builtin {
         builtin: BuiltIn,
@@ -586,6 +589,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) resources: HashMap<u32, ResourceVal>,
     pub(super) local_vars: HashMap<u32, Vec<Variable>>,
     pub(super) local_var_tys: HashMap<u32, u32>,
+    pub(super) local_ptr_bounds: HashMap<u32, (Vec<Variable>, Vec<Variable>)>,
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
     pub(super) ray_query_spill_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
@@ -1031,6 +1035,7 @@ impl<'a> WaveLowerer<'a> {
             resources: HashMap::new(),
             local_vars: HashMap::new(),
             local_var_tys: HashMap::new(),
+            local_ptr_bounds: HashMap::new(),
             ray_query_vars: HashMap::new(),
             ray_query_spill_bytes: 0,
             rq_scratch_slot: None,
@@ -1991,6 +1996,75 @@ impl<'a> WaveLowerer<'a> {
         self.ssa_types.insert(id, ty_id);
     }
 
+    /// Define (or update in-place when a loop header block is re-emitted on its back-edge)
+    /// a `PtrVal::RawAddr` entry in `self.ptrs`, reusing existing Cranelift `Variable`s so
+    /// Cranelift SSA constructs proper loop phis at `clif_hdr`.
+    pub(super) fn define_raw_addr_ptr(
+        &mut self,
+        res_id: u32,
+        res_ty: u32,
+        addrs_vals: [Value; 4],
+        bounds_vals: Option<([Value; 4], [Value; 4])>,
+        pointee_ty: u32,
+        is_image: bool,
+    ) {
+        if let Some(PtrVal::RawAddr {
+            addrs: prev_a,
+            bounds: prev_b,
+            ..
+        }) = self.ptrs.get(&res_id).cloned()
+        {
+            for i in 0..4 {
+                self.fb.def_var(prev_a[i], addrs_vals[i]);
+                self.record_var_def(prev_a[i]);
+            }
+            if let (Some((pb, pe)), Some((bv, ev))) = (prev_b, bounds_vals) {
+                for i in 0..4 {
+                    self.fb.def_var(pb[i], bv[i]);
+                    self.record_var_def(pb[i]);
+                    self.fb.def_var(pe[i], ev[i]);
+                    self.record_var_def(pe[i]);
+                }
+            }
+            self.ssa_types.insert(res_id, res_ty);
+            return;
+        }
+        let addrs = [
+            self.new_opt_tracked_var(types::I64, addrs_vals[0]),
+            self.new_opt_tracked_var(types::I64, addrs_vals[1]),
+            self.new_opt_tracked_var(types::I64, addrs_vals[2]),
+            self.new_opt_tracked_var(types::I64, addrs_vals[3]),
+        ];
+        let bounds = bounds_vals.map(|(bv, ev)| {
+            (
+                [
+                    self.new_opt_tracked_var(types::I64, bv[0]),
+                    self.new_opt_tracked_var(types::I64, bv[1]),
+                    self.new_opt_tracked_var(types::I64, bv[2]),
+                    self.new_opt_tracked_var(types::I64, bv[3]),
+                ],
+                [
+                    self.new_opt_tracked_var(types::I64, ev[0]),
+                    self.new_opt_tracked_var(types::I64, ev[1]),
+                    self.new_opt_tracked_var(types::I64, ev[2]),
+                    self.new_opt_tracked_var(types::I64, ev[3]),
+                ],
+            )
+        });
+        self.ptrs.insert(
+            res_id,
+            PtrVal::RawAddr {
+                addrs,
+                bounds,
+                pointee_ty,
+                matrix_stride: 0,
+                row_major: false,
+                is_image,
+            },
+        );
+        self.ssa_types.insert(res_id, res_ty);
+    }
+
     pub(super) fn eval_val(&mut self, id: u32) -> Result<SimdVal, CompileError> {
         // Non-BDA logical pointers must never be materialized as raw host virtual addresses
         // through generic value operations (`OpIAdd`, `OpBitcast`, `OpExpectKHR`, `OpStore`,
@@ -2051,6 +2125,31 @@ impl<'a> WaveLowerer<'a> {
             return Some(gv.ptr_ty);
         }
         None
+    }
+
+    /// Returns `true` if `ty_id` is (or transitively contains) a non-BDA first-class pointer
+    /// type (`StorageBuffer`/`Workgroup`/`Uniform`), requiring companion `(base, end)` bounds
+    /// tracking in `local_ptr_bounds`.
+    pub(super) fn type_contains_non_bda_ptr(&self, ty_id: u32) -> bool {
+        fn go(spv: &SpirvModule, ty_id: u32, depth: usize) -> bool {
+            if depth >= 16 {
+                return false;
+            }
+            match spv.types.get(&ty_id) {
+                Some(SpirvType::Pointer { storage_class, .. }) => {
+                    *storage_class != StorageClass::PhysicalStorageBuffer
+                        && is_first_class_ptr_sc(*storage_class)
+                }
+                Some(SpirvType::Array { elem_ty, .. } | SpirvType::RuntimeArray { elem_ty, .. }) => {
+                    go(spv, *elem_ty, depth + 1)
+                }
+                Some(SpirvType::Struct { member_tys, .. }) => {
+                    member_tys.iter().any(|&m| go(spv, m, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        go(self.spv, ty_id, 0)
     }
 
     /// Resolve the SPIR-V `StorageClass` of any pointer ID (SSA, constant, global, or Function local).

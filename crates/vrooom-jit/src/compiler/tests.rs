@@ -3786,3 +3786,178 @@ void main() {
         assert!(n_bar > 0);
         assert!(!has_sg);
     }
+
+    #[test]
+    fn simd_tanh_and_const_bitfield_extract_accuracy() {
+        // Test 1: Pure SIMD GlslStd450Op::Tanh accuracy & IEEE edge cases.
+        let glsl_tanh = r#"
+        #version 450
+        layout(local_size_x = 4) in;
+        layout(set = 0, binding = 0) readonly buffer In { float inp[]; };
+        layout(set = 0, binding = 1) writeonly buffer Out { float outp[]; };
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            outp[i] = tanh(inp[i]);
+        }
+        "#;
+        let spv_tanh = compile_glsl("comp", glsl_tanh);
+        let cs_tanh = compile_compute_shader(&spv_tanh, "main").expect("compile tanh shader");
+
+        let inputs: [f32; 32] = [
+            0.0,
+            -0.0,
+            1e-6,
+            -1e-6,
+            0.05,
+            -0.05,
+            0.124,
+            -0.124,
+            0.125,
+            -0.125,
+            0.126,
+            -0.126,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2.5,
+            -2.5,
+            5.0,
+            -5.0,
+            8.9,
+            -8.9,
+            9.011,
+            -9.011,
+            15.0,
+            -15.0,
+            100.0,
+            -100.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        let mut outputs = [0.0f32; 32];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: inputs.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&inputs) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: outputs.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&outputs) as u64,
+        };
+        for wg in 0..8u32 {
+            let mut ctx = ComputeWaveContext {
+                wave_width: 4,
+                local_linear_base: 0,
+                exec_mask: 0xF,
+                workgroup_id: [wg, 0, 0],
+                _pad0: 0,
+                num_workgroups: [8, 1, 1],
+                _pad1: 0,
+                local_size: [4, 1, 1],
+                _pad2: 0,
+                descriptors: &*desc,
+                push_constants: core::ptr::null(),
+                push_constants_size: 0,
+                resume_phase: 0,
+                workgroup_mem: core::ptr::null_mut(),
+                workgroup_mem_size: 0,
+                spill_stride: 0,
+                spill_ptr: core::ptr::null_mut(),
+                sg_scratch_write: core::ptr::null_mut(),
+                sg_scratch_read: core::ptr::null(),
+            };
+            unsafe { (cs_tanh.entry_fn)(&mut ctx) };
+        }
+        for (&x, &got) in inputs.iter().zip(outputs.iter()) {
+            let exp = x.tanh();
+            if x.is_nan() {
+                assert!(got.is_nan(), "tanh(NaN) must be NaN, got {got}");
+            } else if x == 0.0 {
+                assert_eq!(
+                    got.to_bits(),
+                    exp.to_bits(),
+                    "tanh({x}) must preserve sign of zero"
+                );
+            } else {
+                let ulp = got.to_bits().abs_diff(exp.to_bits());
+                assert!(
+                    ulp <= 8,
+                    "tanh({x}): got={got} ({:#x}) exp={exp} ({:#x}) ulp={ulp}",
+                    got.to_bits(),
+                    exp.to_bits()
+                );
+            }
+        }
+
+        // Test 2: Pure SIMD constant OpBitFieldUExtract & OpBitFieldSExtract.
+        let glsl_bf = r#"
+        #version 450
+        layout(local_size_x = 4) in;
+        layout(set = 0, binding = 0) readonly buffer In { uint u_in[]; };
+        layout(set = 0, binding = 1) writeonly buffer Out { int outp[]; };
+        void main() {
+            uint i = gl_GlobalInvocationID.x;
+            uint u = u_in[i];
+            int s = int(u);
+            uint b = i * 8;
+            outp[b + 0] = int(bitfieldExtract(u, 0, 4));
+            outp[b + 1] = int(bitfieldExtract(u, 4, 4));
+            outp[b + 2] = int(bitfieldExtract(u, 24, 8));
+            outp[b + 3] = int(bitfieldExtract(u, 0, 32));
+            outp[b + 4] = bitfieldExtract(s, 0, 4);
+            outp[b + 5] = bitfieldExtract(s, 4, 4);
+            outp[b + 6] = bitfieldExtract(s, 24, 8);
+            outp[b + 7] = bitfieldExtract(s, 8, 12);
+        }
+        "#;
+        let spv_bf = compile_glsl("comp", glsl_bf);
+        let cs_bf = compile_compute_shader(&spv_bf, "main").expect("compile bitfield shader");
+        let u_in: [u32; 4] = [0x89AB_CDEF, 0x0123_4567, 0xFFFF_FFF0, 0x7F80_00F8];
+        let mut bf_out = [0i32; 32];
+        let mut desc2 = Box::new(DescriptorTable::default());
+        desc2.buffers[0][0] = DescriptorBufferBinding {
+            ptr: u_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&u_in) as u64,
+        };
+        desc2.buffers[0][1] = DescriptorBufferBinding {
+            ptr: bf_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&bf_out) as u64,
+        };
+        let mut ctx2 = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &*desc2,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (cs_bf.entry_fn)(&mut ctx2) };
+        for (i, &u) in u_in.iter().enumerate() {
+            let s = u as i32;
+            let b = i * 8;
+            assert_eq!(bf_out[b + 0], (u & 0xF) as i32);
+            assert_eq!(bf_out[b + 1], ((u >> 4) & 0xF) as i32);
+            assert_eq!(bf_out[b + 2], (u >> 24) as i32);
+            assert_eq!(bf_out[b + 3], s);
+            assert_eq!(bf_out[b + 4], (s << 28) >> 28);
+            assert_eq!(bf_out[b + 5], (s << 24) >> 28);
+            assert_eq!(bf_out[b + 6], s >> 24);
+            assert_eq!(bf_out[b + 7], (s << 12) >> 20);
+        }
+    }

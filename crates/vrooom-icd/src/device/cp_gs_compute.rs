@@ -2110,10 +2110,15 @@ impl CpTokenSink<'_> {
             && wg_invocations > wave_width;
 
         if !use_tier0_wave_fanout {
-            // Fast path for tiny single-workgroup, single-wave, coroutine-free dispatches: run
-            // directly on CP's dedicated CU to avoid queue atomics, worker wakeups, and
-            // barrier round-trip latency on 1-WG dispatches (e.g. small reductions / scales).
-            if total_wgs == 1 && wg_invocations <= wave_width && !shader.needs_coroutine() {
+            // Fast path for single-workgroup dispatches:
+            // - Tiny coroutine-free 1-wave dispatches always run inline on CP's dedicated CU.
+            // - Any 1-WG dispatch (including barrier/subgroup reductions like RMSNorm/Softmax)
+            //   runs inline when no other worker jobs are in flight, avoiding MPMC enqueue +
+            //   futex wakeup + barrier spin round-trip latency with zero parallelism loss.
+            if total_wgs == 1
+                && ((wg_invocations <= wave_width && !shader.needs_coroutine())
+                    || self.shared.scheduler.in_flight_count() == 0)
+            {
                 self.shared
                     .arena
                     .execute_cu_workgroups(self.shared.arena.cp_cu_id(), state_slot);

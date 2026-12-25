@@ -1124,6 +1124,16 @@ impl<'a> WaveLowerer<'a> {
                         lid_y_v = self.fb.ins().insertlane(lid_y_v, ly, lane);
                         lid_z_v = self.fb.ins().insertlane(lid_z_v, lz, lane);
                     }
+                } else if ly_const == 1
+                    && self.local_size[2].max(1) == 1
+                    && (lx_const & 3) == 0
+                {
+                    // 1D `[N, 1, 1]` workgroup fast path (N % 4 == 0): 2 SIMD ops instead of
+                    // 12 scalar udiv/urem + 16 insertlanes per strip per barrier phase.
+                    let sb_v = self.fb.ins().splat(types::I32X4, strip_base);
+                    let lanes0123 = self.const_i32x4([0, 1, 2, 3]);
+                    local_idx_v = self.fb.ins().iadd(sb_v, lanes0123);
+                    lid_x_v = local_idx_v;
                 } else {
                     for lane in 0..4u8 {
                         let lin = self.fb.ins().iadd_imm_u(strip_base, lane as i64);
@@ -1414,14 +1424,16 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        // For barrier-enabled compute shaders, split strip entry through:
-        // strip_body -> strip_init_blk (zero-inits all spilled vars) -> dispatch_blk
-        //   -> resume_phase == 0 ? normal_entry_blk : restore_blk[k] -> resume_blk[k]
+        // For barrier-enabled compute shaders, dispatch BEFORE zero-initializing spilled vars:
+        // strip_body -> dispatch_blk
+        //   -> resume_phase == phase_id[k] ? restore_blk[k] -> resume_blk[k]
+        //   -> else (phase 0)              : strip_init_blk -> normal_entry_blk
+        // Resume phases skip zero-initializing variables that are immediately reloaded.
         let coro_blocks = if self.has_barrier_coroutine {
             let strip_init_blk = self.fb.create_block();
             let dispatch_blk = self.fb.create_block();
             let normal_entry_blk = self.fb.create_block();
-            self.fb.ins().jump(strip_init_blk, &[]);
+            self.fb.ins().jump(dispatch_blk, &[]);
             self.fb.switch_to_block(normal_entry_blk);
             Some((strip_init_blk, dispatch_blk, normal_entry_blk))
         } else {
@@ -1730,8 +1742,8 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
 
-            // 1. strip_init_blk: zero-initialize ONLY variables actually spilled across >= 1 barrier
-            //    (excluding exec/alive masks & hardened loop_fuel_var) so every spilled var is initialized along every path.
+            // 1. strip_init_blk (phase 0 only): zero-initialize variables spilled across >= 1 barrier
+            //    (excluding exec/alive masks & hardened loop_fuel_var), then jump to normal_entry_blk.
             self.fb.switch_to_block(strip_init_blk);
             for &(var, vty, _) in &union_spills {
                 #[cfg(feature = "hardened")]
@@ -1743,7 +1755,7 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(var, z);
                 }
             }
-            self.fb.ins().jump(dispatch_blk, &[]);
+            self.fb.ins().jump(normal_entry_blk, &[]);
 
             // 2. For each barrier: save/restore ONLY variables live across that specific barrier!
             let mut restore_targets: Vec<(u32, Block)> = Vec::with_capacity(n_bar);
@@ -1769,18 +1781,36 @@ impl<'a> WaveLowerer<'a> {
                 let r_strip_u64 = self.fb.ins().uextend(types::I64, r_strip);
                 let r_off = self.fb.ins().imul(r_strip_u64, self.spill_stride_u64);
                 let r_ptr = self.fb.ins().iadd(self.spill_ptr, r_off);
+                let mut loaded_vars: std::collections::HashSet<u32> =
+                    std::collections::HashSet::with_capacity(b_spills.len());
                 for &(var, vty, byte_off) in b_spills {
                     let v = self.fb.ins().load(vty, mf, r_ptr, byte_off as i32);
                     self.fb.def_var(var, v);
+                    loaded_vars.insert(var.as_u32());
+                }
+                // Zero-init only spilled vars NOT loaded at this barrier (keeps SSA defined
+                // along arbitrary downstream phi merges without touching loaded vars).
+                for &(var, vty, _) in &union_spills {
+                    if loaded_vars.contains(&var.as_u32()) {
+                        continue;
+                    }
+                    #[cfg(feature = "hardened")]
+                    if var == self.loop_fuel_var {
+                        continue;
+                    }
+                    if var != self.exec_mask_var && var != self.alive_mask_var {
+                        let z = self.zero_vec(vty);
+                        self.fb.def_var(var, z);
+                    }
                 }
                 self.fb.ins().jump(resume_blk, &[]);
                 restore_targets.push((phase_id, restore_blk));
             }
 
-            // 3. dispatch_blk: chain compare `resume_phase == phase_id -> restore_blk`, else `normal_entry_blk`.
+            // 3. dispatch_blk: chain compare `resume_phase == phase_id -> restore_blk`, else `strip_init_blk`.
             self.fb.switch_to_block(dispatch_blk);
             if restore_targets.is_empty() {
-                self.fb.ins().jump(normal_entry_blk, &[]);
+                self.fb.ins().jump(strip_init_blk, &[]);
             } else {
                 let mut cur_check = dispatch_blk;
                 for (idx, &(phase_id, restore_blk)) in restore_targets.iter().enumerate() {
@@ -1794,7 +1824,7 @@ impl<'a> WaveLowerer<'a> {
                     let fallthrough = if idx + 1 < restore_targets.len() {
                         self.fb.create_block()
                     } else {
-                        normal_entry_blk
+                        strip_init_blk
                     };
                     self.fb.ins().brif(is_match, restore_blk, &[], fallthrough, &[]);
                     cur_check = fallthrough;

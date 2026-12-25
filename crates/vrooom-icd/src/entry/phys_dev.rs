@@ -1468,13 +1468,12 @@ pub(crate) fn fill_queue_family_properties(props: &mut sys::VkQueueFamilyPropert
 pub(crate) fn host_memory_heap_size() -> u64 {
     const DEFAULT_HEAP: u64 = 8 * 1024 * 1024 * 1024;
     const MIN_HEAP: u64 = 1024 * 1024 * 1024;
-    const MAX_HEAP: u64 = 8 * 1024 * 1024 * 1024;
+    const MAX_HEAP: u64 = 64 * 1024 * 1024 * 1024;
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if pages > 0 && page_sz > 0 {
-        (pages as u64)
-            .saturating_mul(page_sz as u64)
-            .clamp(MIN_HEAP, MAX_HEAP)
+        let total = (pages as u64).saturating_mul(page_sz as u64);
+        ((total / 4).saturating_mul(3)).clamp(MIN_HEAP, MAX_HEAP)
     } else {
         DEFAULT_HEAP
     }
@@ -1483,7 +1482,7 @@ pub(crate) fn host_memory_heap_size() -> u64 {
 pub(crate) fn host_max_allocation_size() -> u64 {
     let heap = host_memory_heap_size();
     (heap / 2)
-        .clamp(2 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024)
+        .clamp(2 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
         .min(heap)
 }
 

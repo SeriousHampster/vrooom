@@ -200,7 +200,12 @@ impl ComputeArena {
 
         let total_wgs = state.total_wgs;
         let wg_inv = state.wg_invocations;
-        let wave_width = state.wave_width;
+        // Clamp wave_width to the workgroup's rounded-up strip count so small workgroups
+        // (e.g. 32-thread GEMV) do not loop over dead strips on every barrier phase.
+        let wave_width = wg_inv
+            .div_ceil(4)
+            .saturating_mul(4)
+            .clamp(4, state.wave_width.max(4));
         let gx = state.num_workgroups[0].max(1) as u64;
         let gy = state.num_workgroups[1].max(1) as u64;
         let gxy = gx * gy;

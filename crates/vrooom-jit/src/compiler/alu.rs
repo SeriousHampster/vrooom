@@ -161,6 +161,57 @@ impl<'a> WaveLowerer<'a> {
     }
 
     /// Inline 4-lane SIMD `exp2(x)` in Cranelift IR (zero FFI calls, < 2e-7 relative error).
+    /// Pure 4-lane SIMD `tanh(x)` with zero FFI callouts:
+    /// - `|x| < 0.125`: odd degree-7 Taylor polynomial (`< 0.5 ULP`, exact `+-0.0` preservation)
+    /// - `0.125 <= |x| < 9.011`: `(1 - exp(-2|x|)) / (1 + exp(-2|x|))` via `emit_simd_exp2` (`<= 6 ULP`)
+    /// - `|x| >= 9.011` (including `+-inf`): `copysign(1.0, x)`
+    /// - `NaN`: preserved bit-for-bit.
+    pub(super) fn emit_simd_tanh(&mut self, x: Value) -> Value {
+        let abs_x = self.fb.ins().fabs(x);
+        let one = self.splat_f32(1.0);
+
+        // Small-angle polynomial: |x| + |x|^3 * (-1/3 + |x|^2 * (2/15 + |x|^2 * (-17/315)))
+        let x2 = self.fb.ins().fmul(abs_x, abs_x);
+        let c7 = self.splat_f32(-17.0 / 315.0);
+        let c5 = self.splat_f32(2.0 / 15.0);
+        let c3 = self.splat_f32(-1.0 / 3.0);
+        let p = self.fb.ins().fma(x2, c7, c5);
+        let p = self.fb.ins().fma(x2, p, c3);
+        let x3 = self.fb.ins().fmul(abs_x, x2);
+        let small_mag = self.fb.ins().fma(x3, p, abs_x);
+
+        // Exponential rational path for |x| in [0.125, 9.011):
+        let neg_two_log2e = self.splat_f32(-2.0 * core::f32::consts::LOG2_E);
+        let exp_arg = self.fb.ins().fmul(abs_x, neg_two_log2e);
+        let t = self.emit_simd_exp2(exp_arg);
+        let num = self.fb.ins().fsub(one, t);
+        let den = self.fb.ins().fadd(one, t);
+        let exp_mag = self.fb.ins().fdiv(num, den);
+
+        // Saturate |x| >= 9.011 (including +-inf) to 1.0, then select small vs mid/hi.
+        let sat_lim = self.splat_f32(9.011);
+        let is_sat = self.fb.ins().fcmp(FloatCC::GreaterThanOrEqual, abs_x, sat_lim);
+        let mid_hi_mag = self.masked_select(is_sat, one, exp_mag);
+
+        let small_lim = self.splat_f32(0.125);
+        let is_small = self.fb.ins().fcmp(FloatCC::LessThan, abs_x, small_lim);
+        let mag = self.masked_select(is_small, small_mag, mid_hi_mag);
+
+        // Restore sign bit of x once (preserves -0.0 and +-1.0) and preserve NaN.
+        let sign_mask = self.splat_i32(0x8000_0000u32 as i32);
+        let xi = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), x);
+        let sign = self.fb.ins().band(xi, sign_mask);
+        let mag_i = self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), mag);
+        let signed_i = self.fb.ins().bor(mag_i, sign);
+        let res = self
+            .fb
+            .ins()
+            .bitcast(types::F32X4, MemFlagsData::new(), signed_i);
+
+        let is_nan = self.fb.ins().fcmp(FloatCC::Unordered, x, x);
+        self.masked_select(is_nan, x, res)
+    }
+
     pub(super) fn emit_simd_exp2(&mut self, x: Value) -> Value {
         let min_x = self.splat_f32(-126.0);
         // Largest finite f32 strictly below 128.0 (`0x1.fffffep6`), so `floor(xc) <= 127.0`
@@ -1026,7 +1077,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Tanh => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_tanh_f32", v))
+                if self.spv.uses_float_controls {
+                    self.map_unary(&a, |s, v| s.emit_lane_unary_f32("vrooom_tanh_f32", v))
+                } else {
+                    self.map_unary(&a, |s, v| s.emit_simd_tanh(v))
+                }
             }
             GlslStd450Op::Asinh => {
                 let a = self.eval_val(args[0])?;
@@ -2058,10 +2113,105 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let is_signed = inst.op == Op::BitFieldSExtract;
                 let base = self.eval_val(ops[2])?.as_components();
-                let offset = self.eval_val(ops[3])?.as_components();
-                let count = self.eval_val(ops[4])?.as_components();
                 let (bw, _) = self.int_scalar_info(rt).unwrap_or((32, is_signed));
                 let is_b64 = !base.is_empty() && self.fb.func.dfg.value_type(base[0]) == types::I64;
+
+                // Pure 4-lane SIMD fast path for compile-time constant `offset` & `count` on
+                // 32-bit integers (1-2 SIMD shift/mask ops instead of ~65 64-bit scalar ops).
+                if !is_b64 && bw == 32 && !base.is_empty() {
+                    if let (Some(o_raw), Some(c_raw)) =
+                        (self.const_u32(ops[3]), self.const_u32(ops[4]))
+                    {
+                        let (ow, osigned) = self
+                            .value_type_id(ops[3])
+                            .and_then(|t| self.int_scalar_info(t))
+                            .unwrap_or((32, true));
+                        let (cw, csigned) = self
+                            .value_type_id(ops[4])
+                            .and_then(|t| self.int_scalar_info(t))
+                            .unwrap_or((32, true));
+                        let o_i64 = if osigned {
+                            match ow {
+                                8 => (o_raw as i8) as i64,
+                                16 => (o_raw as i16) as i64,
+                                _ => (o_raw as i32) as i64,
+                            }
+                        } else {
+                            match ow {
+                                8 => (o_raw & 0xFF) as i64,
+                                16 => (o_raw & 0xFFFF) as i64,
+                                _ => o_raw as i64,
+                            }
+                        };
+                        let c_i64 = if csigned {
+                            match cw {
+                                8 => (c_raw as i8) as i64,
+                                16 => (c_raw as i16) as i64,
+                                _ => (c_raw as i32) as i64,
+                            }
+                        } else {
+                            match cw {
+                                8 => (c_raw & 0xFF) as i64,
+                                16 => (c_raw & 0xFFFF) as i64,
+                                _ => c_raw as i64,
+                            }
+                        };
+                        if c_i64 <= 0 || o_i64 < 0 || o_i64 >= 32 {
+                            let z = self.splat_i32(0);
+                            let out = if base.len() == 1 {
+                                SimdVal::Scalar(z)
+                            } else {
+                                SimdVal::Vector(vec![z; base.len()])
+                            };
+                            self.define_ssa(rid, rt, out);
+                            return Ok(());
+                        }
+                        if o_i64 + c_i64 <= 32 {
+                            let o = o_i64 as u32;
+                            let cnt = c_i64 as u32;
+                            let mut out_vecs = Vec::with_capacity(base.len());
+                            for &bv in &base {
+                                let res = if is_signed {
+                                    let shl = 32 - (o + cnt);
+                                    let shr = 32 - cnt;
+                                    let s = if shl == 0 {
+                                        bv
+                                    } else {
+                                        self.fb.ins().ishl_imm_u(bv, shl as i64)
+                                    };
+                                    if shr == 0 {
+                                        s
+                                    } else {
+                                        self.fb.ins().sshr_imm_u(s, shr as i64)
+                                    }
+                                } else {
+                                    let s = if o == 0 {
+                                        bv
+                                    } else {
+                                        self.fb.ins().ushr_imm_u(bv, o as i64)
+                                    };
+                                    if o + cnt == 32 {
+                                        s
+                                    } else {
+                                        let m = self.splat_i32(((1u64 << cnt) - 1) as i32);
+                                        self.fb.ins().band(s, m)
+                                    }
+                                };
+                                out_vecs.push(res);
+                            }
+                            let val = if out_vecs.len() == 1 {
+                                SimdVal::Scalar(out_vecs[0])
+                            } else {
+                                SimdVal::Vector(out_vecs)
+                            };
+                            self.define_ssa(rid, rt, val);
+                            return Ok(());
+                        }
+                    }
+                }
+
+                let offset = self.eval_val(ops[3])?.as_components();
+                let count = self.eval_val(ops[4])?.as_components();
                 let is_o64 =
                     !offset.is_empty() && self.fb.func.dfg.value_type(offset[0]) == types::I64;
                 let is_c64 =

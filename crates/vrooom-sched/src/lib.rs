@@ -1415,6 +1415,12 @@ impl DeviceScheduler {
         }
     }
 
+    /// Current number of enqueued or actively-executing worker jobs across all stages.
+    #[inline]
+    pub fn in_flight_count(&self) -> u64 {
+        self.in_flight_jobs.load(Ordering::Acquire)
+    }
+
     pub fn enqueue(&self, job: StageJob) -> Result<(), StageJob> {
         self.in_flight_jobs.fetch_add(1, Ordering::AcqRel);
         let res = match job.stage {

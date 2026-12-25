@@ -1412,6 +1412,28 @@ impl DeviceScheduler {
         }
     }
 
+    /// Notify at most `count` sleeping workers (avoids thundering-herd wakeups on small dispatches
+    /// where only 1 or a few workgroups are enqueued).
+    pub fn wake_n(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let sleeping = self.sleeping_workers.load(Ordering::SeqCst);
+        if sleeping == 0 {
+            return;
+        }
+        let mut g = self.wake_lock.lock().unpoisoned();
+        *g = g.wrapping_add(1);
+        if count >= sleeping {
+            self.wake_cv.notify_all();
+        } else {
+            for _ in 0..count {
+                self.wake_cv.notify_one();
+            }
+        }
+    }
+
     /// Cheap relaxed check for whether any worker thread is currently parked in futex wait.
     #[inline]
     pub fn has_sleeping_workers_relaxed(&self) -> bool {

@@ -243,7 +243,7 @@ impl ComputeArena {
                 break;
             }
             let rem = total_wgs - approx_cur;
-            let wg_chunk = (rem / (num_workers * 4)).clamp(1, 32);
+            let wg_chunk = (rem / (num_workers * 4)).clamp(1, 128);
             let wg_start = state.next_wg.fetch_add(wg_chunk, Ordering::AcqRel);
             if wg_start >= total_wgs {
                 break;

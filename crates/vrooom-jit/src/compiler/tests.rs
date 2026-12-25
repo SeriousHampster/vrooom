@@ -2600,3 +2600,285 @@ void main() {
             "exponential diamond CFG must hit block emission budget cleanly"
         );
     }
+
+    #[test]
+    fn simd_integer_dot_bitcast_shift_div_accuracy() {
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            #extension GL_EXT_integer_dot_product : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+            #extension GL_EXT_shader_16bit_storage : require
+            #extension GL_EXT_shader_8bit_storage : require
+            layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+            layout(set = 0, binding = 0) readonly buffer InA { int32_t a[]; };
+            layout(set = 0, binding = 1) readonly buffer InB { int32_t b[]; };
+            layout(set = 0, binding = 2) writeonly buffer Out { int32_t out_buf[]; };
+            void main() {
+                uint tid = gl_GlobalInvocationID.x;
+                int32_t va = a[tid];
+                int32_t vb = b[tid];
+                // Packed 4x8-bit signed, unsigned, and mixed dot products (+ accumulator add)
+                int32_t sdot = dotPacked4x8EXT(va, vb);
+                uint32_t udot = dotPacked4x8EXT(uint32_t(va), uint32_t(vb));
+                int32_t sudot = dotPacked4x8EXT(va, uint32_t(vb));
+                int32_t usdot = dotPacked4x8EXT(uint32_t(va), vb);
+                int32_t acc = int32_t(tid) * 100;
+                acc += dotPacked4x8EXT(va, vb);
+                acc += dotPacked4x8EXT(va, uint32_t(vb));
+
+                // Unpacked vector dot products (i8vec4, u8vec4, i16vec2)
+                i8vec4 a8 = unpack8(va);
+                i8vec4 b8 = unpack8(vb);
+                int32_t v_sdot8 = dotEXT(a8, b8);
+                u8vec4 ua8 = unpack8(uint32_t(va));
+                u8vec4 ub8 = unpack8(uint32_t(vb));
+                uint32_t v_udot8 = dotEXT(ua8, ub8);
+                i16vec2 a16 = unpack16(va);
+                i16vec2 b16 = unpack16(vb);
+                int32_t v_sdot16 = dotEXT(a16, b16);
+
+                // Bitcast roundtrips (pack32/unpack16/unpack8), constant shifts, pow2 udiv/umod
+                uint32_t rp16 = pack32(u16vec2(uint16_t(a16.x), uint16_t(a16.y)));
+                int32_t rp8 = pack32(a8);
+                uint32_t sh = (uint32_t(va) >> 4u) ^ (uint32_t(vb) << 3u);
+                uint32_t qm = ((uint32_t(va) / 32u) << 8u) | (uint32_t(vb) % 16u);
+
+                // Also exercise OOB masked SSBO read (must branchlessly yield 0)
+                int32_t oob = a[tid + 1000u];
+
+                uint base = tid * 12u;
+                out_buf[base + 0u] = sdot;
+                out_buf[base + 1u] = int32_t(udot);
+                out_buf[base + 2u] = sudot;
+                out_buf[base + 3u] = usdot;
+                out_buf[base + 4u] = acc;
+                out_buf[base + 5u] = v_sdot8;
+                out_buf[base + 6u] = int32_t(v_udot8);
+                out_buf[base + 7u] = v_sdot16;
+                out_buf[base + 8u] = int32_t(rp16) ^ rp8;
+                out_buf[base + 9u] = int32_t(sh);
+                out_buf[base + 10u] = int32_t(qm);
+                out_buf[base + 11u] = oob;
+            }
+            "#,
+        );
+        let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
+        let in_a: [u32; 8] = [
+            0x8080_8080, // -128 * 4
+            0x7F7F_7F7F, // +127 * 4
+            0xFFFF_FFFF, // -1 / 255 * 4
+            0x0102_0304,
+            0x807F_FF01,
+            0xDEAD_BEEF,
+            0x0000_0000,
+            0x1234_5678,
+        ];
+        let in_b: [u32; 8] = [
+            0x8080_8080,
+            0x8080_8080,
+            0xFFFF_FFFF,
+            0xFEDC_BA98,
+            0x01FF_7F80,
+            0xCAFE_BABE,
+            0xFFFF_FFFF,
+            0x9ABC_DEF0,
+        ];
+        let mut out = [0i32; 8 * 12];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: in_a.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_a) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: in_b.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_b) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 16,
+            local_linear_base: 0,
+            exec_mask: 0xFF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: cs.local_size,
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+
+        for tid in 0..8usize {
+            let a = in_a[tid];
+            let b = in_b[tid];
+            let ab = a.to_le_bytes();
+            let bb = b.to_le_bytes();
+            let exp_sdot: i32 = (0..4).map(|i| (ab[i] as i8 as i32) * (bb[i] as i8 as i32)).sum();
+            let exp_udot: u32 = (0..4).map(|i| (ab[i] as u32) * (bb[i] as u32)).sum();
+            let exp_sudot: i32 = (0..4).map(|i| (ab[i] as i8 as i32) * (bb[i] as i32)).sum();
+            let exp_usdot: i32 = (0..4).map(|i| (ab[i] as i32) * (bb[i] as i8 as i32)).sum();
+            let exp_acc = (tid as i32) * 100 + exp_sdot + exp_sudot;
+            let a16 = [a as u16 as i16 as i32, (a >> 16) as u16 as i16 as i32];
+            let b16 = [b as u16 as i16 as i32, (b >> 16) as u16 as i16 as i32];
+            let exp_sdot16 = a16[0].wrapping_mul(b16[0]).wrapping_add(a16[1].wrapping_mul(b16[1]));
+            let exp_sh = (a >> 4) ^ (b << 3);
+            let exp_qm = ((a / 32) << 8) | (b % 16);
+
+            let base = tid * 12;
+            assert_eq!(out[base + 0], exp_sdot, "sdot tid={tid}");
+            assert_eq!(out[base + 1], exp_udot as i32, "udot tid={tid}");
+            assert_eq!(out[base + 2], exp_sudot, "sudot tid={tid}");
+            assert_eq!(out[base + 3], exp_usdot, "usdot tid={tid}");
+            assert_eq!(out[base + 4], exp_acc, "acc tid={tid}");
+            assert_eq!(out[base + 5], exp_sdot, "v_sdot8 tid={tid}");
+            assert_eq!(out[base + 6], exp_udot as i32, "v_udot8 tid={tid}");
+            assert_eq!(out[base + 7], exp_sdot16, "v_sdot16 tid={tid}");
+            assert_eq!(out[base + 8], 0, "pack32 roundtrip xor tid={tid}");
+            assert_eq!(out[base + 9], exp_sh as i32, "const shift tid={tid}");
+            assert_eq!(out[base + 10], exp_qm as i32, "pow2 udiv/umod tid={tid}");
+            assert_eq!(out[base + 11], 0, "oob branchless load tid={tid}");
+        }
+    }
+
+    #[test]
+    fn simd_load_fast_paths_and_partial_oob_accuracy() {
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+            #extension GL_EXT_shader_16bit_storage : require
+            #extension GL_EXT_shader_8bit_storage : require
+            layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+            layout(set = 0, binding = 0) readonly buffer B32 { int32_t d32[]; };
+            layout(set = 0, binding = 1) readonly buffer B16 { uint16_t d16[]; };
+            layout(set = 0, binding = 2) readonly buffer BF16 { f16vec2 df16[]; };
+            layout(set = 0, binding = 3) readonly buffer B8 { int8_t d8[]; };
+            layout(set = 0, binding = 4) readonly buffer BNull { int32_t dnull[]; };
+            layout(set = 0, binding = 5) writeonly buffer Out { int32_t out_buf[]; };
+            void main() {
+                uint tid = gl_GlobalInvocationID.x;
+                // 1. Contiguous I32 in-bounds (0..3) and partial OOB tail (size = 12 -> lane 3 OOB)
+                int32_t v32_fast = d32[tid];
+                int32_t v32_tail = d32[tid + 1u]; // lanes 0,1,2 in-bounds (4,8,12); lane 3 at 16 OOB
+                // 2. Stride-4 U16 in-bounds (offsets 0,4,8,12) and boundary (offsets 2,6,10,14 on 16B buf)
+                uint32_t v16_lo = uint32_t(d16[tid * 2u]);
+                uint32_t v16_hi = uint32_t(d16[tid * 2u + 1u]); // o0+16 == 18 > 16 -> exact fallback
+                // 3. Uniform f16vec2 in-bounds (index 0) and half-OOB (6B buf, index 1 -> .x ok, .y OOB)
+                vec2 f2_ok = vec2(df16[0]);
+                vec2 f2_half = vec2(df16[1]);
+                // 4. Contiguous I8 in-bounds (0..3) and partial OOB tail (size = 6 -> lanes 2,3 OOB)
+                int32_t v8_fast = int32_t(d8[tid]);
+                int32_t v8_tail = int32_t(d8[tid + 4u]);
+                // 5. Null/unbound buffer must safely yield 0
+                int32_t v_null = dnull[tid];
+
+                uint base = tid * 11u;
+                out_buf[base + 0u] = v32_fast;
+                out_buf[base + 1u] = v32_tail;
+                out_buf[base + 2u] = int32_t(v16_lo);
+                out_buf[base + 3u] = int32_t(v16_hi);
+                out_buf[base + 4u] = floatBitsToInt(f2_ok.x);
+                out_buf[base + 5u] = floatBitsToInt(f2_ok.y);
+                out_buf[base + 6u] = floatBitsToInt(f2_half.x);
+                out_buf[base + 7u] = floatBitsToInt(f2_half.y);
+                out_buf[base + 8u] = v8_fast;
+                out_buf[base + 9u] = v8_tail;
+                out_buf[base + 10u] = v_null;
+            }
+            "#,
+        );
+        let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
+        let b32: [i32; 4] = [10, 20, 30, 40];
+        let b16: [u16; 8] = [0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666, 0x7777, 0x8888];
+        // f16: 1.0=0x3C00, -2.5=0xC100, 3.0=0x4200 (6 bytes total -> index 1 has .x=3.0, .y OOB!)
+        let bf16: [u16; 3] = [0x3C00, 0xC100, 0x4200];
+        let b8: [i8; 6] = [-128, -1, 42, 127, -5, 9];
+        let mut out = [0i32; 4 * 11];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: b32.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b32) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: b16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b16) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: bf16.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&bf16) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: b8.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&b8) as u64,
+        };
+        // Binding 4 intentionally left null with bogus non-zero size to test null-size folding!
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: core::ptr::null_mut(),
+            size: 1024,
+        };
+        desc.buffers[0][5] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: cs.local_size,
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+
+        for tid in 0..4usize {
+            let base = tid * 11;
+            assert_eq!(out[base + 0], b32[tid], "v32_fast tid={tid}");
+            assert_eq!(
+                out[base + 1],
+                if tid < 3 { b32[tid + 1] } else { 0 },
+                "v32_tail tid={tid}"
+            );
+            assert_eq!(out[base + 2], b16[tid * 2] as i32, "v16_lo tid={tid}");
+            assert_eq!(out[base + 3], b16[tid * 2 + 1] as i32, "v16_hi tid={tid}");
+            assert_eq!(f32::from_bits(out[base + 4] as u32), 1.0, "f2_ok.x tid={tid}");
+            assert_eq!(f32::from_bits(out[base + 5] as u32), -2.5, "f2_ok.y tid={tid}");
+            assert_eq!(f32::from_bits(out[base + 6] as u32), 3.0, "f2_half.x tid={tid}");
+            assert_eq!(f32::from_bits(out[base + 7] as u32), 0.0, "f2_half.y tid={tid}");
+            assert_eq!(out[base + 8], b8[tid] as i32, "v8_fast tid={tid}");
+            assert_eq!(
+                out[base + 9],
+                if tid < 2 { b8[tid + 4] as i32 } else { 0 },
+                "v8_tail tid={tid}"
+            );
+            assert_eq!(out[base + 10], 0, "v_null tid={tid}");
+        }
+    }

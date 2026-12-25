@@ -104,7 +104,13 @@ impl<'a> WaveLowerer<'a> {
                     self.ctx_ptr,
                     offset_of!(ComputeWaveContext, workgroup_mem_size) as i32,
                 );
-                self.workgroup_mem_size_u64 = self.fb.ins().uextend(types::I64, lds_sz32);
+                let lds_sz64 = self.fb.ins().uextend(types::I64, lds_sz32);
+                let lds_nz = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.workgroup_mem_ptr, 0);
+                let lds_zero64 = self.fb.ins().iconst(types::I64, 0);
+                self.workgroup_mem_size_u64 = self.fb.ins().select(lds_nz, lds_sz64, lds_zero64);
                 let sp_stride32 = self.fb.ins().load(
                     types::I32,
                     flags,

@@ -513,6 +513,167 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Returns true on x86-64 hosts whose Cranelift ISA enables AVX-VNNI or AVX512-VNNI
+    /// (allowing Cranelift ISLE to fold mixed-signedness 4x8-bit dot-accumulate into `vpdpbusd`).
+    #[cfg(target_arch = "x86_64")]
+    fn x86_has_vnni() -> bool {
+        static HAS_VNNI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS_VNNI.get_or_init(|| {
+            crate::jit_arena::cached_native_isa("speed")
+                .map(|isa| {
+                    let mut avx = false;
+                    let mut avx_vnni = false;
+                    let mut avx512vl = false;
+                    let mut avx512vnni = false;
+                    for flag in isa.isa_flags() {
+                        match flag.name {
+                            "has_avx" => avx = flag.as_bool().unwrap_or(false),
+                            "has_avx_vnni" => avx_vnni = flag.as_bool().unwrap_or(false),
+                            "has_avx512vl" => avx512vl = flag.as_bool().unwrap_or(false),
+                            "has_avx512vnni" => avx512vnni = flag.as_bool().unwrap_or(false),
+                            _ => {}
+                        }
+                    }
+                    (avx && avx_vnni) || (avx512vl && avx512vnni)
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// Pure Cranelift SIMD IR lowering for non-saturating 4x8-bit packed `OpSDot`/`OpUDot`/`OpSUDot`
+    /// returning 4 lanes in `I32X4` (zero scalar lane extraction, zero Rust callouts).
+    ///
+    /// - On AArch64: emits Cranelift's `smull`/`umull` + `saddlp`/`uaddlp` + `addp` tree, which
+    ///   Cranelift ISLE automatically folds with a following `iadd` into hardware `sdot`/`usdot`
+    ///   when `FEAT_DotProd`/`FEAT_I8MM` are available.
+    /// - On x86-64: emits Cranelift's `vpdpbusd` tree for mixed signedness on VNNI hosts, and
+    ///   otherwise emits Cranelift's `vpmaddwd` + `vphaddd` tree (exact for all three signedness
+    ///   modes since `[-128, 127]` and `[0, 255]` both fit losslessly in signed `i16`).
+    fn emit_packed_4x8_dot_i32x4(
+        &mut self,
+        a_vec: Value,
+        b_vec: Value,
+        a_signed: bool,
+        b_signed: bool,
+    ) -> Value {
+        let mf = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+        let a_i8 = self.fb.ins().bitcast(types::I8X16, mf, a_vec);
+        let b_i8 = self.fb.ins().bitcast(types::I8X16, mf, b_vec);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if a_signed && b_signed {
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let b_lo = self.fb.ins().swiden_low(b_i8);
+                let lo = self.fb.ins().imul(a_lo, b_lo);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let b_hi = self.fb.ins().swiden_high(b_i8);
+                let hi = self.fb.ins().imul(a_hi, b_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+            if a_signed && !b_signed {
+                // Put unsigned `b` first in `imul(uwiden(b), swiden(a))` to match AArch64 `usdot`.
+                let b_lo = self.fb.ins().uwiden_low(b_i8);
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let lo = self.fb.ins().imul(b_lo, a_lo);
+                let b_hi = self.fb.ins().uwiden_high(b_i8);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let hi = self.fb.ins().imul(b_hi, a_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+            // Unsigned * unsigned: `u8 * u8` fits in unsigned `u16` (`[0, 65025]`), so widen
+            // products unsigned (`uaddlp16`).
+            let a_lo = self.fb.ins().uwiden_low(a_i8);
+            let b_lo = self.fb.ins().uwiden_low(b_i8);
+            let lo = self.fb.ins().imul(a_lo, b_lo);
+            let a_hi = self.fb.ins().uwiden_high(a_i8);
+            let b_hi = self.fb.ins().uwiden_high(b_i8);
+            let hi = self.fb.ins().imul(a_hi, b_hi);
+            let lo_l = self.fb.ins().uwiden_low(lo);
+            let lo_h = self.fb.ins().uwiden_high(lo);
+            let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+            let hi_l = self.fb.ins().uwiden_low(hi);
+            let hi_h = self.fb.ins().uwiden_high(hi);
+            let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+            return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            if a_signed && !b_signed && Self::x86_has_vnni() {
+                // Exact Cranelift x64 ISLE `vpdpbusd` tree (`a` signed, `b` unsigned).
+                let a_lo = self.fb.ins().swiden_low(a_i8);
+                let b_lo = self.fb.ins().uwiden_low(b_i8);
+                let lo = self.fb.ins().imul(a_lo, b_lo);
+                let a_hi = self.fb.ins().swiden_high(a_i8);
+                let b_hi = self.fb.ins().uwiden_high(b_i8);
+                let hi = self.fb.ins().imul(a_hi, b_hi);
+                let lo_l = self.fb.ins().swiden_low(lo);
+                let lo_h = self.fb.ins().swiden_high(lo);
+                let p_lo = self.fb.ins().iadd_pairwise(lo_l, lo_h);
+                let hi_l = self.fb.ins().swiden_low(hi);
+                let hi_h = self.fb.ins().swiden_high(hi);
+                let p_hi = self.fb.ins().iadd_pairwise(hi_l, hi_h);
+                return self.fb.ins().iadd_pairwise(p_lo, p_hi);
+            }
+
+            // Exact Cranelift x64 `pmaddwd` + `phaddd` tree:
+            // Widen each byte to signed `i16` (`[-128, 127]` or `[0, 255]`, both lossless in `i16`),
+            // then `iadd_pairwise(imul(swiden_low, swiden_low), imul(swiden_high, swiden_high))`
+            // lowers to a single `vpmaddwd` per half and `iadd_pairwise(p_lo, p_hi)` to `vphaddd`.
+            let a_lo = if a_signed {
+                self.fb.ins().swiden_low(a_i8)
+            } else {
+                self.fb.ins().uwiden_low(a_i8)
+            };
+            let b_lo = if b_signed {
+                self.fb.ins().swiden_low(b_i8)
+            } else {
+                self.fb.ins().uwiden_low(b_i8)
+            };
+            let a_hi = if a_signed {
+                self.fb.ins().swiden_high(a_i8)
+            } else {
+                self.fb.ins().uwiden_high(a_i8)
+            };
+            let b_hi = if b_signed {
+                self.fb.ins().swiden_high(b_i8)
+            } else {
+                self.fb.ins().uwiden_high(b_i8)
+            };
+            let a_lo_l = self.fb.ins().swiden_low(a_lo);
+            let b_lo_l = self.fb.ins().swiden_low(b_lo);
+            let m_lo_l = self.fb.ins().imul(a_lo_l, b_lo_l);
+            let a_lo_h = self.fb.ins().swiden_high(a_lo);
+            let b_lo_h = self.fb.ins().swiden_high(b_lo);
+            let m_lo_h = self.fb.ins().imul(a_lo_h, b_lo_h);
+            let p_lo = self.fb.ins().iadd_pairwise(m_lo_l, m_lo_h);
+
+            let a_hi_l = self.fb.ins().swiden_low(a_hi);
+            let b_hi_l = self.fb.ins().swiden_low(b_hi);
+            let m_hi_l = self.fb.ins().imul(a_hi_l, b_hi_l);
+            let a_hi_h = self.fb.ins().swiden_high(a_hi);
+            let b_hi_h = self.fb.ins().swiden_high(b_hi);
+            let m_hi_h = self.fb.ins().imul(a_hi_h, b_hi_h);
+            let p_hi = self.fb.ins().iadd_pairwise(m_hi_l, m_hi_h);
+
+            self.fb.ins().iadd_pairwise(p_lo, p_hi)
+        }
+    }
+
     pub(super) fn emit_integer_dot_product(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
@@ -542,6 +703,36 @@ impl<'a> WaveLowerer<'a> {
                 .unwrap_or(32)
         };
         let (res_w, res_signed) = self.int_scalar_info(rt).unwrap_or((32, acc_signed));
+
+        // Fast pure-SIMD Cranelift IR path for non-saturating `<= 32-bit` dot products.
+        if !is_accsat
+            && res_w <= 32
+            && !a_comps.is_empty()
+            && !b_comps.is_empty()
+            && self.fb.func.dfg.value_type(a_comps[0]) == types::I32X4
+            && self.fb.func.dfg.value_type(b_comps[0]) == types::I32X4
+        {
+            let dot = if is_packed {
+                self.emit_packed_4x8_dot_i32x4(a_comps[0], b_comps[0], a_signed, b_signed)
+            } else {
+                let count = a_comps.len().min(b_comps.len());
+                let mut sum = self.splat_i32(0);
+                for c in 0..count {
+                    let av = self.normalize_small_int_vec(a_comps[c], elem_w, a_signed);
+                    let bv = self.normalize_small_int_vec(b_comps[c], elem_w, b_signed);
+                    let prod = self.fb.ins().imul(av, bv);
+                    sum = if c == 0 {
+                        prod
+                    } else {
+                        self.fb.ins().iadd(sum, prod)
+                    };
+                }
+                sum
+            };
+            let out = SimdVal::Scalar(self.normalize_small_int_vec(dot, res_w, res_signed));
+            self.define_ssa(rid, rt, out);
+            return Ok(());
+        }
 
         let a_elems = self.extract_dot_elements_i64(&a_comps, elem_w, is_packed, a_signed);
         let b_elems = self.extract_dot_elements_i64(&b_comps, elem_w, is_packed, b_signed);

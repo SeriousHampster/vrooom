@@ -2109,6 +2109,15 @@ impl CpTokenSink<'_> {
             && wg_invocations > wave_width;
 
         if !use_tier0_wave_fanout {
+            // Fast path for tiny single-workgroup, single-wave, barrier-free dispatches: run
+            // directly on CP's dedicated CU to avoid queue atomics, worker wakeups, and
+            // barrier round-trip latency on 1-WG dispatches (e.g. small reductions / scales).
+            if total_wgs == 1 && wg_invocations <= wave_width && !shader.has_control_barrier {
+                self.shared
+                    .arena
+                    .execute_cu_workgroups(self.shared.arena.cp_cu_id(), state_slot);
+                return;
+            }
             // Dedicated CU workgroup-pull: enqueue at most `min(total_wgs, num_workers)` CU jobs.
             // Each worker pulls workgroups atomically from `state.next_wg` with O(1) queue pressure.
             let cu_jobs = (total_wgs as usize).min(num_workers).max(1);
@@ -2137,7 +2146,7 @@ impl CpTokenSink<'_> {
                     }
                 }
             }
-            self.shared.scheduler.wake_all();
+            self.shared.scheduler.wake_n(cu_jobs);
             return;
         }
 

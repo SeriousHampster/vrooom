@@ -497,18 +497,16 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn normalize_small_int_vec(&mut self, v: Value, width: u32, signed: bool) -> Value {
         if width == 8 {
             if signed {
-                let s = self.splat_i32(24);
-                let sh = self.emit_lane_binary_i32(v, s, |fb, x, y| fb.ins().ishl(x, y));
-                self.emit_lane_binary_i32(sh, s, |fb, x, y| fb.ins().sshr(x, y))
+                let sh = self.fb.ins().ishl_imm_u(v, 24);
+                self.fb.ins().sshr_imm_u(sh, 24)
             } else {
                 let m = self.splat_i32(0xFF);
                 self.fb.ins().band(v, m)
             }
         } else if width == 16 {
             if signed {
-                let s = self.splat_i32(16);
-                let sh = self.emit_lane_binary_i32(v, s, |fb, x, y| fb.ins().ishl(x, y));
-                self.emit_lane_binary_i32(sh, s, |fb, x, y| fb.ins().sshr(x, y))
+                let sh = self.fb.ins().ishl_imm_u(v, 16);
+                self.fb.ins().sshr_imm_u(sh, 16)
             } else {
                 let m = self.splat_i32(0xFFFF);
                 self.fb.ins().band(v, m)
@@ -572,21 +570,34 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     av_raw
                 };
-                let bv = if is_b64 {
-                    let base = (c * 4).min(b_comps.len().saturating_sub(4));
-                    let mut v = self.splat_i32(0);
-                    for lane in 0..4u8 {
-                        let s = self.fb.ins().ireduce(types::I32, b_comps[base + lane as usize]);
-                        v = self.fb.ins().insertlane(v, s, lane);
+                let r = if let Some(shift_c) = self.const_u32_component(inst.operands[3], c) {
+                    let sh = (shift_c & 31) as i64;
+                    if sh == 0 {
+                        av
+                    } else {
+                        match kind {
+                            0 => self.fb.ins().ishl_imm_u(av, sh),
+                            1 => self.fb.ins().ushr_imm_u(av, sh),
+                            _ => self.fb.ins().sshr_imm_u(av, sh),
+                        }
                     }
-                    v
                 } else {
-                    b_comps[c.min(b_comps.len() - 1)]
-                };
-                let r = match kind {
-                    0 => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().ishl(sx, sy)),
-                    1 => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().ushr(sx, sy)),
-                    _ => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().sshr(sx, sy)),
+                    let bv = if is_b64 {
+                        let base = (c * 4).min(b_comps.len().saturating_sub(4));
+                        let mut v = self.splat_i32(0);
+                        for lane in 0..4u8 {
+                            let s = self.fb.ins().ireduce(types::I32, b_comps[base + lane as usize]);
+                            v = self.fb.ins().insertlane(v, s, lane);
+                        }
+                        v
+                    } else {
+                        b_comps[c.min(b_comps.len() - 1)]
+                    };
+                    match kind {
+                        0 => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().ishl(sx, sy)),
+                        1 => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().ushr(sx, sy)),
+                        _ => self.emit_lane_binary_i32(av, bv, |fb, sx, sy| fb.ins().sshr(sx, sy)),
+                    }
                 };
                 res.push(r);
             }
@@ -2734,7 +2745,21 @@ impl<'a> WaveLowerer<'a> {
             Op::IAdd => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (a, b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
-                let r = self.map_binary(&a, &b, |s, x, y| s.fb.ins().iadd(x, y));
+                let r = self.map_binary(&a, &b, |s, x, y| {
+                    // Place `iadd_pairwise` (4x8-bit packed dot product tree) on the left of `iadd`
+                    // so Cranelift ISLE folds into AArch64 `sdot`/`usdot` and x86-64 `vpdpbusd`.
+                    let y_is_dot = matches!(
+                        s.fb.func.dfg.value_def(y),
+                        cranelift_codegen::ir::ValueDef::Result(di, 0)
+                            if s.fb.func.dfg.insts[di].opcode()
+                                == cranelift_codegen::ir::Opcode::IaddPairwise
+                    );
+                    if y_is_dot {
+                        s.fb.ins().iadd(y, x)
+                    } else {
+                        s.fb.ins().iadd(x, y)
+                    }
+                });
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -2780,13 +2805,53 @@ impl<'a> WaveLowerer<'a> {
             Op::UDiv => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
-                if let Some((w, _)) = self.int_scalar_info(rt) {
-                    if w == 8 || w == 16 {
-                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, false));
-                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, false));
-                    }
+                let int_w = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
+                if int_w == 8 || int_w == 16 {
+                    a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, int_w, false));
+                    b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, int_w, false));
                 }
-                let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, false, false));
+                let a_comps = a.as_components();
+                let b_comps = b.as_components();
+                let r = if !a_comps.is_empty()
+                    && self.fb.func.dfg.value_type(a_comps[0]) == types::I32X4
+                {
+                    let mut out = Vec::with_capacity(a_comps.len());
+                    for (c, (&x, &y)) in a_comps.iter().zip(b_comps.iter()).enumerate() {
+                        let d_opt = self.const_u32_component(ops[3], c).map(|v| match int_w {
+                            8 => v & 0xFF,
+                            16 => v & 0xFFFF,
+                            _ => v,
+                        });
+                        let v = if let Some(d) = d_opt.filter(|&d| d > 0 && d.is_power_of_two()) {
+                            let k = d.trailing_zeros() as i64;
+                            if k == 0 {
+                                x
+                            } else {
+                                self.fb.ins().ushr_imm_u(x, k)
+                            }
+                        } else {
+                            self.emit_safe_idiv(x, y, false, false)
+                        };
+                        out.push(v);
+                    }
+                    if out.len() == 1 {
+                        SimdVal::Scalar(out[0])
+                    } else {
+                        SimdVal::Vector(out)
+                    }
+                } else {
+                    let av = if a_comps.len() == 1 {
+                        SimdVal::Scalar(a_comps[0])
+                    } else {
+                        SimdVal::Vector(a_comps)
+                    };
+                    let bv = if b_comps.len() == 1 {
+                        SimdVal::Scalar(b_comps[0])
+                    } else {
+                        SimdVal::Vector(b_comps)
+                    };
+                    self.map_binary(&av, &bv, |s, x, y| s.emit_safe_idiv(x, y, false, false))
+                };
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -2840,13 +2905,53 @@ impl<'a> WaveLowerer<'a> {
             Op::UMod => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let (mut a, mut b) = (self.eval_val(ops[2])?, self.eval_val(ops[3])?);
-                if let Some((w, _)) = self.int_scalar_info(rt) {
-                    if w == 8 || w == 16 {
-                        a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, w, false));
-                        b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, w, false));
-                    }
+                let int_w = self.int_scalar_info(rt).map(|(w, _)| w).unwrap_or(32);
+                if int_w == 8 || int_w == 16 {
+                    a = self.map_unary(&a, |s, v| s.normalize_small_int_vec(v, int_w, false));
+                    b = self.map_unary(&b, |s, v| s.normalize_small_int_vec(v, int_w, false));
                 }
-                let r = self.map_binary(&a, &b, |s, x, y| s.emit_safe_idiv(x, y, false, true));
+                let a_comps = a.as_components();
+                let b_comps = b.as_components();
+                let r = if !a_comps.is_empty()
+                    && self.fb.func.dfg.value_type(a_comps[0]) == types::I32X4
+                {
+                    let mut out = Vec::with_capacity(a_comps.len());
+                    for (c, (&x, &y)) in a_comps.iter().zip(b_comps.iter()).enumerate() {
+                        let d_opt = self.const_u32_component(ops[3], c).map(|v| match int_w {
+                            8 => v & 0xFF,
+                            16 => v & 0xFFFF,
+                            _ => v,
+                        });
+                        let v = if let Some(d) = d_opt.filter(|&d| d > 0 && d.is_power_of_two()) {
+                            if d == 1 {
+                                self.splat_i32(0)
+                            } else {
+                                let m = self.splat_i32((d - 1) as i32);
+                                self.fb.ins().band(x, m)
+                            }
+                        } else {
+                            self.emit_safe_idiv(x, y, false, true)
+                        };
+                        out.push(v);
+                    }
+                    if out.len() == 1 {
+                        SimdVal::Scalar(out[0])
+                    } else {
+                        SimdVal::Vector(out)
+                    }
+                } else {
+                    let av = if a_comps.len() == 1 {
+                        SimdVal::Scalar(a_comps[0])
+                    } else {
+                        SimdVal::Vector(a_comps)
+                    };
+                    let bv = if b_comps.len() == 1 {
+                        SimdVal::Scalar(b_comps[0])
+                    } else {
+                        SimdVal::Vector(b_comps)
+                    };
+                    self.map_binary(&av, &bv, |s, x, y| s.emit_safe_idiv(x, y, false, true))
+                };
                 let r = self.normalize_int_result(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
@@ -3447,53 +3552,214 @@ impl<'a> WaveLowerer<'a> {
                             "OpBitcast repack operand exceeds 64-byte scratch limit".into(),
                         ));
                     }
-                    // General packed/narrow/f16 bitcast via per-lane scratch memory roundtrip!
-                    let base_ptr = self
-                        .fb
-                        .ins()
-                        .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
-                    let dst_is_f32 = matches!(dst_kind, MemElemKind::F16 | MemElemKind::F32);
-                    let dst_is_i64 = dst_kind == MemElemKind::I64;
-                    let mut out_vecs: Vec<Value> = if dst_is_i64 {
-                        vec![self.fb.ins().iconst(types::I64, 0); dst_cnt * 4]
-                    } else {
-                        let vty = if dst_is_f32 { types::F32X4 } else { types::I32X4 };
-                        (0..dst_cnt).map(|_| self.zero_vec(vty)).collect()
-                    };
-                    for lane in 0..4u8 {
-                        for c in 0..src_cnt {
-                            let off = (c as i64) * (src_ebytes as i64);
-                            let addr = if off == 0 {
-                                base_ptr
-                            } else {
-                                self.fb.ins().iadd_imm_u(base_ptr, off)
-                            };
-                            let sv = if src_kind == MemElemKind::I64 {
-                                src[c * 4 + lane as usize]
-                            } else {
-                                self.fb.ins().extractlane(src[c], lane)
-                            };
-                            self.emit_mem_store_at(addr, src_kind, sv);
+                    // Pure 4-lane SIMD fast paths for common 8/16/f16 <-> 32-bit bitcasts
+                    // (eliminates per-lane stack-scratch store-to-load forwarding stalls).
+                    if src_cnt == 2
+                        && src_ebytes == 2
+                        && dst_cnt == 1
+                        && dst_ebytes == 4
+                        && dst_kind != MemElemKind::F16
+                        && src.len() >= 2
+                    {
+                        // u16vec2 / i16vec2 / f16vec2 -> u32 / i32 / f32 (`pack32`)
+                        let (s0, s1) = if src_kind == MemElemKind::F16 {
+                            (
+                                self.emit_f32x4_to_f16x4_rte(src[0]),
+                                self.emit_f32x4_to_f16x4_rte(src[1]),
+                            )
+                        } else {
+                            (src[0], src[1])
+                        };
+                        let m16 = self.splat_i32(0xFFFF);
+                        let lo = self.fb.ins().band(s0, m16);
+                        let hi = self.fb.ins().ishl_imm_u(s1, 16);
+                        let packed = self.fb.ins().bor(lo, hi);
+                        let out = if dst_kind == MemElemKind::F32 {
+                            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), packed)
+                        } else {
+                            packed
+                        };
+                        SimdVal::Scalar(out)
+                    } else if src_cnt == 4
+                        && src_ebytes == 1
+                        && dst_cnt == 1
+                        && dst_ebytes == 4
+                        && dst_kind != MemElemKind::F16
+                        && src.len() >= 4
+                    {
+                        // u8vec4 / i8vec4 -> u32 / i32 / f32 (`pack32`)
+                        let m8 = self.splat_i32(0xFF);
+                        let b0 = self.fb.ins().band(src[0], m8);
+                        let b1_m = self.fb.ins().band(src[1], m8);
+                        let b1 = self.fb.ins().ishl_imm_u(b1_m, 8);
+                        let b2_m = self.fb.ins().band(src[2], m8);
+                        let b2 = self.fb.ins().ishl_imm_u(b2_m, 16);
+                        let b3 = self.fb.ins().ishl_imm_u(src[3], 24);
+                        let p01 = self.fb.ins().bor(b0, b1);
+                        let p23 = self.fb.ins().bor(b2, b3);
+                        let packed = self.fb.ins().bor(p01, p23);
+                        let out = if dst_kind == MemElemKind::F32 {
+                            self.fb.ins().bitcast(types::F32X4, MemFlagsData::new(), packed)
+                        } else {
+                            packed
+                        };
+                        SimdVal::Scalar(out)
+                    } else if src_cnt == 1
+                        && src_ebytes == 4
+                        && src_kind != MemElemKind::F16
+                        && dst_cnt == 2
+                        && dst_ebytes == 2
+                        && !src.is_empty()
+                    {
+                        // u32 / i32 / f32 -> u16vec2 / i16vec2 / f16vec2 (`unpack16`)
+                        let v = if self.fb.func.dfg.value_type(src[0]) == types::F32X4 {
+                            self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[0])
+                        } else {
+                            src[0]
+                        };
+                        match dst_kind {
+                            MemElemKind::I16 => {
+                                let lo_sh = self.fb.ins().ishl_imm_u(v, 16);
+                                let lo = self.fb.ins().sshr_imm_u(lo_sh, 16);
+                                let hi = self.fb.ins().sshr_imm_u(v, 16);
+                                SimdVal::Vector(vec![lo, hi])
+                            }
+                            MemElemKind::U16 => {
+                                let m16 = self.splat_i32(0xFFFF);
+                                let lo = self.fb.ins().band(v, m16);
+                                let hi = self.fb.ins().ushr_imm_u(v, 16);
+                                SimdVal::Vector(vec![lo, hi])
+                            }
+                            MemElemKind::F16 => {
+                                let m16 = self.splat_i32(0xFFFF);
+                                let lo_u = self.fb.ins().band(v, m16);
+                                let hi_u = self.fb.ins().ushr_imm_u(v, 16);
+                                SimdVal::Vector(vec![
+                                    self.emit_f16x4_to_f32x4(lo_u),
+                                    self.emit_f16x4_to_f32x4(hi_u),
+                                ])
+                            }
+                            _ => unreachable!(),
                         }
-                        for c in 0..dst_cnt {
-                            let off = (c as i64) * (dst_ebytes as i64);
-                            let addr = if off == 0 {
-                                base_ptr
-                            } else {
-                                self.fb.ins().iadd_imm_u(base_ptr, off)
-                            };
-                            let dv = self.emit_mem_load_at(addr, dst_kind);
-                            if dst_is_i64 {
-                                out_vecs[c * 4 + lane as usize] = dv;
-                            } else {
-                                out_vecs[c] = self.fb.ins().insertlane(out_vecs[c], dv, lane);
+                    } else if src_cnt == 1
+                        && src_ebytes == 4
+                        && src_kind != MemElemKind::F16
+                        && dst_cnt == 4
+                        && dst_ebytes == 1
+                        && !src.is_empty()
+                    {
+                        // u32 / i32 / f32 -> u8vec4 / i8vec4 (`unpack8`)
+                        let v = if self.fb.func.dfg.value_type(src[0]) == types::F32X4 {
+                            self.fb.ins().bitcast(types::I32X4, MemFlagsData::new(), src[0])
+                        } else {
+                            src[0]
+                        };
+                        let mut out = Vec::with_capacity(4);
+                        if dst_kind == MemElemKind::I8 {
+                            for i in 0..4u32 {
+                                let lsh = (24 - i * 8) as i64;
+                                let sh = if lsh == 0 {
+                                    v
+                                } else {
+                                    self.fb.ins().ishl_imm_u(v, lsh)
+                                };
+                                out.push(self.fb.ins().sshr_imm_u(sh, 24));
+                            }
+                        } else {
+                            let m8 = self.splat_i32(0xFF);
+                            for i in 0..4u32 {
+                                let sh = if i == 0 {
+                                    v
+                                } else {
+                                    self.fb.ins().ushr_imm_u(v, (i * 8) as i64)
+                                };
+                                out.push(if i == 3 {
+                                    sh
+                                } else {
+                                    self.fb.ins().band(sh, m8)
+                                });
                             }
                         }
-                    }
-                    if out_vecs.len() == 1 {
-                        SimdVal::Scalar(out_vecs[0])
+                        SimdVal::Vector(out)
+                    } else if src_cnt == dst_cnt
+                        && src_ebytes == 2
+                        && dst_ebytes == 2
+                        && (src_kind == MemElemKind::F16 || dst_kind == MemElemKind::F16)
+                        && src.len() >= src_cnt
+                    {
+                        // f16 <-> u16/i16 (scalar or vector)
+                        let m16 = self.splat_i32(0xFFFF);
+                        let mut out = Vec::with_capacity(dst_cnt);
+                        for &sv in &src[..dst_cnt] {
+                            let dv = if src_kind == MemElemKind::F16 && dst_kind == MemElemKind::F16 {
+                                sv
+                            } else if src_kind == MemElemKind::F16 {
+                                let h = self.emit_f32x4_to_f16x4_rte(sv);
+                                if dst_kind == MemElemKind::I16 {
+                                    self.normalize_small_int_vec(h, 16, true)
+                                } else {
+                                    self.fb.ins().band(h, m16)
+                                }
+                            } else {
+                                let hu = self.fb.ins().band(sv, m16);
+                                self.emit_f16x4_to_f32x4(hu)
+                            };
+                            out.push(dv);
+                        }
+                        if out.len() == 1 {
+                            SimdVal::Scalar(out[0])
+                        } else {
+                            SimdVal::Vector(out)
+                        }
                     } else {
-                        SimdVal::Vector(out_vecs)
+                        // General packed/narrow/f16 bitcast via per-lane scratch memory roundtrip!
+                        let base_ptr = self
+                            .fb
+                            .ins()
+                            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 0);
+                        let dst_is_f32 = matches!(dst_kind, MemElemKind::F16 | MemElemKind::F32);
+                        let dst_is_i64 = dst_kind == MemElemKind::I64;
+                        let mut out_vecs: Vec<Value> = if dst_is_i64 {
+                            vec![self.fb.ins().iconst(types::I64, 0); dst_cnt * 4]
+                        } else {
+                            let vty = if dst_is_f32 { types::F32X4 } else { types::I32X4 };
+                            (0..dst_cnt).map(|_| self.zero_vec(vty)).collect()
+                        };
+                        for lane in 0..4u8 {
+                            for c in 0..src_cnt {
+                                let off = (c as i64) * (src_ebytes as i64);
+                                let addr = if off == 0 {
+                                    base_ptr
+                                } else {
+                                    self.fb.ins().iadd_imm_u(base_ptr, off)
+                                };
+                                let sv = if src_kind == MemElemKind::I64 {
+                                    src[c * 4 + lane as usize]
+                                } else {
+                                    self.fb.ins().extractlane(src[c], lane)
+                                };
+                                self.emit_mem_store_at(addr, src_kind, sv);
+                            }
+                            for c in 0..dst_cnt {
+                                let off = (c as i64) * (dst_ebytes as i64);
+                                let addr = if off == 0 {
+                                    base_ptr
+                                } else {
+                                    self.fb.ins().iadd_imm_u(base_ptr, off)
+                                };
+                                let dv = self.emit_mem_load_at(addr, dst_kind);
+                                if dst_is_i64 {
+                                    out_vecs[c * 4 + lane as usize] = dv;
+                                } else {
+                                    out_vecs[c] = self.fb.ins().insertlane(out_vecs[c], dv, lane);
+                                }
+                            }
+                        }
+                        if out_vecs.len() == 1 {
+                            SimdVal::Scalar(out_vecs[0])
+                        } else {
+                            SimdVal::Vector(out_vecs)
+                        }
                     }
                 } else if src_is_64 && dst_is_64 {
                     SimdVal::Vector(src)

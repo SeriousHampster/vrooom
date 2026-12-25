@@ -1106,8 +1106,8 @@ impl<'a> WaveLowerer<'a> {
                     });
                 }
                 let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-                if is_readonly_ubo {
-                    if let Some(base_off) = const_offset {
+                if let Some(base_off) = const_offset {
+                    if is_readonly_ubo {
                         if let Some(val) = self.try_emit_uniform_ro_load(
                             base_ptr,
                             size_u64,
@@ -1118,6 +1118,15 @@ impl<'a> WaveLowerer<'a> {
                         ) {
                             return Ok(val);
                         }
+                    } else if let Some(val) = self.try_emit_uniform_ssbo_load(
+                        base_ptr,
+                        size_u64,
+                        base_off,
+                        res_ty,
+                        matrix_stride,
+                        row_major,
+                    ) {
+                        return Ok(val);
                     }
                 }
                 let bo = self.fb.use_var(byte_offset);
@@ -1137,7 +1146,13 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
-                let size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                let raw_size_u64 = self.fb.ins().uextend(types::I64, self.push_const_size);
+                let pc_nz = self
+                    .fb
+                    .ins()
+                    .icmp_imm_u(IntCC::NotEqual, self.push_const_ptr, 0);
+                let zero_64 = self.fb.ins().iconst(types::I64, 0);
+                let size_u64 = self.fb.ins().select(pc_nz, raw_size_u64, zero_64);
                 if let Some(base_off) = const_offset {
                     if let Some(val) = self.try_emit_uniform_ro_load(
                         self.push_const_ptr,
@@ -1665,6 +1680,217 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    /// Block-free scalar+splat load for compile-time-constant-offset StorageBuffer accesses.
+    /// Unlike `try_emit_uniform_ro_load`, uses plain `MemFlagsData::new()` (respecting SSBO
+    /// writes/atomics/barriers) and per-element bounds checks for exact `robustBufferAccess`.
+    fn emit_uniform_ssbo_load_elem(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        elem_off: u64,
+        kind: MemElemKind,
+        esz: u32,
+        out: &mut Vec<Value>,
+    ) {
+        let end_u64 = elem_off + esz as u64;
+        let ok = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, size_u64, end_u64 as i64);
+        let addr = if elem_off == 0 {
+            base_ptr
+        } else {
+            self.fb.ins().iadd_imm_u(base_ptr, elem_off as i64)
+        };
+        let safe_ptr = self.fb.ins().select(ok, addr, zero_page_ptr);
+        let s = self.emit_mem_load_at(safe_ptr, kind);
+        match kind {
+            MemElemKind::F16 | MemElemKind::F32 => {
+                out.push(self.fb.ins().splat(types::F32X4, s));
+            }
+            MemElemKind::I64 => {
+                out.extend_from_slice(&[s, s, s, s]);
+            }
+            _ => {
+                out.push(self.fb.ins().splat(types::I32X4, s));
+            }
+        }
+    }
+
+    fn emit_uniform_ssbo_load_typed(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        zero_page_ptr: Value,
+        byte_off: u64,
+        ty_id: u32,
+        matrix_stride: u32,
+        row_major: bool,
+        out: &mut Vec<Value>,
+    ) {
+        match self.spv.types.get(&ty_id).cloned() {
+            Some(SpirvType::Struct {
+                member_tys,
+                member_offsets,
+                ..
+            }) => {
+                for (m, &mty) in member_tys.iter().enumerate() {
+                    let moff = member_offsets.get(m).copied().unwrap_or(0) as u64;
+                    let ms = self
+                        .spv
+                        .member_matrix_strides
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(0);
+                    let rm = self
+                        .spv
+                        .member_row_major
+                        .get(&(ty_id, m as u32))
+                        .copied()
+                        .unwrap_or(false);
+                    self.emit_uniform_ssbo_load_typed(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + moff,
+                        mty,
+                        ms,
+                        rm,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Matrix { col_ty, col_count }) => {
+                let (elem_ty, rows) = match self.spv.types.get(&col_ty).cloned() {
+                    Some(SpirvType::Vector { elem_ty, count }) => (elem_ty, count as usize),
+                    _ => (col_ty, 1),
+                };
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let cols = col_count as usize;
+                let stride = if matrix_stride != 0 {
+                    matrix_stride as usize
+                } else if row_major {
+                    cols * (esz as usize)
+                } else {
+                    rows * (esz as usize)
+                };
+                for c in 0..cols {
+                    for r in 0..rows {
+                        let elem_delta = if row_major {
+                            r * stride + c * (esz as usize)
+                        } else {
+                            c * stride + r * (esz as usize)
+                        };
+                        self.emit_uniform_ssbo_load_elem(
+                            base_ptr,
+                            size_u64,
+                            zero_page_ptr,
+                            byte_off + elem_delta as u64,
+                            kind,
+                            esz,
+                            out,
+                        );
+                    }
+                }
+            }
+            Some(SpirvType::Array {
+                elem_ty,
+                len_const_id,
+                stride,
+            }) => {
+                let len = self.const_u32(len_const_id).unwrap_or(1) as usize;
+                let actual_stride = if stride != 0 {
+                    stride as u64
+                } else {
+                    self.spv.type_byte_size(elem_ty) as u64
+                };
+                for i in 0..len {
+                    self.emit_uniform_ssbo_load_typed(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + (i as u64) * actual_stride,
+                        elem_ty,
+                        matrix_stride,
+                        row_major,
+                        out,
+                    );
+                }
+            }
+            Some(SpirvType::Vector { elem_ty, count }) => {
+                let (kind, esz) = self.mem_elem_kind(elem_ty);
+                let step = if row_major && matrix_stride != 0 {
+                    matrix_stride as u64
+                } else {
+                    esz as u64
+                };
+                for i in 0..(count as u64) {
+                    self.emit_uniform_ssbo_load_elem(
+                        base_ptr,
+                        size_u64,
+                        zero_page_ptr,
+                        byte_off + i * step,
+                        kind,
+                        esz,
+                        out,
+                    );
+                }
+            }
+            _ => {
+                let (kind, esz) = self.mem_elem_kind(ty_id);
+                self.emit_uniform_ssbo_load_elem(
+                    base_ptr,
+                    size_u64,
+                    zero_page_ptr,
+                    byte_off,
+                    kind,
+                    esz,
+                    out,
+                );
+            }
+        }
+    }
+
+    pub(super) fn try_emit_uniform_ssbo_load(
+        &mut self,
+        base_ptr: Value,
+        size_u64: Value,
+        base_off: u32,
+        res_ty: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    ) -> Option<SimdVal> {
+        let extent = self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)?;
+        if extent == 0 {
+            return None;
+        }
+        let end_u64 = (base_off as u64).checked_add(extent as u64)?;
+        if end_u64 > i64::MAX as u64 {
+            return None;
+        }
+        let zero_page_ptr = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, ZERO_UBO_PAGE.0.as_ptr() as usize as i64);
+        let mut out = Vec::new();
+        self.emit_uniform_ssbo_load_typed(
+            base_ptr,
+            size_u64,
+            zero_page_ptr,
+            base_off as u64,
+            res_ty,
+            matrix_stride,
+            row_major,
+            &mut out,
+        );
+        if out.len() == 1 {
+            Some(SimdVal::Scalar(out[0]))
+        } else {
+            Some(SimdVal::Vector(out))
+        }
+    }
+
     pub(super) fn emit_load_typed_mem(
         &mut self,
         base_ptr: Value,
@@ -1771,6 +1997,10 @@ impl<'a> WaveLowerer<'a> {
                 } else {
                     esz as usize
                 };
+                if kind == MemElemKind::F16 && count == 2 && elem_step == 2 {
+                    self.emit_masked_load_f16vec2(base_ptr, size_u64, byte_offset, out);
+                    return;
+                }
                 for i in 0..(count as usize) {
                     let off = if i == 0 {
                         byte_offset

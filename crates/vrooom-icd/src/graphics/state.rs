@@ -108,13 +108,28 @@ pub fn vk_format_block_bytes(fmt: sys::VkFormat) -> u32 {
     }
 }
 
-/// Returns true if `fmt` is a block-compressed format (BC1–BC7, ETC2/EAC, or ASTC LDR).
+/// Returns `(block_w, block_h, layout_kind, block_bytes)` for `fmt`.
+/// Single source of truth for both `ImageState` layout and `vkCreateImageView`
+/// format-compatibility validation.
 #[inline]
-pub fn vk_format_is_block_compressed(fmt: sys::VkFormat) -> bool {
+pub fn vk_format_layout_and_block(fmt: sys::VkFormat) -> (u8, u8, u8, u32) {
     let fmt_u32 = fmt as u32;
-    bc::is_bc_format(fmt_u32)
-        || etc2::is_etc2_eac_format(fmt_u32)
-        || astc::astc_ldr_info(fmt_u32).is_some()
+    let is_p010 = fmt == sys::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
+    if is_p010
+        || (ycbcr::is_supported_ycbcr_format(fmt_u32) && ycbcr::ycbcr_plane_count(fmt_u32) > 1)
+    {
+        (1, 1, IMG_LAYOUT_YCBCR_MULTIPLANE, 4)
+    } else if etc2::is_etc2_eac_format(fmt_u32) {
+        (4, 4, IMG_LAYOUT_ETC2_EAC, etc2::etc2_eac_block_bytes(fmt_u32))
+    } else if let Some((bw, bh, _)) = astc::astc_ldr_info(fmt_u32) {
+        (bw as u8, bh as u8, IMG_LAYOUT_ASTC_LDR, 16)
+    } else if bc::is_bc_format(fmt_u32) {
+        (4, 4, IMG_LAYOUT_BC, bc::bc_block_bytes(fmt_u32))
+    } else if ycbcr::is_supported_ycbcr_format(fmt_u32) {
+        (2, 1, IMG_LAYOUT_YCBCR_PACKED422, 4)
+    } else {
+        (1, 1, IMG_LAYOUT_LINEAR, vk_format_block_bytes(fmt))
+    }
 }
 
 impl ImageState {

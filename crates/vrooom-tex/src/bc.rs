@@ -1493,5 +1493,42 @@ mod tests {
         assert_eq!(out_rgba[4], 0.0, "BC4 border G must be 0.0 (1-channel format)");
         assert_eq!(out_rgba[8], 0.0, "BC4 border B must be 0.0 (1-channel format)");
         assert_eq!(out_rgba[12], 1.0);
+
+        // Defense-in-depth: mismatched ASTC_12x12 backing (block_w=12, block_h=12) viewed as
+        // ASTC_4x4_SRGB must be rejected before indexing the 64-texel AstcSrgb8Entry cache!
+        let mut astc_buf = [0u8; 64];
+        let mut img_astc_bad = DescriptorImageBinding {
+            ptr: astc_buf.as_mut_ptr(),
+            size: 64,
+            width: 12,
+            height: 12,
+            depth: 1,
+            format: 158, // VK_FORMAT_ASTC_4x4_SRGB_BLOCK
+            bpp: 16,
+            mip_count: 1,
+            layer_count: 1,
+            view_type: 1,
+            block_w: 12,
+            block_h: 12,
+            layout_kind: crate::abi::IMG_LAYOUT_ASTC_LDR,
+            ..Default::default()
+        };
+        img_astc_bad.mip_strides[0] = 16;
+        desc.images[0][0] = img_astc_bad;
+        desc.samplers[0][0] = DescriptorSamplerBinding::default();
+        let hi_uv = [0.95f32; 4]; // lands on (lx=11, ly=11) -> index 143 if unguarded
+        out_rgba = [9.0f32; 16];
+        vrooom_sample_2d_quad(
+            &desc,
+            0,
+            0,
+            hi_uv.as_ptr(),
+            hi_uv.as_ptr(),
+            zero4.as_ptr(),
+            0,
+            out_rgba.as_mut_ptr(),
+        );
+        assert_eq!(&out_rgba[0..4], &[0.0; 4]);
+        assert_eq!(&out_rgba[12..16], &[1.0; 4]);
     }
 }

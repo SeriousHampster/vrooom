@@ -1005,4 +1005,107 @@ mod tests {
         assert_eq!(img.layer_stride, 256 * 32);
         assert_eq!(img.alloc_size, 12288 + 256 * 16);
     }
+
+    #[test]
+    fn image_view_format_layout_rejects_mismatched_astc_and_packed422_views() {
+        let mut dev_inst: sys::VkInstance = core::ptr::null_mut();
+        let mut inst_ci: sys::VkInstanceCreateInfo = unsafe { core::mem::zeroed() };
+        inst_ci.sType = sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        assert_eq!(
+            unsafe { VrooomDriver::create_instance(&inst_ci, core::ptr::null(), &mut dev_inst) },
+            sys::VK_SUCCESS
+        );
+        let mut pdev_cnt = 1u32;
+        let mut pdev: sys::VkPhysicalDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::enumerate_physical_devices(dev_inst, &mut pdev_cnt, &mut pdev) },
+            sys::VK_SUCCESS
+        );
+        let q_prio = 1.0f32;
+        let mut qci: sys::VkDeviceQueueCreateInfo = unsafe { core::mem::zeroed() };
+        qci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &q_prio;
+        let mut dci: sys::VkDeviceCreateInfo = unsafe { core::mem::zeroed() };
+        dci.sType = sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        let mut dev: sys::VkDevice = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_device(pdev, &dci, core::ptr::null(), &mut dev) },
+            sys::VK_SUCCESS
+        );
+
+        let try_view = |img_fmt: sys::VkFormat, view_fmt: sys::VkFormat| -> sys::VkResult {
+            let mut ici: sys::VkImageCreateInfo = unsafe { core::mem::zeroed() };
+            ici.sType = sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ici.flags = sys::VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+                | sys::VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+            ici.imageType = sys::VK_IMAGE_TYPE_2D;
+            ici.format = img_fmt;
+            ici.extent = sys::VkExtent3D { width: 24, height: 24, depth: 1 };
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = sys::VK_SAMPLE_COUNT_1_BIT;
+            ici.usage = sys::VK_IMAGE_USAGE_SAMPLED_BIT;
+            let mut img: sys::VkImage = core::ptr::null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut img) },
+                sys::VK_SUCCESS
+            );
+            let mut vci: sys::VkImageViewCreateInfo = unsafe { core::mem::zeroed() };
+            vci.sType = sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vci.image = img;
+            vci.viewType = sys::VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = view_fmt;
+            vci.subresourceRange = sys::VkImageSubresourceRange {
+                aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                baseMipLevel: 0,
+                levelCount: 1,
+                baseArrayLayer: 0,
+                layerCount: 1,
+            };
+            let mut view: sys::VkImageView = core::ptr::null_mut();
+            let res =
+                unsafe { VrooomDriver::create_image_view(dev, &vci, core::ptr::null(), &mut view) };
+            if res == sys::VK_SUCCESS {
+                unsafe { VrooomDriver::destroy_image_view(dev, view, core::ptr::null()) };
+            }
+            unsafe { VrooomDriver::destroy_image(dev, img, core::ptr::null()) };
+            res
+        };
+
+        // Must reject cross-block-size ASTC, cross-codec compressed, and packed-422 -> linear!
+        assert_ne!(
+            try_view(sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK),
+            sys::VK_SUCCESS
+        );
+        assert_ne!(
+            try_view(sys::VK_FORMAT_BC7_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK),
+            sys::VK_SUCCESS
+        );
+        assert_ne!(
+            try_view(sys::VK_FORMAT_G8B8G8R8_422_UNORM, sys::VK_FORMAT_R8G8B8A8_UNORM),
+            sys::VK_SUCCESS
+        );
+        assert_ne!(
+            try_view(sys::VK_FORMAT_R8G8B8A8_UNORM, sys::VK_FORMAT_G8B8G8R8_422_UNORM),
+            sys::VK_SUCCESS
+        );
+
+        // Must allow same-block-size ASTC UNORM<->SRGB and block-texel linear view!
+        assert_eq!(
+            try_view(sys::VK_FORMAT_ASTC_4x4_UNORM_BLOCK, sys::VK_FORMAT_ASTC_4x4_SRGB_BLOCK),
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            try_view(sys::VK_FORMAT_ASTC_12x12_UNORM_BLOCK, sys::VK_FORMAT_R32G32B32A32_UINT),
+            sys::VK_SUCCESS
+        );
+
+        unsafe {
+            VrooomDriver::destroy_device(dev, core::ptr::null());
+            VrooomDriver::destroy_instance(dev_inst, core::ptr::null());
+        }
+    }
 }

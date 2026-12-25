@@ -952,6 +952,7 @@ impl GraphicsArena {
             && !state.alpha_to_coverage_enable
             && !fs_uses_sample_mask_in
             && !fs_writes_sample_mask
+            && !fs_reads_helper_invocation
             && hiz_res == HiZResult::Indeterminate
         {
             if state.early_z_fn.is_some() {
@@ -1032,6 +1033,8 @@ impl GraphicsArena {
             && !fs_writes_stencil_ref
             && !fs_uses_sample_mask_in
             && !fs_has_mem_writes
+            && (!fs_uses_subgroup_ops || fs_early_frag_tests)
+            && (!fs_reads_helper_invocation || fs_early_frag_tests)
             && state.fs_invocations_counter.is_null()
         {
             let t_es = if stats_on {
@@ -1658,6 +1661,9 @@ impl GraphicsArena {
         let fs_uses_sample_mask_in = pipe.fs.as_ref().is_some_and(|fs| fs.uses_sample_mask_in);
         let fs_uses_centroid = pipe.fs.as_ref().is_some_and(|fs| fs.uses_centroid_interp);
         let fs_has_mem_writes = pipe.fs.as_ref().is_some_and(|fs| fs.has_mem_writes);
+        let fs_uses_subgroup_ops = pipe.fs.as_ref().is_some_and(|fs| fs.uses_subgroup_ops);
+        let fs_reads_helper_invocation =
+            pipe.fs.as_ref().is_some_and(|fs| fs.reads_helper_invocation);
         let no_color_writes = (0..color_count).all(|rt| {
             state.color_targets[rt].ptr.is_null() || (state.color_blends[rt].write_mask & 0xF) == 0
         });
@@ -1764,6 +1770,7 @@ impl GraphicsArena {
             && !fs_writes_sample_mask
             && !fs_uses_sample_mask_in
             && !fs_uses_centroid
+            && !fs_reads_helper_invocation
             && hiz_res == HiZResult::Indeterminate
             && use_depth_cache
         {
@@ -1829,6 +1836,8 @@ impl GraphicsArena {
             && !fs_writes_stencil_ref
             && !fs_uses_sample_mask_in
             && !fs_has_mem_writes
+            && (!fs_uses_subgroup_ops || fs_early_frag_tests)
+            && (!fs_reads_helper_invocation || fs_early_frag_tests)
             && state.fs_invocations_counter.is_null()
         {
             let t_es = if stats_on {

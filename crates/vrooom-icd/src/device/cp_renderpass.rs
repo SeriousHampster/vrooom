@@ -342,7 +342,18 @@ impl CpTokenSink<'_> {
                 };
                 (off, img.layer_stride, cnt)
             };
-        let ptr = if img.bound_ptr.is_null() || sub_off >= img.bound_size {
+        let att_row_bytes = (mw as u64).saturating_mul(img.bpp as u64);
+        let att_span = if mh > 0 && mw > 0 {
+            ((mh as u64) - 1)
+                .saturating_mul(row_stride as u64)
+                .saturating_add(att_row_bytes)
+        } else {
+            0
+        };
+        let ptr = if img.bound_ptr.is_null()
+            || att_row_bytes > (row_stride as u64)
+            || sub_off.saturating_add(att_span) > img.bound_size
+        {
             core::ptr::null_mut()
         } else {
             unsafe { img.bound_ptr.add(sub_off as usize) }

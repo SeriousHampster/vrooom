@@ -1575,18 +1575,28 @@ pub(super) unsafe fn read_special_layout_texel(
         ((img.base_layer + layer) as u64).saturating_mul(img.layer_stride)
     };
     let block_bytes = img.bpp as u64;
-    let req_bytes = match img.layout_kind {
-        IMG_LAYOUT_ETC2_EAC => crate::etc2::etc2_eac_block_bytes(img.format) as u64,
-        IMG_LAYOUT_ASTC_LDR => 16u64,
-        IMG_LAYOUT_BC => crate::bc::bc_block_bytes(img.format) as u64,
-        IMG_LAYOUT_YCBCR_PACKED422 => 4u64,
-        _ => block_bytes,
+    let (req_bytes, dims_ok) = match img.layout_kind {
+        IMG_LAYOUT_ETC2_EAC => (
+            crate::etc2::etc2_eac_block_bytes(img.format) as u64,
+            bw == 4 && bh == 4,
+        ),
+        IMG_LAYOUT_ASTC_LDR => (
+            16u64,
+            crate::astc::astc_ldr_info(img.format)
+                .is_some_and(|(ebw, ebh, _)| ebw as u32 == bw && ebh as u32 == bh),
+        ),
+        IMG_LAYOUT_BC => (
+            crate::bc::bc_block_bytes(img.format) as u64,
+            bw == 4 && bh == 4,
+        ),
+        IMG_LAYOUT_YCBCR_PACKED422 => (4u64, bw == 2 && bh == 1),
+        _ => (block_bytes, true),
     };
     let off = slice_off
         .saturating_add(img.mip_offsets[abs_mip])
         .saturating_add((by as u64).saturating_mul(stride))
         .saturating_add((bx as u64).saturating_mul(block_bytes));
-    if block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
+    if !dims_ok || block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let ptr = img.ptr.add(off as usize);

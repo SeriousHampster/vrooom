@@ -1769,10 +1769,19 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     let bh = (img.block_h as u32).max(1);
     let stride = img.mip_strides[abs_mip] as usize;
     let block_bytes = img.bpp as usize;
-    let req_bytes = match CODEC {
-        COMPRESSED_CODEC_ASTC => 16usize,
-        COMPRESSED_CODEC_BC => crate::bc::bc_block_bytes(img.format) as usize,
-        _ => crate::etc2::etc2_eac_block_bytes(img.format) as usize,
+    let fmt = img.format;
+    let (req_bytes, dims_ok) = match CODEC {
+        COMPRESSED_CODEC_ASTC => {
+            let ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, is_srgb)| {
+                ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 64 && is_srgb == SRGB
+            });
+            (16usize, ok)
+        }
+        COMPRESSED_CODEC_BC => (crate::bc::bc_block_bytes(fmt) as usize, bw == 4 && bh == 4),
+        _ => (
+            crate::etc2::etc2_eac_block_bytes(fmt) as usize,
+            bw == 4 && bh == 4,
+        ),
     };
     let blocks_x = (mw as u32).div_ceil(bw) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
@@ -1786,11 +1795,10 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
     } else {
         base_off
     };
-    if block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
+    if !dims_ok || block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
-    let fmt = img.format;
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     let addr_u = samp.address_u;
@@ -2073,11 +2081,13 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
     } else {
         base_off
     };
-    if block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
+    let fmt = img.format;
+    let astc_ok = crate::astc::astc_ldr_info(fmt)
+        .is_some_and(|(ebw, ebh, _)| ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144);
+    if !astc_ok || block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
         return [[0.0; 4], [0.0; 4], [0.0; 4], [1.0; 4]];
     }
     let base_ptr = img.ptr.add(base_off as usize);
-    let fmt = img.format;
     let pow2_w = (mw & (mw - 1)) == 0;
     let pow2_h = (mh & (mh - 1)) == 0;
     let addr_u = samp.address_u;

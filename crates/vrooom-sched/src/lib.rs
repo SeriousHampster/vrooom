@@ -645,11 +645,12 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             let entry = &mut self.entries[slot as usize];
             debug_assert!(!entry.occupied);
             if entry.initialized {
+                entry.initialized = false;
                 unsafe { entry.value.assume_init_drop() };
             }
             entry.occupied = true;
-            entry.initialized = true;
             entry.value.write(value);
+            entry.initialized = true;
             self.live += 1;
             return Ok((slot, entry.generation));
         }
@@ -683,8 +684,10 @@ impl<T, const CAP: usize> SlotPool<T, CAP> {
             let val_ref = if entry.initialized {
                 unsafe { entry.value.assume_init_mut() }
             } else {
+                let def = default_fn();
+                let r = entry.value.write(def);
                 entry.initialized = true;
-                entry.value.write(default_fn())
+                r
             };
             init(val_ref);
             entry.occupied = true;
@@ -824,9 +827,9 @@ impl<T, const CAP: usize> Drop for SlotPool<T, CAP> {
     fn drop(&mut self) {
         for entry in self.entries.iter_mut() {
             if entry.initialized {
-                unsafe { entry.value.assume_init_drop() };
                 entry.occupied = false;
                 entry.initialized = false;
+                unsafe { entry.value.assume_init_drop() };
             }
         }
     }
@@ -1015,10 +1018,11 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
             let gen = cur_state & SLAB_GEN_MASK;
             unsafe {
                 if *entry.initialized.get() {
+                    *entry.initialized.get() = false;
                     (*entry.value.get()).assume_init_drop();
                 }
-                *entry.initialized.get() = true;
                 (*entry.value.get()).write(value);
+                *entry.initialized.get() = true;
             }
             entry.state.store(SLAB_OCCUPIED_BIT | gen, Ordering::Release);
             self.alloc.live += 1;
@@ -1069,8 +1073,10 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
                 let val_ref = if *entry.initialized.get() {
                     (*entry.value.get()).assume_init_mut()
                 } else {
+                    let def = default_fn();
+                    let r = (*entry.value.get()).write(def);
                     *entry.initialized.get() = true;
-                    (*entry.value.get()).write(default_fn())
+                    r
                 };
                 init(val_ref);
             }
@@ -1216,8 +1222,8 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize> Drop
                 let mut boxed = unsafe { Box::from_raw(slice_ptr) };
                 for entry in boxed.iter_mut() {
                     if *entry.initialized.get_mut() {
-                        unsafe { entry.value.get_mut().assume_init_drop() };
                         *entry.initialized.get_mut() = false;
+                        unsafe { entry.value.get_mut().assume_init_drop() };
                     }
                 }
             }
@@ -2026,5 +2032,74 @@ mod tests {
         assert_eq!(r1, s1);
         assert_ne!(rg0, g0);
         assert_ne!(rg1, g1);
+    }
+
+    #[test]
+    fn slot_pool_and_concurrent_slab_do_not_double_drop_on_drop_panic() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct PanicDrop {
+            drops: Arc<AtomicUsize>,
+            panic_on_drop: bool,
+        }
+        impl Drop for PanicDrop {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                if self.panic_on_drop {
+                    panic!("intentional drop panic");
+                }
+            }
+        }
+
+        // 1. SlotPool: panic while dropping a recycled initialized entry in try_insert
+        let drops = Arc::new(AtomicUsize::new(0));
+        let pool = std::sync::Mutex::new(SlotPool::<PanicDrop, 4>::new_boxed());
+        {
+            let mut g = pool.lock().unwrap();
+            let (s, gen) = g
+                .try_insert(PanicDrop {
+                    drops: Arc::clone(&drops),
+                    panic_on_drop: true,
+                })
+                .unwrap();
+            // remove_recycle leaves `initialized = true` so the next `try_insert` drops it.
+            assert!(g.remove_recycle(s, gen, |_| {}));
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = pool.lock().unwrap();
+            let _ = g.try_insert(PanicDrop {
+                drops: Arc::clone(&drops),
+                panic_on_drop: false,
+            });
+        }));
+        assert!(res.is_err());
+        drop(pool);
+        // Must have dropped the panicking element ONCE, plus the uninserted replacement ONCE = 2.
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // 2. ConcurrentSlab: same scenario via remove_recycle + try_insert
+        let drops2 = Arc::new(AtomicUsize::new(0));
+        let slab = ConcurrentSlab::<PanicDrop, 4, 4>::new_boxed();
+        {
+            let mut g = slab.lock().unwrap();
+            let (s, gen) = g
+                .try_insert(PanicDrop {
+                    drops: Arc::clone(&drops2),
+                    panic_on_drop: true,
+                })
+                .unwrap();
+            assert!(g.remove_recycle(s, gen, |_| {}));
+        }
+        let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g = slab.lock().unwrap();
+            let _ = g.try_insert(PanicDrop {
+                drops: Arc::clone(&drops2),
+                panic_on_drop: false,
+            });
+        }));
+        assert!(res2.is_err());
+        drop(slab);
+        assert_eq!(drops2.load(Ordering::SeqCst), 2);
     }
 }

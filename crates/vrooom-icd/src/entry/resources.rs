@@ -2293,31 +2293,55 @@ impl VrooomDriver {
         {
             let imgs = dev.pools.images.lock().unpoisoned();
             if let Some(img) = imgs.get(image_h.slot(), image_h.generation()) {
-                // Vulkan §12.5 format compatibility: ensure view texel/block byte size matches the
-                // image's backing texel/block size so reinterpreted views (e.g. 8B BC1 viewed as
-                // 16B BC7 or RGBA32UI) can never perform an out-of-bounds block read.
+                // Vulkan §12.5 format compatibility: validate texel/block byte size, layout kind,
+                // and compressed block dimensions so reinterpreted views (e.g. 8B BC1 as 16B BC7,
+                // ASTC_12x12 as ASTC_4x4_SRGB, or packed-422 YCbCr as RGBA8) can never trigger
+                // out-of-bounds block reads or attachment writes.
                 if info.format != sys::VK_FORMAT_UNDEFINED && info.format != img.format {
-                    let view_bytes = crate::graphics::vk_format_block_bytes(info.format);
-                    let expected_bytes = if img.plane_count > 1 {
-                        ImageState::plane_index_from_aspect(sr.aspectMask)
+                    let (view_bw, view_bh, view_layout, view_bytes) =
+                        crate::graphics::vk_format_layout_and_block(info.format);
+                    if img.plane_count > 1 {
+                        let Some(p) = ImageState::plane_index_from_aspect(sr.aspectMask)
                             .filter(|&p| p < img.plane_count as usize)
-                            .map(|p| img.plane_bpps[p].max(1) as u32)
-                            .unwrap_or(img.bpp)
+                        else {
+                            return sys::VK_ERROR_INITIALIZATION_FAILED;
+                        };
+                        let expected_bytes = img.plane_bpps[p].max(1) as u32;
+                        if view_layout != vrooom_jit::IMG_LAYOUT_LINEAR
+                            || view_bw != 1
+                            || view_bh != 1
+                            || view_bytes != expected_bytes
+                        {
+                            return sys::VK_ERROR_INITIALIZATION_FAILED;
+                        }
                     } else {
-                        img.bpp
-                    };
-                    let view_is_compressed =
-                        crate::graphics::vk_format_is_block_compressed(info.format);
-                    let img_is_compressed = matches!(
-                        img.layout_kind,
-                        vrooom_jit::IMG_LAYOUT_BC
-                            | vrooom_jit::IMG_LAYOUT_ETC2_EAC
-                            | vrooom_jit::IMG_LAYOUT_ASTC_LDR
-                    );
-                    if view_bytes != expected_bytes
-                        || (view_is_compressed && !img_is_compressed)
-                    {
-                        return sys::VK_ERROR_INITIALIZATION_FAILED;
+                        let img_is_compressed = matches!(
+                            img.layout_kind,
+                            vrooom_jit::IMG_LAYOUT_BC
+                                | vrooom_jit::IMG_LAYOUT_ETC2_EAC
+                                | vrooom_jit::IMG_LAYOUT_ASTC_LDR
+                        );
+                        let layout_ok = if img.layout_kind == vrooom_jit::IMG_LAYOUT_YCBCR_PACKED422
+                            || view_layout == vrooom_jit::IMG_LAYOUT_YCBCR_PACKED422
+                        {
+                            // Packed 422 stores 4 bytes per 2x1 macropixel; never reinterpret as
+                            // 1x1 linear (which would double attachment/texel row width) or vice versa.
+                            view_layout == img.layout_kind
+                                && view_bw == img.block_w
+                                && view_bh == img.block_h
+                        } else if view_layout != vrooom_jit::IMG_LAYOUT_LINEAR {
+                            // Compressed or multi-plane view must match image codec & block dims.
+                            view_layout == img.layout_kind
+                                && view_bw == img.block_w
+                                && view_bh == img.block_h
+                        } else {
+                            // Linear view of either a linear image or a block-compressed image
+                            // (block-texel view, handled by `ImageState::is_block_texel_view`).
+                            img.layout_kind == vrooom_jit::IMG_LAYOUT_LINEAR || img_is_compressed
+                        };
+                        if view_bytes != img.bpp || !layout_ok {
+                            return sys::VK_ERROR_INITIALIZATION_FAILED;
+                        }
                     }
                 }
                 let is_bound = !img.bound_ptr.is_null()

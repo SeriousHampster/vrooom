@@ -166,6 +166,14 @@ pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE: u32 = 2;
 pub(super) const VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER: u32 = 3;
 pub(super) const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 4;
 
+/// Maximum magnitude of combined sampler + shader LOD bias (`VkPhysicalDeviceLimits::maxSamplerLodBias`).
+pub const MAX_SAMPLER_LOD_BIAS: f32 = 16.0;
+
+#[inline(always)]
+pub(super) fn clamp_lod_bias(sampler_bias: f32, shader_bias: f32) -> f32 {
+    (sampler_bias + shader_bias).clamp(-MAX_SAMPLER_LOD_BIAS, MAX_SAMPLER_LOD_BIAS)
+}
+
 // Sample flags bitfield shared with compiler.rs
 pub const SAMPLE_FLAG_EXPLICIT_LOD: u32 = 1 << 0;
 pub const SAMPLE_FLAG_DREF: u32 = 1 << 1;

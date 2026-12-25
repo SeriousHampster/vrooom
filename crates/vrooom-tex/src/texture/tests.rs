@@ -1117,3 +1117,106 @@ fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
     let got_rg10 = unsafe { r_rg10(rg10.as_ptr()) };
     assert!((got_rg10[0] - 256.0 / 1023.0).abs() < 1e-5 && (got_rg10[1] - 768.0 / 1023.0).abs() < 1e-5);
 }
+
+#[test]
+fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
+    // 2x2 mip 0 = red (1, 0, 0, 1), 1x1 mip 1 = blue (0, 0, 1, 1).
+    let mut pixels = [0u32; 5];
+    pixels[0..4].fill(0xFF00_00FF); // RGBA8 red
+    pixels[4] = 0xFFFF_0000; // RGBA8 blue
+
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = pixels.as_ptr() as *mut u8;
+    img.size = (pixels.len() * 4) as u64;
+    img.width = 2;
+    img.height = 2;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_count = 2;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.mip_offsets[0] = 0;
+    img.mip_offsets[1] = 16;
+    img.mip_strides[0] = 8;
+    img.mip_strides[1] = 4;
+    img.layer_stride = 20;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.mip_lod_bias = 8.0;
+    samp.max_lod = 1.0;
+
+    let mut desc = Box::new(crate::DescriptorTable::default());
+    desc.images[0][0] = img;
+    desc.samplers[0][0] = samp;
+
+    // du = 2^-20 * 2 = 2^-19 => base_lambda = -19.0.
+    // With mip_lod_bias = 8 and shader_bias = 12 or 100, combined bias must clamp to 16.0,
+    // yielding lambda = -3.0 -> mip 0 (red). Unclamped would select mip 1 (blue).
+    let step = 2.0f32.powi(-20);
+    let u4 = [0.25, 0.25 + step, 0.25, 0.25 + step];
+    let v4 = [0.25, 0.25, 0.25 + step, 0.25 + step];
+    for shader_bias in [8.0f32, 12.0, 100.0] {
+        let extra4 = [shader_bias; 4];
+        let mut out = [0.0f32; 64];
+        vrooom_sample_2d_quad(
+            &*desc,
+            0,
+            0,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            extra4.as_ptr(),
+            SAMPLE_FLAG_BIAS,
+            out.as_mut_ptr(),
+        );
+        assert!(out[0] > 0.9 && out[8] < 0.1, "quad bias={shader_bias}: r={} b={}", out[0], out[8]);
+
+        // Also exercise the wave RGBA8 fast path with uniform and per-lane bias.
+        for uniform_flag in [SAMPLE_FLAG_UNIFORM_LOD_OFFSET, 0] {
+            let mut req = crate::abi::TexWaveRequest {
+                img: &img,
+                samp: &samp,
+                flags: SAMPLE_FLAG_BIAS | uniform_flag,
+                lane_count: 4,
+                active_quad_mask: 1,
+                lod_offset: shader_bias,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            for l in 0..4 {
+                req.data[0][l] = u4[l];
+                req.data[1][l] = v4[l];
+                req.data[3][l] = shader_bias;
+            }
+            let wave_fn = select_wave_2d_mip(false, false, false, 1);
+            unsafe { wave_fn(&mut req) };
+            assert!(
+                req.data[0][0] > 0.9 && req.data[2][0] < 0.1,
+                "wave bias={shader_bias} uniform={uniform_flag}: r={} b={}",
+                req.data[0][0],
+                req.data[2][0]
+            );
+        }
+    }
+
+    // Positive control: du = 2^-16 * 2 = 2^-15 => base_lambda = -15.0; +16.0 => +1.0 -> mip 1 (blue).
+    let step_mip1 = 2.0f32.powi(-16);
+    let u4_m1 = [0.25, 0.25 + step_mip1, 0.25, 0.25 + step_mip1];
+    let v4_m1 = [0.25, 0.25, 0.25 + step_mip1, 0.25 + step_mip1];
+    let extra4 = [8.0f32; 4];
+    let mut out = [0.0f32; 64];
+    vrooom_sample_2d_quad(
+        &*desc,
+        0,
+        0,
+        u4_m1.as_ptr(),
+        v4_m1.as_ptr(),
+        extra4.as_ptr(),
+        SAMPLE_FLAG_BIAS,
+        out.as_mut_ptr(),
+    );
+    assert!(out[0] < 0.1 && out[8] > 0.9, "control mip 1: r={} b={}", out[0], out[8]);
+}

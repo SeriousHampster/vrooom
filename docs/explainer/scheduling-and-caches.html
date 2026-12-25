@@ -71,7 +71,7 @@
         </ul>
         <p>
           How does a hungry worker find a Super-Tile that has triangles waiting without scanning
-          16,384 slots? A lock-free <strong>L2 &rarr; L1 &rarr; L0 bitmask tree</strong>! One
+          65,536 slots? A lock-free <strong>L2 &rarr; L1 &rarr; L0 bitmask tree</strong>! One
           <code>trailing_zeros()</code> on a single <code>u64</code> L2 root points straight to a
           non-empty L1 word and down to a ready Super-Tile in nanoseconds.
         </p>

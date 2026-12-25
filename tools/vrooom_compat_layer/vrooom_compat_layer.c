@@ -315,6 +315,34 @@ static void clamp_features_pnext(void* pNext) {
                 f->deviceFaultVendorBinary = VK_FALSE;
                 break;
             }
+#ifdef VK_KHR_device_fault
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_KHR: {
+                VkPhysicalDeviceFaultFeaturesKHR* f =
+                    (VkPhysicalDeviceFaultFeaturesKHR*)s;
+                f->deviceFaultVendorBinary = VK_FALSE;
+                break;
+            }
+#endif
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+                VkPhysicalDeviceBufferDeviceAddressFeatures* f =
+                    (VkPhysicalDeviceBufferDeviceAddressFeatures*)s;
+                f->bufferDeviceAddressCaptureReplay = VK_FALSE;
+                f->bufferDeviceAddressMultiDevice = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES_EXT: {
+                VkPhysicalDeviceBufferDeviceAddressFeaturesEXT* f =
+                    (VkPhysicalDeviceBufferDeviceAddressFeaturesEXT*)s;
+                f->bufferDeviceAddressCaptureReplay = VK_FALSE;
+                f->bufferDeviceAddressMultiDevice = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
+                VkPhysicalDeviceTextureCompressionASTCHDRFeatures* f =
+                    (VkPhysicalDeviceTextureCompressionASTCHDRFeatures*)s;
+                f->textureCompressionASTC_HDR = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
                 VkPhysicalDeviceMultiviewFeatures* f = (VkPhysicalDeviceMultiviewFeatures*)s;
                 f->multiviewTessellationShader = VK_FALSE;
@@ -344,6 +372,8 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
 
     if (l->maxSamplerAnisotropy > 16.0f) l->maxSamplerAnisotropy = 16.0f;
     if (l->maxViewports > 16) l->maxViewports = 16;
+    if (l->maxViewportDimensions[0] > 8192) l->maxViewportDimensions[0] = 8192;
+    if (l->maxViewportDimensions[1] > 8192) l->maxViewportDimensions[1] = 8192;
     if (l->maxFramebufferWidth > 8192) l->maxFramebufferWidth = 8192;
     if (l->maxFramebufferHeight > 8192) l->maxFramebufferHeight = 8192;
     l->maxTessellationGenerationLevel = 0;
@@ -352,6 +382,7 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->maxVertexInputBindings > 16) l->maxVertexInputBindings = 16;
     if (l->maxBoundDescriptorSets > 8) l->maxBoundDescriptorSets = 8;
     // Align offsets to VROOOM's 64-byte minimum alignment so UBO/SSBO offsets are valid on both!
+    if (l->minMemoryMapAlignment < 64) l->minMemoryMapAlignment = 64;
     if (l->minUniformBufferOffsetAlignment < 64) l->minUniformBufferOffsetAlignment = 64;
     if (l->minStorageBufferOffsetAlignment < 64) l->minStorageBufferOffsetAlignment = 64;
     if (l->minTexelBufferOffsetAlignment < 64) l->minTexelBufferOffsetAlignment = 64;
@@ -373,6 +404,25 @@ static void clamp_properties_pnext(void* pNext) {
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
+            VkPhysicalDeviceVulkan13Properties* p13 = (VkPhysicalDeviceVulkan13Properties*)s;
+            if (p13->minSubgroupSize < 4) p13->minSubgroupSize = 4;
+            if (p13->maxSubgroupSize > 64) p13->maxSubgroupSize = 64;
+            if (p13->minSubgroupSize > p13->maxSubgroupSize) {
+                p13->minSubgroupSize = 4;
+                p13->maxSubgroupSize = 4;
+            }
+            p13->requiredSubgroupSizeStages &= VK_SHADER_STAGE_COMPUTE_BIT;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES) {
+            VkPhysicalDeviceSubgroupSizeControlProperties* sc =
+                (VkPhysicalDeviceSubgroupSizeControlProperties*)s;
+            if (sc->minSubgroupSize < 4) sc->minSubgroupSize = 4;
+            if (sc->maxSubgroupSize > 64) sc->maxSubgroupSize = 64;
+            if (sc->minSubgroupSize > sc->maxSubgroupSize) {
+                sc->minSubgroupSize = 4;
+                sc->maxSubgroupSize = 4;
+            }
+            sc->requiredSubgroupSizeStages &= VK_SHADER_STAGE_COMPUTE_BIT;
         }
         s = s->pNext;
     }

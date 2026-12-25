@@ -2556,9 +2556,6 @@ static void print_table_header(const BenchCtx* c, uint32_t warmup, uint32_t iter
     if (getenv("VROOOM_THREADS")) {
         printf(" | VROOOM_THREADS=%s", getenv("VROOOM_THREADS"));
     }
-    if (getenv("VROOOM_RAST_THREADS")) {
-        printf(" | VROOOM_RAST_THREADS=%s", getenv("VROOOM_RAST_THREADS"));
-    }
     if (getenv("LP_NUM_THREADS")) {
         printf(" | LP_NUM_THREADS=%s", getenv("LP_NUM_THREADS"));
     }

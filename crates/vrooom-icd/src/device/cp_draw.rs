@@ -15,6 +15,8 @@
 //! Command Processor draw execution (`execute_draw` and `execute_draw_one_view`).
 //!
 //! ## Sections
+//! - `run_cp_vs_wave` / `clip_and_submit_cp_tri` / `emit_soa_wave_tri_cp`: Shared CP-side VS wave
+//!   execution, frustum clipping + triangle-slot binning, and SOA strip/list emission helpers.
 //! - `execute_draw`: Multiview loop, dynamic rendering setup, and per-view dispatch.
 //! - `execute_draw_one_view`: Pipeline/descriptor snapshot, VS/GS dispatch, fast & general vertex fetch,
 //!   parallel geometry sharding (`PostTransformCache` + `geom_shard`), primitive assembly/clipping,

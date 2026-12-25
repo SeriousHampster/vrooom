@@ -180,21 +180,14 @@ pub struct TileSchedulerConfig {
     pub tile_quantum: u32,
     /// Tile queue depth threshold that promotes a tile into the Hot priority bitmask tier.
     pub hot_depth_threshold: u32,
-    /// Number of rasterizer threads (1 = single-threaded, >1 = super-tile sharded).
-    pub rasterizer_threads: usize,
 }
 
 impl Default for TileSchedulerConfig {
     fn default() -> Self {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let default_rast = (cores / 4).clamp(1, 8);
         Self {
             super_tile: SuperTileSize::from_env(),
             tile_quantum: 16,
             hot_depth_threshold: 8,
-            rasterizer_threads: default_rast,
         }
     }
 }
@@ -1324,7 +1317,6 @@ mod tests {
             super_tile: SuperTileSize::S32,
             tile_quantum: 7, // intentionally non-divisor of WAVES_PER_TILE to exercise re-queueing!
             hot_depth_threshold: 8,
-            rasterizer_threads: NUM_RAST,
         };
         let sched = Arc::new(TileRunScheduler::<4096>::new_boxed(cfg));
         let done_producing = Arc::new(AtomicBool::new(false));

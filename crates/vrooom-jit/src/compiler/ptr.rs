@@ -2052,7 +2052,7 @@ impl<'a> WaveLowerer<'a> {
             }
             MemElemKind::F16 => {
                 let fv = self.fb.ins().splat(types::F32X4, val);
-                let hv = self.emit_f32x4_to_f16x4_rte(fv);
+                let hv = self.emit_f32x4_to_f16x4_preserve_nan(fv);
                 let hu = self.fb.ins().extractlane(hv, 0);
                 let h = self.fb.ins().ireduce(types::I16, hu);
                 self.fb.ins().store(mf, h, addr, 0);
@@ -2447,8 +2447,9 @@ impl<'a> WaveLowerer<'a> {
         vals: &[Value],
     ) {
         if kind == MemElemKind::F16 {
-            // Convert all 4 f32 lanes -> f16 bits in one inline SIMD pass, then store as u16 (0 FFI!).
-            let h_v = self.emit_f32x4_to_f16x4_rte(vals[0]);
+            // Convert all 4 f32 lanes -> f16 bits in one inline SIMD pass (preserving sNaN bits
+            // so load -> subgroup/copy -> store round-trips all 65,536 u16 values bit-exact).
+            let h_v = self.emit_f32x4_to_f16x4_preserve_nan(vals[0]);
             self.emit_masked_store_elem(
                 base_ptr,
                 buf_size_u64,

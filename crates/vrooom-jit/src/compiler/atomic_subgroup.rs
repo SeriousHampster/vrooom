@@ -704,34 +704,72 @@ impl<'a> WaveLowerer<'a> {
         };
         let (res_w, res_signed) = self.int_scalar_info(rt).unwrap_or((32, acc_signed));
 
-        // Fast pure-SIMD Cranelift IR path for non-saturating `<= 32-bit` dot products.
-        if !is_accsat
-            && res_w <= 32
+        // Fast pure-SIMD Cranelift IR path for `<= 32-bit` dot products, including 32-bit
+        // saturating accumulate (`Op*DotAccSat`) on 8-bit / packed 4x8-bit inputs (where
+        // |dot| <= 16 * 255 * 255 << i32::MAX, so intermediate dot never overflows 32 bits).
+        let fast_non_sat = !is_accsat && res_w <= 32;
+        let fast_accsat_32 = is_accsat
+            && res_w == 32
+            && (is_packed || (elem_w == 8 && a_comps.len().min(b_comps.len()) <= 16));
+        if (fast_non_sat || fast_accsat_32)
             && !a_comps.is_empty()
             && !b_comps.is_empty()
             && self.fb.func.dfg.value_type(a_comps[0]) == types::I32X4
             && self.fb.func.dfg.value_type(b_comps[0]) == types::I32X4
         {
-            let dot = if is_packed {
-                self.emit_packed_4x8_dot_i32x4(a_comps[0], b_comps[0], a_signed, b_signed)
-            } else {
-                let count = a_comps.len().min(b_comps.len());
-                let mut sum = self.splat_i32(0);
-                for c in 0..count {
-                    let av = self.normalize_small_int_vec(a_comps[c], elem_w, a_signed);
-                    let bv = self.normalize_small_int_vec(b_comps[c], elem_w, b_signed);
-                    let prod = self.fb.ins().imul(av, bv);
-                    sum = if c == 0 {
-                        prod
-                    } else {
-                        self.fb.ins().iadd(sum, prod)
-                    };
+            let acc_v_opt = if fast_accsat_32 {
+                let acc_comps = self.eval_val(ops[4])?.as_components();
+                if !acc_comps.is_empty() && self.fb.func.dfg.value_type(acc_comps[0]) == types::I32X4 {
+                    Some(acc_comps[0])
+                } else {
+                    None
                 }
-                sum
+            } else {
+                None
             };
-            let out = SimdVal::Scalar(self.normalize_small_int_vec(dot, res_w, res_signed));
-            self.define_ssa(rid, rt, out);
-            return Ok(());
+            if fast_non_sat || acc_v_opt.is_some() {
+                let dot = if is_packed {
+                    self.emit_packed_4x8_dot_i32x4(a_comps[0], b_comps[0], a_signed, b_signed)
+                } else {
+                    let count = a_comps.len().min(b_comps.len());
+                    let mut sum = self.splat_i32(0);
+                    for c in 0..count {
+                        let av = self.normalize_small_int_vec(a_comps[c], elem_w, a_signed);
+                        let bv = self.normalize_small_int_vec(b_comps[c], elem_w, b_signed);
+                        let prod = self.fb.ins().imul(av, bv);
+                        sum = if c == 0 {
+                            prod
+                        } else {
+                            self.fb.ins().iadd(sum, prod)
+                        };
+                    }
+                    sum
+                };
+                let res_v = if let Some(acc_v) = acc_v_opt {
+                    // Put `dot` on LHS so Cranelift ISLE can fold `iadd(iadd_pairwise(..), acc)`
+                    // into hardware sdot/usdot/vpdpbusd before the saturating clamp!
+                    let sum = self.fb.ins().iadd(dot, acc_v);
+                    if acc_signed {
+                        // Signed i32 saturation: overflow iff sign(acc) == sign(dot) != sign(sum).
+                        let x_acc = self.fb.ins().bxor(sum, acc_v);
+                        let x_dot = self.fb.ins().bxor(sum, dot);
+                        let ovf_bits = self.fb.ins().band(x_acc, x_dot);
+                        let ovf_mask = self.fb.ins().sshr_imm_u(ovf_bits, 31);
+                        let acc_sign = self.fb.ins().sshr_imm_u(acc_v, 31);
+                        let max_i32 = self.splat_i32(i32::MAX);
+                        let clamp_val = self.fb.ins().bxor(acc_sign, max_i32);
+                        self.fb.ins().bitselect(ovf_mask, clamp_val, sum)
+                    } else {
+                        // Unsigned u32 saturation: overflow iff sum <u acc_v.
+                        let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, acc_v);
+                        self.fb.ins().bor(sum, ovf)
+                    }
+                } else {
+                    self.normalize_small_int_vec(dot, res_w, res_signed)
+                };
+                self.define_ssa(rid, rt, SimdVal::Scalar(res_v));
+                return Ok(());
+            }
         }
 
         let a_elems = self.extract_dot_elements_i64(&a_comps, elem_w, is_packed, a_signed);

@@ -2882,3 +2882,232 @@ void main() {
             assert_eq!(out[base + 10], 0, "v_null tid={tid}");
         }
     }
+
+    #[test]
+    fn simd_dot_accsat_overflow_and_f16_snan_preserve() {
+        let spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            #extension GL_EXT_integer_dot_product : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+            #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+            #extension GL_EXT_shader_16bit_storage : require
+            #extension GL_KHR_shader_subgroup_ballot : require
+            #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+            layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+            layout(set = 0, binding = 0) readonly buffer InA { int32_t a[]; };
+            layout(set = 0, binding = 1) readonly buffer InB { int32_t b[]; };
+            layout(set = 0, binding = 2) readonly buffer InAcc { int32_t acc[]; };
+            layout(set = 0, binding = 3) readonly buffer InH { float16_t h_in[]; };
+            layout(set = 0, binding = 4) writeonly buffer OutH { float16_t h_out[]; };
+            layout(set = 0, binding = 5) writeonly buffer Out { int32_t out_buf[]; };
+            void main() {
+                uint tid = gl_GlobalInvocationID.x;
+                int32_t va = a[tid];
+                int32_t vb = b[tid];
+                int32_t vc = acc[tid];
+                // Packed 4x8-bit saturating dot products
+                int32_t s_sat = dotPacked4x8EXT(va, vb);
+                // Force OpSDotAccSat / OpUDotAccSat / OpSUDotAccSat via unpacked & packed builtins:
+                i8vec4 a8 = unpack8(va);
+                i8vec4 b8 = unpack8(vb);
+                u8vec4 ua8 = unpack8(uint32_t(va));
+                u8vec4 ub8 = unpack8(uint32_t(vb));
+                // Exercise f16 sNaN preservation across load -> subgroupBroadcast -> store
+                float16_t hv = subgroupBroadcast(h_in[tid], tid);
+                h_out[tid] = hv;
+
+                uint base = tid * 4u;
+                out_buf[base + 0u] = s_sat;
+                out_buf[base + 1u] = dotEXT(a8, b8);
+                out_buf[base + 2u] = int32_t(dotEXT(ua8, ub8));
+                out_buf[base + 3u] = vc;
+            }
+            "#,
+        );
+        let cs = compile_compute_shader(&spv, "main").expect("compile must succeed");
+        let in_a: [u32; 4] = [0x7F7F_7F7F, 0x8080_8080, 0xFFFF_FFFF, 0x0102_0304];
+        let in_b: [u32; 4] = [0x7F7F_7F7F, 0x7F7F_7F7F, 0xFFFF_FFFF, 0x0506_0708];
+        let in_acc: [i32; 4] = [i32::MAX - 10, i32::MIN + 10, -1, 42];
+        // Include signaling NaNs (bit 9 == 0: 0x7DAB, 0xFCEE, 0x7C01) and quiet NaN (0x7E55)
+        let h_in: [u16; 4] = [0x7DAB, 0xFCEE, 0x7C01, 0x7E55];
+        let mut h_out = [0u16; 4];
+        let mut out = [0i32; 16];
+        let mut desc = Box::new(DescriptorTable::default());
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: in_a.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_a) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: in_b.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_b) as u64,
+        };
+        desc.buffers[0][2] = DescriptorBufferBinding {
+            ptr: in_acc.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&in_acc) as u64,
+        };
+        desc.buffers[0][3] = DescriptorBufferBinding {
+            ptr: h_in.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&h_in) as u64,
+        };
+        desc.buffers[0][4] = DescriptorBufferBinding {
+            ptr: h_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&h_out) as u64,
+        };
+        desc.buffers[0][5] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&out) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: cs.local_size,
+            _pad2: 0,
+            descriptors: &*desc,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(h_out, h_in, "f16 sNaN payloads must round-trip bit-exact");
+
+        // Also directly test raw SPIR-V OpSDotAccSat, OpUDotAccSat, OpSUDotAccSat saturation!
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 128, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[6016])); // DotProduct
+        w.extend(spv_inst(Op::Capability, &[6019])); // DotProductInput4x8BitPacked
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 10, 0x6E69_616D, 0]));
+        w.extend(spv_inst(Op::ExecutionMode, &[10, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[20, 2])); // Block
+        w.extend(spv_inst(Op::Decorate, &[21, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::MemberDecorate, &[20, 0, 35, 0])); // Offset 0
+        w.extend(spv_inst(Op::Decorate, &[30, 34, 0])); // DescriptorSet 0
+        w.extend(spv_inst(Op::Decorate, &[30, 33, 0])); // Binding 0
+        w.extend(spv_inst(Op::Decorate, &[31, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[31, 33, 1]));
+        w.extend(spv_inst(Op::Decorate, &[32, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[32, 33, 2]));
+        w.extend(spv_inst(Op::Decorate, &[33, 34, 0]));
+        w.extend(spv_inst(Op::Decorate, &[33, 33, 3]));
+        w.extend(spv_inst(Op::Decorate, &[40, 11, 28])); // BuiltIn GlobalInvocationId
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 1])); // i32
+        w.extend(spv_inst(Op::TypeVector, &[5, 3, 3])); // uvec3
+        w.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        w.extend(spv_inst(Op::TypePointer, &[7, StorageClass::Input as u32, 3]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[21, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[20, 21]));
+        w.extend(spv_inst(Op::TypePointer, &[22, StorageClass::StorageBuffer as u32, 20]));
+        w.extend(spv_inst(Op::TypePointer, &[23, StorageClass::StorageBuffer as u32, 3]));
+        w.extend(spv_inst(Op::Constant, &[3, 50, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 51, 3]));
+        w.extend(spv_inst(Op::Constant, &[3, 52, 1]));
+        w.extend(spv_inst(Op::Constant, &[3, 53, 2]));
+        w.extend(spv_inst(Op::Variable, &[22, 30, StorageClass::StorageBuffer as u32]));
+        w.extend(spv_inst(Op::Variable, &[22, 31, StorageClass::StorageBuffer as u32]));
+        w.extend(spv_inst(Op::Variable, &[22, 32, StorageClass::StorageBuffer as u32]));
+        w.extend(spv_inst(Op::Variable, &[22, 33, StorageClass::StorageBuffer as u32]));
+        w.extend(spv_inst(Op::Variable, &[6, 40, StorageClass::Input as u32]));
+        w.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[60]));
+        w.extend(spv_inst(Op::AccessChain, &[7, 61, 40, 50]));
+        w.extend(spv_inst(Op::Load, &[3, 62, 61])); // tid
+        w.extend(spv_inst(Op::AccessChain, &[23, 63, 30, 50, 62]));
+        w.extend(spv_inst(Op::Load, &[3, 64, 63])); // a
+        w.extend(spv_inst(Op::AccessChain, &[23, 65, 31, 50, 62]));
+        w.extend(spv_inst(Op::Load, &[3, 66, 65])); // b
+        w.extend(spv_inst(Op::AccessChain, &[23, 67, 32, 50, 62]));
+        w.extend(spv_inst(Op::Load, &[3, 68, 67])); // acc
+        w.extend(spv_inst(Op::Bitcast, &[4, 69, 68])); // acc as i32
+        w.extend(spv_inst(Op::SDotAccSat, &[4, 70, 64, 66, 69, 0])); // PackedVectorFormat4x8Bit=0
+        w.extend(spv_inst(Op::UDotAccSat, &[3, 71, 64, 66, 68, 0]));
+        w.extend(spv_inst(Op::SUDotAccSat, &[4, 72, 64, 66, 69, 0]));
+        w.extend(spv_inst(Op::Bitcast, &[3, 73, 70]));
+        w.extend(spv_inst(Op::Bitcast, &[3, 74, 72]));
+        w.extend(spv_inst(Op::IMul, &[3, 75, 62, 51])); // tid * 3
+        w.extend(spv_inst(Op::IAdd, &[3, 76, 75, 52])); // tid * 3 + 1
+        w.extend(spv_inst(Op::IAdd, &[3, 77, 75, 53])); // tid * 3 + 2
+        w.extend(spv_inst(Op::AccessChain, &[23, 78, 33, 50, 75]));
+        w.extend(spv_inst(Op::Store, &[78, 73]));
+        w.extend(spv_inst(Op::AccessChain, &[23, 79, 33, 50, 76]));
+        w.extend(spv_inst(Op::Store, &[79, 71]));
+        w.extend(spv_inst(Op::AccessChain, &[23, 80, 33, 50, 77]));
+        w.extend(spv_inst(Op::Store, &[80, 74]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs_sat = compile_compute_shader(&w, "main").expect("DotAccSat SPV must compile");
+        let sat_a: [u32; 4] = [0x7F7F_7F7F, 0x8080_8080, 0xFFFF_FFFF, 0x8080_8080];
+        let sat_b: [u32; 4] = [0x7F7F_7F7F, 0x7F7F_7F7F, 0xFFFF_FFFF, 0xFFFF_FFFF];
+        let sat_acc: [u32; 4] = [
+            (i32::MAX - 10) as u32, // SDot +64516 -> clamp i32::MAX
+            (i32::MIN + 10) as u32, // SDot -65024 -> clamp i32::MIN
+            u32::MAX - 10,          // UDot +260100 -> clamp u32::MAX
+            (i32::MIN + 100) as u32, // SUDot -130560 -> clamp i32::MIN
+        ];
+        let mut sat_out = [0u32; 12];
+        let mut desc2 = Box::new(DescriptorTable::default());
+        desc2.buffers[0][0] = DescriptorBufferBinding {
+            ptr: sat_a.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&sat_a) as u64,
+        };
+        desc2.buffers[0][1] = DescriptorBufferBinding {
+            ptr: sat_b.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&sat_b) as u64,
+        };
+        desc2.buffers[0][2] = DescriptorBufferBinding {
+            ptr: sat_acc.as_ptr() as *mut u8,
+            size: core::mem::size_of_val(&sat_acc) as u64,
+        };
+        desc2.buffers[0][3] = DescriptorBufferBinding {
+            ptr: sat_out.as_mut_ptr() as *mut u8,
+            size: core::mem::size_of_val(&sat_out) as u64,
+        };
+        let mut ctx2 = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: cs_sat.local_size,
+            _pad2: 0,
+            descriptors: &*desc2,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+        };
+        unsafe { (cs_sat.entry_fn)(&mut ctx2) };
+        for i in 0..4usize {
+            let ab = sat_a[i].to_le_bytes();
+            let bb = sat_b[i].to_le_bytes();
+            let sdot: i64 = (0..4).map(|k| (ab[k] as i8 as i64) * (bb[k] as i8 as i64)).sum();
+            let udot: u64 = (0..4).map(|k| (ab[k] as u64) * (bb[k] as u64)).sum();
+            let sudot: i64 = (0..4).map(|k| (ab[k] as i8 as i64) * (bb[k] as i64)).sum();
+            let exp_s = (sat_acc[i] as i32 as i64 + sdot).clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32;
+            let exp_u = (sat_acc[i] as u64 + udot).min(u32::MAX as u64) as u32;
+            let exp_su = (sat_acc[i] as i32 as i64 + sudot).clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32;
+            assert_eq!(sat_out[i * 3 + 0], exp_s, "SDotAccSat lane {i}");
+            assert_eq!(sat_out[i * 3 + 1], exp_u, "UDotAccSat lane {i}");
+            assert_eq!(sat_out[i * 3 + 2], exp_su, "SUDotAccSat lane {i}");
+        }
+    }

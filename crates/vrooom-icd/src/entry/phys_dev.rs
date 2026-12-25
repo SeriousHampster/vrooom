@@ -95,7 +95,7 @@ pub(crate) fn fill_physical_device_properties(
     l.maxFragmentDualSrcAttachments = 1;
     l.maxFragmentCombinedOutputResources = 16;
     l.maxComputeSharedMemorySize = 65536;
-    l.maxComputeWorkGroupCount = [65535, 65535, 65535];
+    l.maxComputeWorkGroupCount = [16_777_215, 65535, 65535];
     l.maxComputeWorkGroupInvocations = 1024;
     l.maxComputeWorkGroupSize = [1024, 1024, 64];
     l.subPixelPrecisionBits = 8;
@@ -1844,6 +1844,9 @@ impl VrooomDriver {
                 fc.roundingModeIndependence = sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
                 fc.shaderSignedZeroInfNanPreserveFloat16 = sys::VK_TRUE;
                 fc.shaderSignedZeroInfNanPreserveFloat32 = sys::VK_TRUE;
+                fc.shaderDenormPreserveFloat16 = sys::VK_TRUE;
+                fc.shaderDenormPreserveFloat32 = sys::VK_TRUE;
+                fc.shaderRoundingModeRTEFloat16 = sys::VK_TRUE;
                 fc.shaderRoundingModeRTEFloat32 = sys::VK_TRUE;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES => {
@@ -2174,6 +2177,9 @@ impl VrooomDriver {
                     sys::VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
                 p12.shaderSignedZeroInfNanPreserveFloat16 = sys::VK_TRUE;
                 p12.shaderSignedZeroInfNanPreserveFloat32 = sys::VK_TRUE;
+                p12.shaderDenormPreserveFloat16 = sys::VK_TRUE;
+                p12.shaderDenormPreserveFloat32 = sys::VK_TRUE;
+                p12.shaderRoundingModeRTEFloat16 = sys::VK_TRUE;
                 p12.shaderRoundingModeRTEFloat32 = sys::VK_TRUE;
                 p12.maxUpdateAfterBindDescriptorsInAllPools = 500_000;
                 p12.shaderUniformBufferArrayNonUniformIndexingNative = sys::VK_TRUE;

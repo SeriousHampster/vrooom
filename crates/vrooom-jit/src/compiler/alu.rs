@@ -795,8 +795,14 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Degrees => {
                 let a = self.eval_val(args[0])?;
+                let c = if self.float_scalar_width(res_ty) == Some(16) {
+                    // Nearest IEEE-754 binary16 value to 180 / pi (0x5329 = 57.28125).
+                    57.28125_f32
+                } else {
+                    180.0 / core::f32::consts::PI
+                };
                 self.map_unary(&a, |s, v| {
-                    let k = s.splat_f32(180.0 / core::f32::consts::PI);
+                    let k = s.splat_f32(c);
                     s.fb.ins().fmul(v, k)
                 })
             }
@@ -3564,8 +3570,8 @@ impl<'a> WaveLowerer<'a> {
                         // u16vec2 / i16vec2 / f16vec2 -> u32 / i32 / f32 (`pack32`)
                         let (s0, s1) = if src_kind == MemElemKind::F16 {
                             (
-                                self.emit_f32x4_to_f16x4_rte(src[0]),
-                                self.emit_f32x4_to_f16x4_rte(src[1]),
+                                self.emit_f32x4_to_f16x4_preserve_nan(src[0]),
+                                self.emit_f32x4_to_f16x4_preserve_nan(src[1]),
                             )
                         } else {
                             (src[0], src[1])
@@ -3694,7 +3700,7 @@ impl<'a> WaveLowerer<'a> {
                             let dv = if src_kind == MemElemKind::F16 && dst_kind == MemElemKind::F16 {
                                 sv
                             } else if src_kind == MemElemKind::F16 {
-                                let h = self.emit_f32x4_to_f16x4_rte(sv);
+                                let h = self.emit_f32x4_to_f16x4_preserve_nan(sv);
                                 if dst_kind == MemElemKind::I16 {
                                     self.normalize_small_int_vec(h, 16, true)
                                 } else {

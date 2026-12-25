@@ -952,6 +952,17 @@ impl<'a> WaveLowerer<'a> {
     /// of `I32X4`). Zero FFI calls, zero register spills; handles subnormals, ties-to-even
     /// transitions (`0x387F_F000 -> 0x0400`, `0x477F_F000 -> 0x7C00`), `-0.0`, `±Inf`, and `NaN`.
     pub(super) fn emit_f32x4_to_f16x4_rte(&mut self, v_f32x4: Value) -> Value {
+        self.emit_f32x4_to_f16x4_rte_inner(v_f32x4, false)
+    }
+
+    /// Same as [`emit_f32x4_to_f16x4_rte`], except non-zero 10-bit NaN payloads preserve bit 9
+    /// (sNaN vs qNaN) so bit-preserving `load(f16) -> broadcast/bitcast -> store(f16)` round-trips
+    /// all 65,536 `u16` bit patterns exactly.
+    pub(super) fn emit_f32x4_to_f16x4_preserve_nan(&mut self, v_f32x4: Value) -> Value {
+        self.emit_f32x4_to_f16x4_rte_inner(v_f32x4, true)
+    }
+
+    fn emit_f32x4_to_f16x4_rte_inner(&mut self, v_f32x4: Value, preserve_snan: bool) -> Value {
         let bits = self
             .fb
             .ins()
@@ -998,12 +1009,20 @@ impl<'a> WaveLowerer<'a> {
         let rounded = self.fb.ins().iadd(rebiased, r_bias);
         let norm_h = self.fb.ins().ushr_imm_u(rounded, 13);
 
-        // Overflow -> Inf (0x7C00), NaN -> quiet NaN with payload (0x7E00 | ((abs_b >> 13) & 0x3FF)).
+        // Overflow -> Inf (0x7C00), NaN -> preserve 10-bit payload (quieting only when requested
+        // or when the high 10 payload bits are zero so NaN never degenerates into Inf).
         let h_inf = self.splat_i32(0x7C00u32 as i32);
         let h_qnan = self.splat_i32(0x7E00u32 as i32);
         let mant_m = self.splat_i32(0x03FFu32 as i32);
         let nan_payload = self.fb.ins().band(shr13, mant_m);
-        let nan_h = self.fb.ins().bor(h_qnan, nan_payload);
+        let nan_h = if preserve_snan {
+            let zero_i = self.splat_i32(0);
+            let payload_zero = self.fb.ins().icmp(IntCC::Equal, nan_payload, zero_i);
+            let nan_preserved = self.fb.ins().bor(h_inf, nan_payload);
+            self.fb.ins().bitselect(payload_zero, h_qnan, nan_preserved)
+        } else {
+            self.fb.ins().bor(h_qnan, nan_payload)
+        };
 
         let ovf_or_norm = self.fb.ins().bitselect(is_ovf, h_inf, norm_h);
         let non_sub = self.fb.ins().bitselect(is_nan, nan_h, ovf_or_norm);

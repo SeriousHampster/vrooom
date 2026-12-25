@@ -1042,6 +1042,7 @@ pub(crate) struct PipeExecInfo {
     pub(crate) stage: sys::VkShaderStageFlags,
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
+    pub(crate) subgroup_size: u32,
     pub(crate) stats: Vec<(&'static str, &'static str, u64)>,
     pub(crate) summary: String,
 }
@@ -1053,8 +1054,14 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
             stage: sys::VK_SHADER_STAGE_COMPUTE_BIT,
             name: "Compute Shader",
             description: "VROOOM Cranelift SIMD compute wave kernel",
+            subgroup_size: cs.subgroup_size,
             stats: vec![
                 ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
+                (
+                    "Subgroup Size",
+                    "Compiled compute subgroup width in invocations",
+                    cs.subgroup_size as u64,
+                ),
                 (
                     "Workgroup Shared Memory Bytes",
                     "LDS bytes allocated per workgroup",
@@ -1072,8 +1079,9 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 ),
             ],
             summary: format!(
-                "VROOOM Compute Kernel: local_size={:?}, wave_lanes={}, lds_bytes={}, spill_bytes={}, barrier={}, sample_sites={}\n",
+                "VROOOM Compute Kernel: local_size={:?}, subgroup_size={}, wave_lanes={}, lds_bytes={}, spill_bytes={}, barrier={}, sample_sites={}\n",
                 cs.local_size,
+                cs.subgroup_size,
                 wave_lanes,
                 cs.workgroup_mem_bytes,
                 cs.spill_frame_bytes,
@@ -1087,6 +1095,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
             stage: sys::VK_SHADER_STAGE_VERTEX_BIT,
             name: "Vertex Shader",
             description: "VROOOM Cranelift SIMD vertex wave kernel",
+            subgroup_size: 4,
             stats: vec![
                 ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
                 (
@@ -1114,6 +1123,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 stage: sys::VK_SHADER_STAGE_GEOMETRY_BIT,
                 name: "Geometry Shader",
                 description: "VROOOM Cranelift geometry shader kernel",
+                subgroup_size: 4,
                 stats: vec![
                     ("Max Output Vertices", "Maximum vertices emitted per invocation", gs.max_vertices as u64),
                     ("Invocations", "Number of geometry shader invocations per primitive", gs.invocations as u64),
@@ -1137,6 +1147,7 @@ pub(crate) fn collect_pipeline_executables(ps: &PipelineState, wave_lanes: u32) 
                 stage: sys::VK_SHADER_STAGE_FRAGMENT_BIT,
                 name: "Fragment Shader",
                 description: "VROOOM Cranelift SIMD fragment wave kernel",
+                subgroup_size: 4,
                 stats: vec![
                     ("SIMD Wave Lanes", "Number of lanes executed per SIMD wave", wave_lanes as u64),
                     (
@@ -1917,9 +1928,9 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES => {
                 let sc = zero_out_struct::<sys::VkPhysicalDeviceSubgroupSizeControlProperties>(node);
                 sc.minSubgroupSize = 4;
-                sc.maxSubgroupSize = 4;
+                sc.maxSubgroupSize = 64;
                 sc.maxComputeWorkgroupSubgroups = 256;
-                sc.requiredSubgroupSizeStages = subgroup_stages;
+                sc.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR => {
                 let p = zero_out_struct::<sys::VkPhysicalDeviceAccelerationStructurePropertiesKHR>(
@@ -2220,9 +2231,9 @@ impl VrooomDriver {
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES => {
                 let p13 = zero_out_struct::<sys::VkPhysicalDeviceVulkan13Properties>(node);
                 p13.minSubgroupSize = 4;
-                p13.maxSubgroupSize = 4;
+                p13.maxSubgroupSize = 64;
                 p13.maxComputeWorkgroupSubgroups = 256;
-                p13.requiredSubgroupSizeStages = subgroup_stages;
+                p13.requiredSubgroupSizeStages = sys::VK_SHADER_STAGE_COMPUTE_BIT;
                 p13.maxInlineUniformBlockSize = 256;
                 p13.maxPerStageDescriptorInlineUniformBlocks = 4;
                 p13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4;

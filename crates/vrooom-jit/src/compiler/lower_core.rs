@@ -376,6 +376,7 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) stage: CompileStage,
     pub(super) blocks_by_label: HashMap<u32, &'a SpirvBlock>,
     pub(super) local_size: [u32; 3],
+    pub(super) subgroup_size: u32,
     pub(super) derivative_group_quads: bool,
     pub(super) rounding_mode_rtz_16: bool,
     pub(super) ptr_ty: types::Type,
@@ -398,6 +399,9 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) global_id_v: [Value; 3],
     pub(super) local_idx_v: Value,
     pub(super) subgroup_id_v: Value,
+    pub(super) subgroup_local_id_v: Value,
+    pub(super) sg_scratch_write_ptr: Value,
+    pub(super) sg_scratch_read_ptr: Value,
     pub(super) workgroup_mem_ptr: Value,
     pub(super) workgroup_mem_size_u64: Value,
     pub(super) resume_phase: Value,
@@ -406,8 +410,9 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) lds_var_offsets: HashMap<u32, u32>,
     pub(super) workgroup_mem_bytes: u32,
 
-    // Cooperative OpControlBarrier coroutine state (Compute only)
+    // Cooperative OpControlBarrier / cross-strip subgroup coroutine state (Compute only)
     pub(super) has_barrier_coroutine: bool,
+    pub(super) has_cross_strip_subgroup_ops: bool,
     pub(super) total_barriers_in_func: usize,
     pub(super) spill_candidates: Vec<(Variable, types::Type, SpillPolicy)>,
     pub(super) var_def_blks: HashMap<u32, Vec<Block>>,
@@ -508,6 +513,7 @@ pub(super) struct WaveLowerer<'a> {
     #[cfg(feature = "hardened")]
     pub(super) loop_fuel_var: Variable,
     pub(super) cf_depth: u32,
+    pub(super) cf_boundary_labels: Vec<u32>,
     pub(super) region_depth: u32,
     pub(super) region_active: HashSet<u32>,
     pub(super) any_lane_killed_or_returned: bool,
@@ -566,6 +572,104 @@ pub(super) fn is_workgroup_control_barrier(spv: &SpirvModule, ops: &[u32]) -> bo
         .unwrap_or(true)
 }
 
+/// Returns `true` if `OpControlBarrier` has execution scope == `Scope::Subgroup` (3).
+pub(super) fn is_subgroup_control_barrier(spv: &SpirvModule, ops: &[u32]) -> bool {
+    ops.first()
+        .and_then(|&id| spv.const_as_u32(id))
+        .is_some_and(|s| s == 3)
+}
+
+/// Returns `true` if `OpMemoryBarrier` has memory scope <= `Scope::Subgroup` (3), so lanes
+/// across different SIMD4 strips of a wide subgroup (`G > 4`) must synchronize execution order
+/// (e.g. `subgroupMemoryBarrierShared()` ordering LDS writes between lanes of the same subgroup).
+pub(super) fn is_subgroup_memory_barrier(spv: &SpirvModule, ops: &[u32]) -> bool {
+    ops.first()
+        .and_then(|&id| spv.const_as_u32(id))
+        .map(|s| s <= 3)
+        .unwrap_or(true)
+}
+
+/// Returns `true` if `inst` requires cross-strip coordination when `subgroup_size > 4`.
+/// Quad ops, `InverseBallot`, `BallotBitExtract/BitCount/FindLSB/FindMSB`, and clustered ops
+/// with `cluster_size <= 4` remain 100% strip-local with zero coroutine overhead.
+pub(super) fn is_cross_strip_subgroup_inst(spv: &SpirvModule, inst: &SpirvInst) -> bool {
+    match inst.op {
+        Op::ControlBarrier => is_subgroup_control_barrier(spv, &inst.operands),
+        Op::MemoryBarrier => is_subgroup_memory_barrier(spv, &inst.operands),
+        Op::GroupNonUniformElect
+        | Op::GroupNonUniformAll
+        | Op::GroupNonUniformAny
+        | Op::GroupNonUniformAllEqual
+        | Op::GroupNonUniformBroadcast
+        | Op::GroupNonUniformBroadcastFirst
+        | Op::GroupNonUniformBallot
+        | Op::GroupNonUniformShuffle
+        | Op::GroupNonUniformShuffleXor
+        | Op::GroupNonUniformShuffleUp
+        | Op::GroupNonUniformShuffleDown => true,
+        Op::GroupNonUniformRotateKHR => inst
+            .operands
+            .get(5)
+            .and_then(|&cid| spv.const_as_u32(cid))
+            .map(|cs| cs > 4)
+            .unwrap_or(true),
+        Op::GroupNonUniformIAdd
+        | Op::GroupNonUniformFAdd
+        | Op::GroupNonUniformIMul
+        | Op::GroupNonUniformFMul
+        | Op::GroupNonUniformSMin
+        | Op::GroupNonUniformUMin
+        | Op::GroupNonUniformFMin
+        | Op::GroupNonUniformSMax
+        | Op::GroupNonUniformUMax
+        | Op::GroupNonUniformFMax
+        | Op::GroupNonUniformBitwiseAnd
+        | Op::GroupNonUniformBitwiseOr
+        | Op::GroupNonUniformBitwiseXor
+        | Op::GroupNonUniformLogicalAnd
+        | Op::GroupNonUniformLogicalOr
+        | Op::GroupNonUniformLogicalXor => {
+            if inst.operands.get(3) == Some(&3) {
+                inst.operands
+                    .get(5)
+                    .and_then(|&cid| spv.const_as_u32(cid))
+                    .map(|cs| cs > 4)
+                    .unwrap_or(true)
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `func` (or any transitively called helper up to depth 16) executes at least
+/// one instruction that requires cross-strip coordination when `subgroup_size > 4`.
+pub(super) fn func_has_cross_strip_subgroup_ops(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return false;
+    }
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if is_cross_strip_subgroup_inst(spv, inst) {
+                return true;
+            }
+            if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                if let Some(callee) = spv.functions.get(&inst.operands[2]) {
+                    if func_has_cross_strip_subgroup_ops(spv, callee, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Count total workgroup-scoped `OpControlBarrier` instructions statically reachable in `func`
 /// (including inlined `OpFunctionCall` callees up to depth 16).
 pub(super) fn count_barriers_in_func(spv: &SpirvModule, func: &SpirvFunction, depth: usize) -> usize {
@@ -617,6 +721,7 @@ impl<'a> WaveLowerer<'a> {
         fs_variant: FsVariant,
         fs_static: FsStaticInfo,
         local_size: [u32; 3],
+        subgroup_size: u32,
         derivative_group_quads: bool,
         rounding_mode_rtz_16: bool,
         ptr_ty: types::Type,
@@ -624,12 +729,20 @@ impl<'a> WaveLowerer<'a> {
         math: MathHelperRefs,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
+        let subgroup_size = if stage == CompileStage::Compute {
+            subgroup_size
+        } else {
+            4
+        };
         let total_barriers_in_func = if stage == CompileStage::Compute && spv.has_control_barrier {
             count_barriers_in_func(spv, func, 0)
         } else {
             0
         };
-        let has_barrier_coroutine = total_barriers_in_func > 0;
+        let has_cross_strip_subgroup_ops = stage == CompileStage::Compute
+            && subgroup_size > 4
+            && func_has_cross_strip_subgroup_ops(spv, func, 0);
+        let has_barrier_coroutine = total_barriers_in_func > 0 || has_cross_strip_subgroup_ops;
         let exec_mask_var = fb.declare_var(types::I32X4);
         let alive_mask_var = fb.declare_var(types::I32X4);
         #[cfg(feature = "hardened")]
@@ -691,6 +804,7 @@ impl<'a> WaveLowerer<'a> {
             stage,
             blocks_by_label,
             local_size,
+            subgroup_size,
             derivative_group_quads,
             rounding_mode_rtz_16,
             ptr_ty,
@@ -709,6 +823,9 @@ impl<'a> WaveLowerer<'a> {
             global_id_v: [dummy; 3],
             local_idx_v: dummy,
             subgroup_id_v: dummy,
+            subgroup_local_id_v: dummy,
+            sg_scratch_write_ptr: dummy,
+            sg_scratch_read_ptr: dummy,
             workgroup_mem_ptr: dummy,
             workgroup_mem_size_u64: dummy,
             resume_phase: dummy,
@@ -717,6 +834,7 @@ impl<'a> WaveLowerer<'a> {
             lds_var_offsets,
             workgroup_mem_bytes,
             has_barrier_coroutine,
+            has_cross_strip_subgroup_ops,
             total_barriers_in_func,
             spill_candidates,
             var_def_blks: HashMap::new(),
@@ -806,6 +924,7 @@ impl<'a> WaveLowerer<'a> {
             #[cfg(feature = "hardened")]
             loop_fuel_var,
             cf_depth: 0,
+            cf_boundary_labels: Vec::new(),
             region_depth: 0,
             region_active: HashSet::new(),
             any_lane_killed_or_returned: false,
@@ -1640,6 +1759,8 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().f64const(0.0)
         } else if vty == types::I32 {
             self.fb.ins().iconst(types::I32, 0)
+        } else if vty == types::I8 {
+            self.fb.ins().iconst(types::I8, 0)
         } else if vty == types::F32 {
             self.fb.ins().f32const(0.0)
         } else {

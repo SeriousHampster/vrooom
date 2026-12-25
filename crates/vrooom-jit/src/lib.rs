@@ -25,7 +25,8 @@ pub use vrooom_tex::{astc, bc, etc2, hist, shared_cache, texture, ycbcr};
 
 pub use compiler::{
     compile_compute_shader, compile_compute_shader_in_arena, compile_compute_shader_with_spec,
-    compile_compute_shader_with_spec_and_remap, compile_fragment_shader,
+    compile_compute_shader_with_spec_and_remap, compile_compute_shader_with_subgroup_size,
+    compile_fragment_shader,
     compile_fragment_shader_in_arena, compile_fragment_shader_with_spec,
     compile_fragment_shader_with_spec_and_remap, compile_geometry_shader,
     compile_geometry_shader_in_arena, compile_geometry_shader_with_spec,
@@ -36,22 +37,21 @@ pub use compiler::{
     XfbOutputEntry, XfbSource,
 };
 pub use jit_arena::{
-    cached_native_isa, hash_shader_content, sha256_tagged, JitArenaPool, JitArenaStats,
-    JitCodeLease, Sha256,
+    cached_native_isa, hash_shader_content, hash_shader_content_with_subgroup_size, sha256_tagged,
+    JitArenaPool, JitArenaStats, JitCodeLease, Sha256,
 };
 pub use runtime::{
     register_as_range, register_device_memory_range, unregister_as_range,
     unregister_device_memory_range, validate_as_ptr, validate_device_addr_range,
     ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
     DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
-    FragmentWaveFn,
-    GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex, TexWaveRequest, TexelReadFn,
-    TexelWriteFn, VertexWaveContext, VertexWaveFn, WaveSampleFn, WaveWidth, FS_FLAG_SKIP_DEPTH,
-    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
-    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
-    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
-    Z_QUAD_XY_LUT,
+    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, GsOutVertex,
+    SubgroupScratch, TexWaveRequest, TexelReadFn, TexelWriteFn, VertexWaveContext, VertexWaveFn,
+    WaveSampleFn, WaveWidth, FS_FLAG_SKIP_DEPTH, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR,
+    IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
+    IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, SG_PHASE_BIT, VIEW_TYPE_BUFFER,
+    Z_QUAD_F32_LUT, Z_QUAD_XY_LUT,
 };
 pub use sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache, SpecializedSampleFn,

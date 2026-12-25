@@ -2102,17 +2102,18 @@ impl CpTokenSink<'_> {
         let num_workers = self.shared.arena.num_workers();
 
         // Tier 0 wave fan-out: when there are fewer workgroups than worker cores AND the shader
-        // uses neither `OpControlBarrier` nor Workgroup LDS, fan out individual waves across CUs.
-        let use_tier0_wave_fanout = !shader.has_control_barrier
+        // uses neither coroutines (`OpControlBarrier` / cross-strip subgroups) nor Workgroup LDS,
+        // fan out individual waves across CUs.
+        let use_tier0_wave_fanout = !shader.needs_coroutine()
             && shader.workgroup_mem_bytes == 0
             && total_wgs < (num_workers as u64)
             && wg_invocations > wave_width;
 
         if !use_tier0_wave_fanout {
-            // Fast path for tiny single-workgroup, single-wave, barrier-free dispatches: run
+            // Fast path for tiny single-workgroup, single-wave, coroutine-free dispatches: run
             // directly on CP's dedicated CU to avoid queue atomics, worker wakeups, and
             // barrier round-trip latency on 1-WG dispatches (e.g. small reductions / scales).
-            if total_wgs == 1 && wg_invocations <= wave_width && !shader.has_control_barrier {
+            if total_wgs == 1 && wg_invocations <= wave_width && !shader.needs_coroutine() {
                 self.shared
                     .arena
                     .execute_cu_workgroups(self.shared.arena.cp_cu_id(), state_slot);

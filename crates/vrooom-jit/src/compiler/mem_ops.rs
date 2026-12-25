@@ -739,14 +739,20 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.ins().splat(types::I32X4, self.local_sz[2]),
                     ],
                     BuiltIn::LocalInvocationIndex => vec![self.local_idx_v],
-                    BuiltIn::SubgroupSize | BuiltIn::SubgroupMaxSize => vec![self.splat_i32(4)],
+                    BuiltIn::SubgroupSize | BuiltIn::SubgroupMaxSize => {
+                        vec![self.splat_i32(self.subgroup_size as i32)]
+                    }
                     BuiltIn::SubgroupLocalInvocationId => {
-                        let mut v = self.splat_i32(0);
-                        for lane in 0..4u8 {
-                            let c = self.fb.ins().iconst(types::I32, lane as i64);
-                            v = self.fb.ins().insertlane(v, c, lane);
+                        if self.stage == CompileStage::Compute && self.subgroup_size > 4 {
+                            vec![self.subgroup_local_id_v]
+                        } else {
+                            let mut v = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let c = self.fb.ins().iconst(types::I32, lane as i64);
+                                v = self.fb.ins().insertlane(v, c, lane);
+                            }
+                            vec![v]
                         }
-                        vec![v]
                     }
                     BuiltIn::SubgroupId => {
                         if self.stage == CompileStage::Compute {
@@ -768,7 +774,8 @@ impl<'a> WaveLowerer<'a> {
                                 .saturating_mul(self.local_size[1])
                                 .saturating_mul(self.local_size[2])
                                 .max(1);
-                            vec![self.splat_i32(((wg_inv + 3) / 4) as i32)]
+                            let sg = self.subgroup_size.max(4);
+                            vec![self.splat_i32(wg_inv.div_ceil(sg) as i32)]
                         } else {
                             vec![self.splat_i32(1)]
                         }
@@ -778,20 +785,68 @@ impl<'a> WaveLowerer<'a> {
                     | BuiltIn::SubgroupLeMask
                     | BuiltIn::SubgroupGtMask
                     | BuiltIn::SubgroupGeMask => {
-                        let bits: [i32; 4] = match builtin {
-                            BuiltIn::SubgroupEqMask => [1, 2, 4, 8],
-                            BuiltIn::SubgroupLtMask => [0, 1, 3, 7],
-                            BuiltIn::SubgroupLeMask => [1, 3, 7, 15],
-                            BuiltIn::SubgroupGtMask => [14, 12, 8, 0],
-                            _ => [15, 14, 12, 8],
-                        };
-                        let mut v0 = self.splat_i32(0);
-                        for lane in 0..4u8 {
-                            let c = self.fb.ins().iconst(types::I32, bits[lane as usize] as i64);
-                            v0 = self.fb.ins().insertlane(v0, c, lane);
+                        if self.stage != CompileStage::Compute || self.subgroup_size <= 4 {
+                            let bits: [i32; 4] = match builtin {
+                                BuiltIn::SubgroupEqMask => [1, 2, 4, 8],
+                                BuiltIn::SubgroupLtMask => [0, 1, 3, 7],
+                                BuiltIn::SubgroupLeMask => [1, 3, 7, 15],
+                                BuiltIn::SubgroupGtMask => [14, 12, 8, 0],
+                                _ => [15, 14, 12, 8],
+                            };
+                            let mut v0 = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let c = self.fb.ins().iconst(types::I32, bits[lane as usize] as i64);
+                                v0 = self.fb.ins().insertlane(v0, c, lane);
+                            }
+                            let z = self.splat_i32(0);
+                            vec![v0, z, z, z]
+                        } else {
+                            let g_mask: u64 = if self.subgroup_size >= 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << self.subgroup_size) - 1
+                            };
+                            let one64 = self.fb.ins().iconst(types::I64, 1);
+                            let all64 = self.fb.ins().iconst(types::I64, -1);
+                            let c63 = self.fb.ins().iconst(types::I64, 63);
+                            let gm_v = self.fb.ins().iconst(types::I64, g_mask as i64);
+                            let mut lo_v = self.splat_i32(0);
+                            let mut hi_v = self.splat_i32(0);
+                            for lane in 0..4u8 {
+                                let lid32 = self.fb.ins().extractlane(self.subgroup_local_id_v, lane);
+                                let lid64 = self.fb.ins().uextend(types::I64, lid32);
+                                let m64 = match builtin {
+                                    BuiltIn::SubgroupEqMask => self.fb.ins().ishl(one64, lid64),
+                                    BuiltIn::SubgroupLtMask => {
+                                        let sh = self.fb.ins().ishl(one64, lid64);
+                                        self.fb.ins().iadd_imm_u(sh, -1)
+                                    }
+                                    BuiltIn::SubgroupLeMask => {
+                                        let rsh = self.fb.ins().isub(c63, lid64);
+                                        self.fb.ins().ushr(all64, rsh)
+                                    }
+                                    BuiltIn::SubgroupGtMask => {
+                                        let rsh = self.fb.ins().isub(c63, lid64);
+                                        let le = self.fb.ins().ushr(all64, rsh);
+                                        let gt = self.fb.ins().bnot(le);
+                                        self.fb.ins().band(gt, gm_v)
+                                    }
+                                    _ => {
+                                        let sh = self.fb.ins().ishl(one64, lid64);
+                                        let lt = self.fb.ins().iadd_imm_u(sh, -1);
+                                        let ge = self.fb.ins().bnot(lt);
+                                        self.fb.ins().band(ge, gm_v)
+                                    }
+                                };
+                                let lo32 = self.fb.ins().ireduce(types::I32, m64);
+                                let hi64 = self.fb.ins().ushr_imm_u(m64, 32);
+                                let hi32 = self.fb.ins().ireduce(types::I32, hi64);
+                                lo_v = self.fb.ins().insertlane(lo_v, lo32, lane);
+                                hi_v = self.fb.ins().insertlane(hi_v, hi32, lane);
+                            }
+                            let z = self.splat_i32(0);
+                            vec![lo_v, hi_v, z, z]
                         }
-                        let z = self.splat_i32(0);
-                        vec![v0, z, z, z]
                     }
                     BuiltIn::VertexIndex => vec![self.vs_vertex_idx_v],
                     BuiltIn::InstanceIndex => vec![self.vs_instance_v],

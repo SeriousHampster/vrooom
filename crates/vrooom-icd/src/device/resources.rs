@@ -463,13 +463,14 @@ unsafe impl Send for BufferState {}
 unsafe impl Sync for BufferState {}
 
 pub type ShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>);
+pub type ComputeShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>, u32);
 
 pub struct ShaderModuleState {
     pub words: Vec<u32>,
     pub vs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledVertexShader>>>,
     pub gs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledGeometryShader>>>,
     pub fs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledFragmentShader>>>,
-    pub cs_cache: Mutex<HashMap<ShaderCacheKey, Arc<CompiledComputeShader>>>,
+    pub cs_cache: Mutex<HashMap<ComputeShaderCacheKey, Arc<CompiledComputeShader>>>,
 }
 
 impl ShaderModuleState {

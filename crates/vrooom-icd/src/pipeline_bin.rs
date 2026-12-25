@@ -27,11 +27,11 @@ use crate::graphics::{
 /// Global key encoding target architecture and serialization format version so cached
 /// binaries never silently mismatch across ISA/ABI/format upgrades.
 pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64") {
-    *b"VROOOM-PIPEBIN-AARCH64-CL136-V03"
+    *b"VROOOM-PIPEBIN-AARCH64-CL136-V04"
 } else {
-    *b"VROOOM-PIPEBIN-X86_64--CL136-V03"
+    *b"VROOOM-PIPEBIN-X86_64--CL136-V04"
 };
-const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC2";
+const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC3";
 const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG3";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
@@ -232,9 +232,11 @@ pub fn serialize_compute_binary(
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
 ) -> Vec<u8> {
     let mut w = BinWriter::new(MAGIC_COMPUTE);
     w.str(entry_name);
+    w.u32(subgroup_size);
     w.u32(words.len() as u32);
     for &wd in words {
         w.u32(wd);
@@ -255,9 +257,13 @@ pub fn serialize_compute_binary(
 
 pub fn deserialize_compute_binary(
     data: &[u8],
-) -> Option<(Vec<u32>, String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>)> {
+) -> Option<(Vec<u32>, String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>, u32)> {
     let mut r = BinReader::new(data, MAGIC_COMPUTE)?;
     let entry_name = r.str()?;
+    let subgroup_size = r.u32()?;
+    if !matches!(subgroup_size, 4 | 8 | 16 | 32 | 64) {
+        return None;
+    }
     let nw = r.u32()? as usize;
     if nw.checked_mul(4).is_none_or(|b| b > r.remaining()) {
         return None;
@@ -283,7 +289,7 @@ pub fn deserialize_compute_binary(
         remap.push((r.u32()?, r.u32()?, r.u32()?));
     }
     r.finish()?;
-    Some((words, entry_name, spec, remap))
+    Some((words, entry_name, spec, remap, subgroup_size))
 }
 
 pub fn serialize_graphics_binary(part: &GraphicsPipelineLibraryPart) -> Vec<u8> {

@@ -29,9 +29,11 @@ pub(crate) fn hash_compute_pipeline_key(
     entry_name: &str,
     spec_key: &[(u32, u64)],
     binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
 ) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_update(&mut h, b"COMP");
+    fnv1a_update(&mut h, &subgroup_size.to_le_bytes());
     for &w in words {
         fnv1a_update(&mut h, &w.to_le_bytes());
     }
@@ -46,6 +48,42 @@ pub(crate) fn hash_compute_pipeline_key(
         fnv1a_update(&mut h, &d.to_le_bytes());
     }
     h
+}
+
+/// Resolve the compute subgroup size (`4 | 8 | 16 | 32 | 64`) from
+/// `VkPipelineShaderStageCreateInfo` (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`
+/// and `ALLOW_VARYING_SUBGROUP_SIZE_BIT`). Returns `None` if an unsupported required size is
+/// requested.
+pub(crate) unsafe fn extract_compute_subgroup_size(
+    stage: &sys::VkPipelineShaderStageCreateInfo,
+) -> Option<u32> {
+    let mut req: Option<u32> = None;
+    walk_pnext(stage.pNext, |node| {
+        if (*node).sType == sys::VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+        {
+            let r = &*(node as *const sys::VkPipelineShaderStageRequiredSubgroupSizeCreateInfo);
+            req = Some(r.requiredSubgroupSize);
+        }
+    });
+    if let Some(sz) = req {
+        return matches!(sz, 4 | 8 | 16 | 32 | 64).then_some(sz);
+    }
+    if (stage.flags & sys::VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) != 0 {
+        // Optional env override for benchmarking varying-subgroup pipelines; default 4 keeps
+        // zero-overhead native SIMD4 execution and satisfies REQUIRE_FULL_SUBGROUPS_BIT for all
+        // multiples of minSubgroupSize (4).
+        if (stage.flags & sys::VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT) == 0 {
+            if let Ok(v) = std::env::var("VROOOM_VARYING_SUBGROUP_SIZE") {
+                if let Ok(sz) = v.trim().parse::<u32>() {
+                    if matches!(sz, 4 | 8 | 16 | 32 | 64) {
+                        return Some(sz);
+                    }
+                }
+            }
+        }
+        return Some(4);
+    }
+    Some(4)
 }
 
 /// Extract SPIR-V words for a pipeline shader stage, supporting both an explicit
@@ -665,11 +703,13 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
                         .map(|pl| pl.binding_remap.clone())
                         .unwrap_or_default()
                 };
+                let subgroup_size = extract_compute_subgroup_size(&ci.stage).unwrap_or(4);
                 let data = pipeline_bin::serialize_compute_binary(
                     &words,
                     entry_name,
                     &spec_key,
                     &binding_remap,
+                    subgroup_size,
                 );
                 key_out = Some(pipeline_bin::hash_256(b"CMP", &data));
             }
@@ -1061,58 +1101,76 @@ impl VrooomDriver {
                 }
             });
 
-            let (sm_h_opt, words, entry_name, spec_key, spec_overrides, binding_remap, from_binary) =
-                if !bin_handles.is_empty() {
-                    let bh = bin_handles[0];
-                    let data = {
-                        let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
-                        bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
-                    };
-                    let Some(bytes) = data else {
-                        return sys::VK_ERROR_INITIALIZATION_FAILED;
-                    };
-                    let Some((w, en, sk, remap)) = pipeline_bin::deserialize_compute_binary(&bytes)
-                    else {
-                        return sys::VK_ERROR_INITIALIZATION_FAILED;
-                    };
-                    let smap: HashMap<u32, u64> = sk.iter().copied().collect();
-                    (None, w, en, sk, smap, remap, true)
-                } else {
-                    let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, &ci.stage) else {
-                        return sys::VK_ERROR_INITIALIZATION_FAILED;
-                    };
-                    let entry_name = if ci.stage.pName.is_null() {
-                        "main".to_string()
-                    } else {
-                        CStr::from_ptr(ci.stage.pName)
-                            .to_str()
-                            .unwrap_or("main")
-                            .to_string()
-                    };
-                    let spec_overrides = extract_spec_overrides(ci.stage.pSpecializationInfo);
-                    let mut spec_key: Vec<(u32, u64)> =
-                        spec_overrides.iter().map(|(&k, &v)| (k, v)).collect();
-                    spec_key.sort_unstable_by_key(|&(k, _)| k);
-                    let binding_remap: Vec<(u32, u32, u32)> = {
-                        let pl_h = GenHandle::from_raw_handle(ci.layout);
-                        let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                        pls.get(pl_h.slot(), pl_h.generation())
-                            .map(|pl| pl.binding_remap.clone())
-                            .unwrap_or_default()
-                    };
-                    (
-                        sm_h_opt,
-                        words,
-                        entry_name,
-                        spec_key,
-                        spec_overrides,
-                        binding_remap,
-                        false,
-                    )
+            let (
+                sm_h_opt,
+                words,
+                entry_name,
+                spec_key,
+                spec_overrides,
+                binding_remap,
+                subgroup_size,
+                from_binary,
+            ) = if !bin_handles.is_empty() {
+                let bh = bin_handles[0];
+                let data = {
+                    let bins = dev.pools.pipeline_binaries.lock().unpoisoned();
+                    bins.get(bh.slot(), bh.generation()).map(|b| b.data.clone())
                 };
+                let Some(bytes) = data else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
+                let Some((w, en, sk, remap, sg_sz)) =
+                    pipeline_bin::deserialize_compute_binary(&bytes)
+                else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
+                let smap: HashMap<u32, u64> = sk.iter().copied().collect();
+                (None, w, en, sk, smap, remap, sg_sz, true)
+            } else {
+                let Some(sg_sz) = extract_compute_subgroup_size(&ci.stage) else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
+                let Some((sm_h_opt, words)) = extract_stage_spirv_words(dev, &ci.stage) else {
+                    return sys::VK_ERROR_INITIALIZATION_FAILED;
+                };
+                let entry_name = if ci.stage.pName.is_null() {
+                    "main".to_string()
+                } else {
+                    CStr::from_ptr(ci.stage.pName)
+                        .to_str()
+                        .unwrap_or("main")
+                        .to_string()
+                };
+                let spec_overrides = extract_spec_overrides(ci.stage.pSpecializationInfo);
+                let mut spec_key: Vec<(u32, u64)> =
+                    spec_overrides.iter().map(|(&k, &v)| (k, v)).collect();
+                spec_key.sort_unstable_by_key(|&(k, _)| k);
+                let binding_remap: Vec<(u32, u32, u32)> = {
+                    let pl_h = GenHandle::from_raw_handle(ci.layout);
+                    let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+                    pls.get(pl_h.slot(), pl_h.generation())
+                        .map(|pl| pl.binding_remap.clone())
+                        .unwrap_or_default()
+                };
+                (
+                    sm_h_opt,
+                    words,
+                    entry_name,
+                    spec_key,
+                    spec_overrides,
+                    binding_remap,
+                    sg_sz,
+                    false,
+                )
+            };
 
-            let pipe_hash =
-                hash_compute_pipeline_key(&words, &entry_name, &spec_key, &binding_remap);
+            let pipe_hash = hash_compute_pipeline_key(
+                &words,
+                &entry_name,
+                &spec_key,
+                &binding_remap,
+                subgroup_size,
+            );
             let cache_arc = if !pipeline_cache.is_null() {
                 let ch = GenHandle::from_raw_handle(pipeline_cache);
                 if ch.matches_kind(HandleKind::PipelineCache) {
@@ -1146,7 +1204,12 @@ impl VrooomDriver {
                 }
                 continue;
             }
-            let cache_key = (entry_name.clone(), spec_key.clone(), binding_remap.clone());
+            let cache_key = (
+                entry_name.clone(),
+                spec_key.clone(),
+                binding_remap.clone(),
+                subgroup_size,
+            );
             let cached_cs = sm_h_opt.and_then(|sm_h| {
                 let sms = dev.pools.shader_modules.lock().unpoisoned();
                 sms.get(sm_h.slot(), sm_h.generation())
@@ -1161,6 +1224,7 @@ impl VrooomDriver {
                     &entry_name,
                     &spec_overrides,
                     &binding_remap,
+                    subgroup_size,
                 ) {
                     Ok(arc) => {
                         if let Some(sm_h) = sm_h_opt {
@@ -1191,6 +1255,7 @@ impl VrooomDriver {
                     &entry_name,
                     &spec_key,
                     &binding_remap,
+                    subgroup_size,
                 );
                 let key = pipeline_bin::hash_256(b"CMP", &data);
                 if !dev.disable_pipeline_binary_internal_cache {
@@ -1922,7 +1987,7 @@ impl VrooomDriver {
             dst.stages = execs[i].stage;
             write_vk_string(&mut dst.name, execs[i].name);
             write_vk_string(&mut dst.description, execs[i].description);
-            dst.subgroupSize = 4;
+            dst.subgroupSize = execs[i].subgroup_size;
         }
         *p_executable_count = n as u32;
         if cap < execs.len() {

@@ -58,6 +58,39 @@ pub static Z_QUAD_F32_LUT: AlignedZQuadF32Lut = {
 /// may skip per-quad `frag_z` interpolation and `out_depth` stores when unused.
 pub const FS_FLAG_SKIP_DEPTH: u32 = 1 << 0;
 
+/// Bit 30 of a compute wave return phase ID: distinguishes a subgroup-local sync phase
+/// (`G > 4` cross-strip subgroup op / subgroup barrier / divergent-branch sync) from a
+/// workgroup-wide `OpControlBarrier` phase (bit 30 == 0). Fits cleanly in positive `i32`.
+pub const SG_PHASE_BIT: u32 = 1u32 << 30;
+
+/// Per-CU L1-resident scratchpad for cross-strip compute subgroup ops (`G ∈ {8, 16, 32, 64}`).
+/// Only one subgroup (`<= 64` lanes, `<= 16` SIMD4 strips) steps through a subgroup phase at a
+/// time, so 3.25 KiB stays permanently L1-hot with zero inter-subgroup interference.
+#[repr(C, align(64))]
+pub struct SubgroupScratch {
+    /// Per-strip shifted 4-bit active lane mask: strip `s` writes `(active_4bits as u64) << (s*4)`.
+    pub strip_active: [u64; 16],
+    /// Per-strip shifted 4-bit predicate mask (for Ballot/All/Any) or branch-any flag bitmask.
+    pub strip_pred: [u64; 16],
+    /// 32-bit lane/strip payloads (`comp ∈ 0..4`, `lane_or_strip ∈ 0..64`, 16-byte aligned per strip).
+    pub data32: [[u32; 64]; 4],
+    /// 64-bit lane/strip payloads (`comp ∈ 0..4`, `lane_or_strip ∈ 0..64`).
+    pub data64: [[u64; 64]; 4],
+}
+
+impl SubgroupScratch {
+    pub fn new_zeroed_box() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Self;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
+        }
+    }
+}
+
 /// Context struct passed to JIT-compiled Compute Shader waves (`W = 4 | 16 | 64`).
 #[repr(C, align(64))]
 pub struct ComputeWaveContext {
@@ -80,6 +113,9 @@ pub struct ComputeWaveContext {
     pub spill_stride: u32,
     /// Per-wave coroutine spill buffer on this CU for live SSA/locals across `OpControlBarrier`.
     pub spill_ptr: *mut u8,
+    /// Per-CU L1 scratchpads (ping-pong write/read pair) for cross-strip subgroup ops (`G > 4`).
+    pub sg_scratch_write: *mut SubgroupScratch,
+    pub sg_scratch_read: *const SubgroupScratch,
 }
 
 /// Context struct passed to JIT-compiled Vertex Shader waves (`W = 4 | 16 | 64`).

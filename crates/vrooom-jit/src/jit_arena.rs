@@ -253,9 +253,28 @@ pub fn hash_shader_content(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> [u8; 32] {
+    hash_shader_content_with_subgroup_size(
+        stage_tag,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        4,
+    )
+}
+
+pub fn hash_shader_content_with_subgroup_size(
+    stage_tag: u8,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+) -> [u8; 32] {
     let mut h = Sha256::new();
-    h.update(b"VROOOM-SHADER-SHA256-V1");
+    h.update(b"VROOOM-SHADER-SHA256-V2");
     h.update_u8(stage_tag);
+    h.update_u32(subgroup_size);
     h.update_u8(u8::from(cfg!(feature = "workload-hist")));
     h.update_u8(u8::from(verify_ir_enabled()));
     h.update_u8(u8::from(fast_f16_enabled()));

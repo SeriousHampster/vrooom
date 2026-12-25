@@ -128,6 +128,8 @@ use super::*;
                     workgroup_mem_size: 0,
                     spill_stride: 0,
                     spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
                 };
                 unsafe { (compiled.entry_fn)(&mut ctx) };
                 base += wave_w;
@@ -698,6 +700,8 @@ use super::*;
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
 
@@ -862,6 +866,8 @@ use super::*;
                         spill_ptr: unsafe {
                             spill.as_mut_ptr().add(strip_base * cs.spill_frame_bytes)
                         },
+                        sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
                     };
                     let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
                     if yielded != 0 {
@@ -977,6 +983,8 @@ use super::*;
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
 
@@ -1062,6 +1070,8 @@ use super::*;
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
 
@@ -1391,6 +1401,8 @@ use super::*;
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(out_vals, [10.0, 20.0, 30.0, 40.0, 99.0, 100.0, 101.0, 102.0]);
@@ -1490,6 +1502,8 @@ use super::*;
                 workgroup_mem_size: 0,
                 spill_stride: 0,
                 spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
             };
             unsafe { (cs_f16.entry_fn)(&mut ctx) };
         }
@@ -1571,6 +1585,8 @@ use super::*;
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs_ret.entry_fn)(&mut ctx2) };
         assert_eq!(
@@ -1649,6 +1665,8 @@ use super::*;
                 workgroup_mem_size: 0,
                 spill_stride: 0,
                 spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
             };
             unsafe { (cs_q16.entry_fn)(&mut ctx3) };
         }
@@ -1867,6 +1885,8 @@ use super::*;
                 workgroup_mem_size: lds.len() as u32,
                 spill_stride: cs.spill_frame_bytes as u32,
                 spill_ptr: spill.as_mut_ptr(),
+                sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
             };
             let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
             if yielded == 0 {
@@ -1970,6 +1990,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(yielded, 0);
@@ -2093,6 +2115,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(yielded, 0);
@@ -2238,6 +2262,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(yielded, 0);
@@ -2719,6 +2745,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
 
@@ -2856,6 +2884,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
 
@@ -2978,6 +3008,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs.entry_fn)(&mut ctx) };
         assert_eq!(h_out, h_in, "f16 sNaN payloads must round-trip bit-exact");
@@ -3095,6 +3127,8 @@ void main() {
             workgroup_mem_size: 0,
             spill_stride: 0,
             spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
         };
         unsafe { (cs_sat.entry_fn)(&mut ctx2) };
         for i in 0..4usize {
@@ -3109,5 +3143,420 @@ void main() {
             assert_eq!(sat_out[i * 3 + 0], exp_s, "SDotAccSat lane {i}");
             assert_eq!(sat_out[i * 3 + 1], exp_u, "UDotAccSat lane {i}");
             assert_eq!(sat_out[i * 3 + 2], exp_su, "SUDotAccSat lane {i}");
+        }
+    }
+
+    #[test]
+    fn variable_subgroup_sizes_4_8_16_32_64_and_divergent_cf() {
+        use crate::runtime::{SubgroupScratch, SG_PHASE_BIT};
+
+        let glsl = r#"
+            #version 450
+            #extension GL_KHR_shader_subgroup_basic : require
+            #extension GL_KHR_shader_subgroup_vote : require
+            #extension GL_KHR_shader_subgroup_arithmetic : require
+            #extension GL_KHR_shader_subgroup_ballot : require
+            #extension GL_KHR_shader_subgroup_shuffle : require
+            #extension GL_KHR_shader_subgroup_shuffle_relative : require
+            #extension GL_KHR_shader_subgroup_clustered : require
+            #extension GL_KHR_shader_subgroup_quad : require
+            layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+            layout(set = 0, binding = 0) buffer OutBuf { uint out_data[]; };
+            shared uint sg_sums[32];
+
+            void main() {
+                uint tid = gl_LocalInvocationIndex;
+                uint sg_sz = gl_SubgroupSize;
+                uint sg_id = gl_SubgroupID;
+                uint lid   = gl_SubgroupInvocationID;
+                uint n_sg  = gl_NumSubgroups;
+
+                // 1. Reductions, scans, clustered reduce, broadcast, shuffle, ballot, vote
+                uint sum_v  = subgroupAdd(lid + 1u);
+                uint inc_v  = subgroupInclusiveAdd(1u);
+                uint exc_v  = subgroupExclusiveAdd(lid);
+                uint bcast  = subgroupBroadcast(tid + 100u, sg_sz - 1u);
+                uint shuf_x = subgroupShuffleXor(lid, sg_sz - 1u);
+                uint shuf_u = subgroupShuffleUp(lid + 10u, 1u);
+                uint shuf_d = subgroupShuffleDown(lid + 10u, 1u);
+                uvec4 bal   = subgroupBallot((lid & 1u) == 0u);
+                uint bcnt   = subgroupBallotBitCount(bal);
+                uint binc   = subgroupBallotInclusiveBitCount(bal);
+                uint bexc   = subgroupBallotExclusiveBitCount(bal);
+                uint flsb   = subgroupBallotFindLSB(bal);
+                uint fmsb   = subgroupBallotFindMSB(bal);
+                uint invb   = subgroupInverseBallot(bal) ? 1u : 0u;
+                uint all_ok = subgroupAll(lid < sg_sz) ? 1u : 0u;
+                uint any_ok = subgroupAny(lid == sg_sz - 1u) ? 1u : 0u;
+                uint aeq_ok = subgroupAllEqual(sg_id) ? 1u : 0u;
+                uint aeq_no = subgroupAllEqual(lid) ? 1u : 0u;
+                uint elec   = subgroupElect() ? 1u : 0u;
+                uint qswap  = subgroupQuadSwapHorizontal(lid);
+                uint c4     = subgroupClusteredAdd(1u, 4u);
+                uint c8     = (sg_sz >= 8u) ? subgroupClusteredAdd(1u, 8u) : c4;
+
+                // 2. Divergent if/else crossing SIMD4 strip boundary (lanes 0..3 vs 4..G-1)
+                uint div_if = 0u;
+                if (lid < 4u) {
+                    div_if = subgroupAdd(10u);
+                } else {
+                    div_if = subgroupAdd(3u);
+                }
+
+                // 3. Divergent loop crossing SIMD4 strip boundary (lanes 0..3 run 5 iters, 4..G-1 run 2 iters)
+                uint div_loop = 0u;
+                uint iters = (lid < 4u) ? 5u : 2u;
+                for (uint i = 0u; i < iters; i++) {
+                    div_loop += subgroupAdd(1u);
+                }
+
+                // 4. Mix subgroup ops + workgroup barrier via LDS
+                if (subgroupElect()) {
+                    sg_sums[sg_id] = sum_v;
+                }
+                barrier();
+                uint wg_total = 0u;
+                for (uint s = 0u; s < n_sg; s++) {
+                    wg_total += sg_sums[s];
+                }
+                uint post_bar_bcast = subgroupBroadcastFirst(wg_total + sg_id);
+
+                // 5. Subgroup mask builtins (lo + hi words for G=64)
+                uint eq_ok = ((gl_SubgroupEqMask.x | gl_SubgroupEqMask.y) != 0u) ? 1u : 0u;
+                uint gt_cnt = bitCount(gl_SubgroupGtMask.x) + bitCount(gl_SubgroupGtMask.y);
+                uint lt_cnt = bitCount(gl_SubgroupLtMask.x) + bitCount(gl_SubgroupLtMask.y);
+
+                uint base = tid * 28u;
+                out_data[base + 0u]  = sg_sz;
+                out_data[base + 1u]  = sg_id;
+                out_data[base + 2u]  = lid;
+                out_data[base + 3u]  = n_sg;
+                out_data[base + 4u]  = sum_v;
+                out_data[base + 5u]  = inc_v;
+                out_data[base + 6u]  = exc_v;
+                out_data[base + 7u]  = bcast;
+                out_data[base + 8u]  = shuf_x;
+                out_data[base + 9u]  = shuf_u;
+                out_data[base + 10u] = shuf_d;
+                out_data[base + 11u] = bcnt;
+                out_data[base + 12u] = binc;
+                out_data[base + 13u] = bexc;
+                out_data[base + 14u] = flsb;
+                out_data[base + 15u] = fmsb;
+                out_data[base + 16u] = invb;
+                out_data[base + 17u] = all_ok | (any_ok << 1) | (aeq_ok << 2) | (aeq_no << 3) | (elec << 4);
+                out_data[base + 18u] = qswap;
+                out_data[base + 19u] = c4;
+                out_data[base + 20u] = c8;
+                out_data[base + 21u] = div_if;
+                out_data[base + 22u] = div_loop;
+                out_data[base + 23u] = post_bar_bcast;
+                out_data[base + 24u] = eq_ok;
+                out_data[base + 25u] = gt_cnt;
+                out_data[base + 26u] = lt_cnt;
+                out_data[base + 27u] = bal.x ^ bal.y;
+            }
+        "#;
+        let spv = compile_glsl("comp", glsl);
+
+        for &sg_size in &[4u32, 8, 16, 32, 64] {
+            let cs = compile_compute_shader_with_subgroup_size(
+                &spv,
+                "main",
+                &HashMap::new(),
+                &[],
+                sg_size,
+            )
+            .unwrap_or_else(|e| panic!("compile subgroup_size={sg_size} failed: {e:?}"));
+            assert_eq!(cs.subgroup_size, sg_size);
+            assert_eq!(cs.has_cross_strip_subgroup_ops, sg_size > 4);
+            assert!(cs.has_control_barrier);
+
+            let wg_inv = 64u32;
+            let mut out = vec![0u32; (wg_inv * 28) as usize];
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.buffers[0][0] = DescriptorBufferBinding {
+                ptr: out.as_mut_ptr() as *mut u8,
+                size: (out.len() * 4) as u64,
+            };
+            let mut lds = vec![0u8; 4096];
+            let mut spill = vec![0u8; 16 * cs.spill_frame_bytes.max(16)];
+            let mut sg_scratch = [
+                SubgroupScratch::new_zeroed_box(),
+                SubgroupScratch::new_zeroed_box(),
+            ];
+            let sg_ptrs = [
+                sg_scratch[0].as_mut() as *mut SubgroupScratch,
+                sg_scratch[1].as_mut() as *mut SubgroupScratch,
+            ];
+
+            // Run the exact same per-subgroup + workgroup barrier stepper as compute_rt.rs!
+            let num_sgs = (wg_inv / sg_size) as usize;
+            let mut sg_phases = [0u32; 16];
+            loop {
+                let mut any_wg = 0u32;
+                for sg in 0..num_sgs {
+                    let sg_base = (sg as u32) * sg_size;
+                    let exec_mask = if sg_size == 64 { u64::MAX } else { (1u64 << sg_size) - 1 };
+                    let mut sg_buf = 0usize;
+                    loop {
+                        let mut ctx = ComputeWaveContext {
+                            wave_width: sg_size,
+                            local_linear_base: sg_base,
+                            exec_mask,
+                            workgroup_id: [0, 0, 0],
+                            _pad0: 0,
+                            num_workgroups: [1, 1, 1],
+                            _pad1: 0,
+                            local_size: cs.local_size,
+                            _pad2: 0,
+                            descriptors: &*desc,
+                            push_constants: core::ptr::null(),
+                            push_constants_size: 0,
+                            resume_phase: sg_phases[sg],
+                            workgroup_mem: lds.as_mut_ptr(),
+                            workgroup_mem_size: lds.len() as u32,
+                            spill_stride: cs.spill_frame_bytes as u32,
+                            spill_ptr: unsafe {
+                                spill.as_mut_ptr().add(((sg_base / 4) as usize) * cs.spill_frame_bytes)
+                            },
+                            sg_scratch_write: sg_ptrs[sg_buf],
+                            sg_scratch_read: sg_ptrs[sg_buf ^ 1] as *const SubgroupScratch,
+                        };
+                        let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+                        sg_phases[sg] = yielded;
+                        if (yielded & SG_PHASE_BIT) != 0 {
+                            sg_buf ^= 1;
+                            continue;
+                        }
+                        if yielded != 0 {
+                            any_wg = yielded;
+                        }
+                        break;
+                    }
+                }
+                if any_wg == 0 {
+                    break;
+                }
+            }
+
+            let exp_sum = sg_size * (sg_size + 1) / 2;
+            let exp_wg_total = exp_sum * (wg_inv / sg_size);
+            for tid in 0..wg_inv {
+                let b = (tid * 28) as usize;
+                let sg_id = tid / sg_size;
+                let lid = tid % sg_size;
+                assert_eq!(out[b + 0], sg_size, "G={sg_size} tid={tid} sg_sz");
+                assert_eq!(out[b + 1], sg_id, "G={sg_size} tid={tid} sg_id");
+                assert_eq!(out[b + 2], lid, "G={sg_size} tid={tid} lid");
+                assert_eq!(out[b + 3], wg_inv / sg_size, "G={sg_size} tid={tid} n_sg");
+                assert_eq!(out[b + 4], exp_sum, "G={sg_size} tid={tid} subgroupAdd");
+                assert_eq!(out[b + 5], lid + 1, "G={sg_size} tid={tid} inclusiveAdd");
+                assert_eq!(out[b + 6], lid * lid.saturating_sub(1) / 2, "G={sg_size} tid={tid} exclusiveAdd");
+                assert_eq!(out[b + 7], sg_id * sg_size + (sg_size - 1) + 100, "G={sg_size} tid={tid} broadcast");
+                assert_eq!(out[b + 8], lid ^ (sg_size - 1), "G={sg_size} tid={tid} shuffleXor");
+                if lid > 0 {
+                    assert_eq!(out[b + 9], lid - 1 + 10, "G={sg_size} tid={tid} shuffleUp");
+                }
+                if lid + 1 < sg_size {
+                    assert_eq!(out[b + 10], lid + 1 + 10, "G={sg_size} tid={tid} shuffleDown");
+                }
+                assert_eq!(out[b + 11], sg_size / 2, "G={sg_size} tid={tid} ballotBitCount");
+                assert_eq!(out[b + 12], (lid / 2) + 1, "G={sg_size} tid={tid} ballotIncCount");
+                assert_eq!(out[b + 13], (lid + 1) / 2, "G={sg_size} tid={tid} ballotExcCount");
+                assert_eq!(out[b + 14], 0, "G={sg_size} tid={tid} findLSB");
+                assert_eq!(out[b + 15], sg_size - 2, "G={sg_size} tid={tid} findMSB");
+                assert_eq!(out[b + 16], u32::from((lid & 1) == 0), "G={sg_size} tid={tid} inverseBallot");
+                let exp_flags = 1 | (1 << 1) | (1 << 2) | (u32::from(lid == 0) << 4);
+                assert_eq!(out[b + 17], exp_flags, "G={sg_size} tid={tid} vote/elect flags");
+                assert_eq!(out[b + 18], lid ^ 1, "G={sg_size} tid={tid} quadSwapH");
+                assert_eq!(out[b + 19], 4, "G={sg_size} tid={tid} clustered4");
+                assert_eq!(out[b + 20], if sg_size >= 8 { 8 } else { 4 }, "G={sg_size} tid={tid} clustered8");
+                let exp_div_if = if lid < 4 { 40 } else { (sg_size - 4) * 3 };
+                assert_eq!(out[b + 21], exp_div_if, "G={sg_size} tid={tid} divergent if/else");
+                let exp_div_loop = if lid < 4 {
+                    2 * sg_size + 3 * 4
+                } else {
+                    2 * sg_size
+                };
+                assert_eq!(out[b + 22], exp_div_loop, "G={sg_size} tid={tid} divergent loop");
+                assert_eq!(out[b + 23], exp_wg_total + sg_id, "G={sg_size} tid={tid} post-barrier bcastFirst");
+                assert_eq!(out[b + 24], 1, "G={sg_size} tid={tid} eqMask");
+                assert_eq!(out[b + 25], sg_size - 1 - lid, "G={sg_size} tid={tid} gtMask count");
+                assert_eq!(out[b + 26], lid, "G={sg_size} tid={tid} ltMask count");
+            }
+        }
+    }
+
+    #[test]
+    fn subgroup_16_spirv_opt_divergent_loop_and_temp_array() {
+        // Regression test: an inlined helper with early `return` inside an `if`
+        // lowers under `spirv-opt -O` to an `OpSwitch %uint_0` whose inner
+        // `OpSelectionMerge` branches straight to the enclosing switch merge block
+        // (bypassing its own merge block). `region_has_subgroup_sync` must respect
+        // enclosing structured CF boundaries so it never escapes into a later
+        // `subgroupAdd` and inserts spurious subgroup yields inside divergent loops.
+        let glsl = r#"
+        #version 450
+        #extension GL_KHR_shader_subgroup_basic : require
+        #extension GL_KHR_shader_subgroup_arithmetic : require
+        layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+        layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+        layout(constant_id = 1) const uint NUM_ROWS = 1;
+        layout(constant_id = 2) const uint NUM_COLS = 1;
+        layout(constant_id = 3) const bool ALT_PATH = false;
+        layout(set = 0, binding = 0) writeonly buffer Out { float out_buf[]; };
+        layout(push_constant) uniform PC { uint nblocks; uint stride_d; } p;
+
+        float temp[NUM_COLS][NUM_ROWS];
+
+        float helper_val(uint nrow, uint j, uint i) {
+            if (ALT_PATH) {
+                return -999.0;
+            }
+            return float(nrow + 1) * float(j + 1) + float(i * 10);
+        }
+
+        void reduce_result(inout float t[NUM_COLS][NUM_ROWS], uint first_row, uint num_rows, uint tid) {
+            for (uint j = 0; j < NUM_COLS; ++j) {
+                for (uint n = 0; n < num_rows; ++n) {
+                    t[j][n] = subgroupAdd(t[j][n]);
+                }
+            }
+            if (tid < num_rows) {
+                float val = 0.0;
+                for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                    for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                        if (jj * NUM_ROWS + nn == tid) val = t[jj][nn];
+                    }
+                }
+                out_buf[first_row + tid] = val;
+            }
+        }
+
+        void compute_outputs(uint first_row, uint num_rows) {
+            uint tid = gl_LocalInvocationID.x;
+            for (uint j = 0; j < NUM_COLS; ++j)
+                for (uint n = 0; n < NUM_ROWS; ++n)
+                    temp[j][n] = 0.0;
+            for (uint nrow = 0; nrow < num_rows; ++nrow) {
+                for (uint jcol = 0; jcol < NUM_COLS; ++jcol) {
+                    for (uint i = tid / 8; i < p.nblocks; i += gl_WorkGroupSize.x / 8) {
+                        for (uint j = tid % 8; j < 4; j += 8) {
+                            temp[jcol][nrow] += helper_val(nrow, j, i);
+                        }
+                    }
+                }
+            }
+            reduce_result(temp, first_row, num_rows, tid);
+        }
+
+        void main() {
+            uint first_row = NUM_ROWS * gl_WorkGroupID.x;
+            if (first_row + NUM_ROWS <= p.stride_d) {
+                compute_outputs(first_row, NUM_ROWS);
+            } else {
+                if (first_row >= p.stride_d) return;
+                compute_outputs(first_row, p.stride_d - first_row);
+            }
+        }
+        "#;
+        let raw_spv = compile_glsl("comp", glsl);
+        let mut variants: Vec<(&str, Vec<u32>)> = vec![("raw", raw_spv.clone())];
+        if Command::new("spirv-opt").arg("--version").output().is_ok() {
+            let tmp_in = format!("/tmp/vrooom_sg_opt_in_{}.spv", std::process::id());
+            let tmp_out = format!("/tmp/vrooom_sg_opt_out_{}.spv", std::process::id());
+            let bytes_in: Vec<u8> = raw_spv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&tmp_in, &bytes_in).unwrap();
+            let st = Command::new("spirv-opt")
+                .args(["-O", &tmp_in, "-o", &tmp_out])
+                .status()
+                .expect("spirv-opt failed");
+            assert!(st.success());
+            let opt_bytes = std::fs::read(&tmp_out).unwrap();
+            let _ = std::fs::remove_file(&tmp_in);
+            let _ = std::fs::remove_file(&tmp_out);
+            let opt_spv: Vec<u32> = opt_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            variants.push(("opt", opt_spv));
+        }
+
+        let mut specs = HashMap::new();
+        specs.insert(0u32, 16u64);
+        specs.insert(1u32, 4u64);
+        specs.insert(2u32, 1u64);
+
+        for (label, spv) in &variants {
+            let cs = compile_compute_shader_with_subgroup_size(spv, "main", &specs, &[], 16)
+                .unwrap_or_else(|e| panic!("{label} compile failed: {e:?}"));
+            for &nblocks in &[1u32, 4u32] {
+                let mut out = vec![-999.0f32; 4];
+                let mut desc = Box::new(DescriptorTable::default());
+                desc.buffers[0][0] = DescriptorBufferBinding {
+                    ptr: out.as_mut_ptr() as *mut u8,
+                    size: (out.len() * 4) as u64,
+                };
+                let pc: [u32; 2] = [nblocks, 16];
+                let mut lds = vec![0u8; 4096];
+                let mut spill = vec![0u8; 4 * cs.spill_frame_bytes.max(16)];
+                let mut sg_scratch = [
+                    SubgroupScratch::new_zeroed_box(),
+                    SubgroupScratch::new_zeroed_box(),
+                ];
+                let sg_ptrs = [
+                    sg_scratch[0].as_mut() as *mut SubgroupScratch,
+                    sg_scratch[1].as_mut() as *mut SubgroupScratch,
+                ];
+                let mut phase = 0u32;
+                let mut sg_buf = 0usize;
+                loop {
+                    let mut ctx = ComputeWaveContext {
+                        wave_width: 16,
+                        local_linear_base: 0,
+                        exec_mask: 0xFFFF,
+                        workgroup_id: [0, 0, 0],
+                        _pad0: 0,
+                        num_workgroups: [4, 1, 1],
+                        _pad1: 0,
+                        local_size: cs.local_size,
+                        _pad2: 0,
+                        descriptors: &*desc,
+                        push_constants: pc.as_ptr() as *const u8,
+                        push_constants_size: 8,
+                        resume_phase: phase,
+                        workgroup_mem: lds.as_mut_ptr(),
+                        workgroup_mem_size: lds.len() as u32,
+                        spill_stride: cs.spill_frame_bytes as u32,
+                        spill_ptr: spill.as_mut_ptr(),
+                        sg_scratch_write: sg_ptrs[sg_buf],
+                        sg_scratch_read: sg_ptrs[sg_buf ^ 1] as *const SubgroupScratch,
+                    };
+                    let yielded = unsafe { (cs.entry_fn)(&mut ctx) };
+                    phase = yielded;
+                    if (yielded & SG_PHASE_BIT) != 0 {
+                        sg_buf ^= 1;
+                        continue;
+                    }
+                    assert_eq!(yielded, 0);
+                    break;
+                }
+                let mut expected = [0.0f32; 4];
+                for tid in 0..16u32 {
+                    for nrow in 0..4u32 {
+                        let mut i = tid / 8;
+                        while i < nblocks {
+                            let j = tid % 8;
+                            if j < 4 {
+                                expected[nrow as usize] +=
+                                    ((nrow + 1) * (j + 1)) as f32 + (i * 10) as f32;
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+                assert_eq!(out, expected, "MISMATCH for {label} nblocks={nblocks}");
+            }
         }
     }

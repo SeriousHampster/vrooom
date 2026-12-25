@@ -4214,6 +4214,10 @@ impl<'a> WaveLowerer<'a> {
 
             Op::MemoryBarrier => {
                 self.fb.ins().fence();
+                if self.has_cross_strip_subgroup_ops && is_subgroup_memory_barrier(self.spv, ops) {
+                    self.emit_subgroup_yield();
+                    self.fb.ins().fence();
+                }
                 Ok(())
             }
             Op::ControlBarrier => {
@@ -4225,6 +4229,11 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.ins().jump(save_blk, &[]);
                     self.barriers.push((phase_id, save_blk, resume_blk));
                     self.fb.switch_to_block(resume_blk);
+                    self.fb.ins().fence();
+                } else if self.has_cross_strip_subgroup_ops
+                    && is_subgroup_control_barrier(self.spv, ops)
+                {
+                    self.emit_subgroup_yield();
                     self.fb.ins().fence();
                 }
                 Ok(())

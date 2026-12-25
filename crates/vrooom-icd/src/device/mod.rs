@@ -90,8 +90,8 @@ use vrooom_jit::{
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
     ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
-    SamplerHelperCache, VertexWaveContext, XfbLayout, XfbSource, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES,
+    SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_spirv::GeomOutputTopology;
 use vrooom_rast::{

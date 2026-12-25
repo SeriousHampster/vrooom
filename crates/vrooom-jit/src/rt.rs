@@ -3423,18 +3423,18 @@ mod tests {
         let (as_sz, s1, s2) = calc_build_sizes(true, u64::MAX);
         assert!(as_sz > 0 && s1 > 0 && s2 > 0);
 
-        // max_vertex == 0 must reject indices > 0 cleanly.
+        // max_vertex == 0 must reject indices > 0 cleanly (using valid R32G32B32_SFLOAT = 106).
         let verts = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         let (blas_sz, _, _) = calc_build_sizes(false, 1);
-        let mut blas_buf = vec![0u8; blas_sz as usize];
-        let geoms = [BlasGeomInput::Triangles {
+        let mut empty_blas_buf = vec![0u8; blas_sz as usize];
+        let rejected_geoms = [BlasGeomInput::Triangles {
             geometry_index: 0,
             geometry_flags: GEOM_FLAG_OPAQUE,
-            vertex_format: 100, // VK_FORMAT_R32G32B32_SFLOAT
+            vertex_format: 106, // VK_FORMAT_R32G32B32_SFLOAT
             vertex_data: verts.as_ptr() as u64,
             vertex_stride: 12,
             max_vertex: 0,
-            index_type: 2, // NONE
+            index_type: 1000165000, // VK_INDEX_TYPE_NONE_KHR
             index_data: 0,
             transform_data: 0,
             primitive_count: 1,
@@ -3443,9 +3443,33 @@ mod tests {
             transform_offset: 0,
         }];
         unsafe {
-            build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &geoms);
-            let hdr = core::ptr::read_unaligned(blas_buf.as_ptr() as *const AsHeader);
+            build_blas(empty_blas_buf.as_mut_ptr(), blas_sz, 0, &rejected_geoms);
+            let hdr = core::ptr::read_unaligned(empty_blas_buf.as_ptr() as *const AsHeader);
             assert_eq!(hdr.prim_count, 0, "max_vertex==0 must reject vertices 1 and 2");
+        }
+
+        // Build a valid non-empty BLAS so the TLAS actually contains 1 live instance
+        // (build_tlas skips empty BLASes, which would produce blas_count==0 / prim_count==0).
+        let mut blas_buf = vec![0u8; blas_sz as usize];
+        let valid_geoms = [BlasGeomInput::Triangles {
+            geometry_index: 0,
+            geometry_flags: GEOM_FLAG_OPAQUE,
+            vertex_format: 106, // VK_FORMAT_R32G32B32_SFLOAT
+            vertex_data: verts.as_ptr() as u64,
+            vertex_stride: 12,
+            max_vertex: 2,
+            index_type: 1000165000, // VK_INDEX_TYPE_NONE_KHR
+            index_data: 0,
+            transform_data: 0,
+            primitive_count: 1,
+            primitive_offset: 0,
+            first_vertex: 0,
+            transform_offset: 0,
+        }];
+        unsafe {
+            build_blas(blas_buf.as_mut_ptr(), blas_sz, 0, &valid_geoms);
+            let hdr = core::ptr::read_unaligned(blas_buf.as_ptr() as *const AsHeader);
+            assert_eq!(hdr.prim_count, 1, "valid BLAS must contain 1 triangle");
         }
 
         // deserialize_as_ext must zero out-of-range blas_ptr (not only u64::MAX).
@@ -3469,21 +3493,41 @@ mod tests {
         }];
         unsafe {
             build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
+            let tlas_hdr = core::ptr::read_unaligned(tlas_buf.as_ptr() as *const AsHeader);
+            assert_eq!(tlas_hdr.prim_count, 1, "TLAS must contain 1 live instance");
+            assert_eq!(query_serialization_blas_pointers(tlas_buf.as_ptr()), 1);
+
             let ser_sz = query_serialization_size(tlas_buf.as_ptr()) as usize;
             let mut ser_buf = vec![0u8; ser_sz];
             serialize_as(tlas_buf.as_ptr(), ser_buf.as_mut_ptr());
-            // Forge an out-of-range handle index (999 >= blas_count=1) inside the serialized TLAS body.
+
+            // Verify uncorrupted deserialization restores the BLAS pointer.
             let body_off = AS_SERIALIZED_HEADER_BYTES + 8;
+            assert!(body_off + size_of::<AsHeader>() <= ser_buf.len());
             let hdr = core::ptr::read_unaligned(ser_buf.as_ptr().add(body_off) as *const AsHeader);
+            assert_eq!(hdr.magic, AS_MAGIC_TLAS);
+            assert_eq!(hdr.prim_count, 1);
             let inst_off = body_off + hdr.prims_offset as usize;
-            let mut forged = core::ptr::read_unaligned(ser_buf.as_ptr().add(inst_off) as *const TlasInst);
+            assert!(inst_off + size_of::<TlasInst>() <= ser_buf.len());
+
+            let mut deser_ok = vec![0u8; tlas_sz as usize];
+            deserialize_as(ser_buf.as_ptr(), deser_ok.as_mut_ptr(), tlas_sz);
+            let ok_inst = core::ptr::read_unaligned(
+                deser_ok.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst,
+            );
+            assert_eq!(ok_inst.blas_ptr, blas_buf.as_ptr() as u64);
+
+            // Forge an out-of-range handle index (>= blas_count=1) inside the serialized TLAS body.
+            let mut forged =
+                core::ptr::read_unaligned(ser_buf.as_ptr().add(inst_off) as *const TlasInst);
             forged.blas_ptr = 0x0000_7FFF_1234_5678;
             core::ptr::write_unaligned(ser_buf.as_mut_ptr().add(inst_off) as *mut TlasInst, forged);
 
             let mut deser = vec![0u8; tlas_sz as usize];
             deserialize_as(ser_buf.as_ptr(), deser.as_mut_ptr(), tlas_sz);
-            let out_inst =
-                core::ptr::read_unaligned(deser.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst);
+            let out_inst = core::ptr::read_unaligned(
+                deser.as_ptr().add(hdr.prims_offset as usize) as *const TlasInst,
+            );
             assert_eq!(out_inst.blas_ptr, 0, "forged out-of-range blas_ptr must be zeroed");
         }
     }

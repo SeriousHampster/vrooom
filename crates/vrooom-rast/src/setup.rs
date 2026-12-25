@@ -1366,13 +1366,28 @@ impl TriangleSetup {
 /// Use a byte-aligned zeroed allocation so the system allocator can use
 /// calloc. An over-aligned zeroed allocation can instead require an eager
 /// memset of the entire pool, even for a single triangle.
-struct TriangleSlots<const CAP: usize>(Box<[UnsafeCell<core::mem::MaybeUninit<u8>>]>);
+struct TriangleSlots<const CAP: usize> {
+    backing: Box<[UnsafeCell<core::mem::MaybeUninit<u8>>]>,
+    base_offset: usize,
+}
 
 impl<const CAP: usize> TriangleSlots<CAP> {
     fn new() -> Self {
-        let bytes = size_of::<[TriangleSetup; CAP]>() + align_of::<TriangleSetup>() - 1;
+        let align = align_of::<TriangleSetup>();
+        let total = size_of::<[TriangleSetup; CAP]>();
+        let bytes = total + align - 1;
         // SAFETY: all byte patterns are valid for MaybeUninit<u8>.
-        Self(unsafe { Box::new_zeroed_slice(bytes).assume_init() })
+        let backing: Box<[UnsafeCell<core::mem::MaybeUninit<u8>>]> =
+            unsafe { Box::new_zeroed_slice(bytes).assume_init() };
+        let base_offset = backing.as_ptr().cast::<u8>().align_offset(align);
+        assert!(
+            base_offset < align && base_offset + total <= backing.len(),
+            "triangle slot alignment overflow"
+        );
+        Self {
+            backing,
+            base_offset,
+        }
     }
 }
 
@@ -1381,11 +1396,20 @@ impl<const CAP: usize> core::ops::Index<usize> for TriangleSlots<CAP> {
 
     #[inline]
     fn index(&self, i: usize) -> &Self::Output {
-        // SAFETY: alignment slack guarantees CAP slots. TriangleSetup contains
-        // only numbers and an AtomicU32, all valid when zero. The aligned
-        // region is accessed exclusively as these cells for its whole lifetime.
-        let (_, slots, _) = unsafe { self.0.align_to::<Self::Output>() };
-        &slots[i]
+        assert!(i < CAP, "triangle slot index out of bounds");
+        // SAFETY: `base_offset` aligns the pointer to `align_of::<TriangleSetup>()`,
+        // `base_offset + size_of::<[TriangleSetup; CAP]>() <= self.backing.len()`,
+        // and `i < CAP`. TriangleSetup contains only numbers and an AtomicU32, all
+        // valid when zero. The aligned region is accessed exclusively as these cells
+        // for its whole lifetime.
+        unsafe {
+            &*self
+                .backing
+                .as_ptr()
+                .add(self.base_offset)
+                .cast::<Self::Output>()
+                .add(i)
+        }
     }
 }
 

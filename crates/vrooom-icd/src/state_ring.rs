@@ -43,13 +43,21 @@ impl<T: Default, const N: usize> StateRing<T, N> {
     /// the slot until it publishes the work that references the snapshot.
     #[inline]
     pub(crate) unsafe fn prepare(&self, slot: usize) -> &mut T {
-        let storage = &mut *self.slots[slot].get();
-        let len = self.initialized_len.get();
-        if slot < len {
-            return storage.assume_init_mut();
+        if slot < self.initialized_len.get() {
+            return (*self.slots[slot].get()).assume_init_mut();
         }
+        self.init_next(slot)
+    }
+
+    /// Cold out-of-line first-time slot constructor so callers (`exec_draw`,
+    /// `exec_dispatch`) do not reserve a `size_of::<T>()` stack frame on every
+    /// hot-path call.
+    #[cold]
+    #[inline(never)]
+    unsafe fn init_next(&self, slot: usize) -> &mut T {
+        let len = self.initialized_len.get();
         assert_eq!(slot, len, "state ring cannot skip uninitialized slots");
-        let state = storage.write(T::default());
+        let state = (*self.slots[slot].get()).write(T::default());
         self.initialized_len.set(len + 1);
         state
     }

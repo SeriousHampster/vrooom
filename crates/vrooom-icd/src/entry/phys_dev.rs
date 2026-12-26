@@ -40,6 +40,29 @@ pub(crate) unsafe fn zero_out_struct<'a, T>(node: *mut sys::VkBaseOutStructure) 
     &mut *(node as *mut T)
 }
 
+/// Parse `VROOOM_DEVICE_TYPE` testing override into a `VkPhysicalDeviceType`.
+/// Defaults to `VK_PHYSICAL_DEVICE_TYPE_CPU` for unset or unrecognized values.
+pub(crate) fn parse_physical_device_type(raw: &str) -> sys::VkPhysicalDeviceType {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "integrated" | "integrated_gpu" | "igpu" | "gpu" => {
+            sys::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        }
+        "discrete" | "discrete_gpu" | "dgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+        "virtual" | "virtual_gpu" | "vgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+        "other" => sys::VK_PHYSICAL_DEVICE_TYPE_OTHER,
+        _ => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+    }
+}
+
+/// Resolve the reported `VkPhysicalDeviceType`, respecting the optional `VROOOM_DEVICE_TYPE`
+/// environment override for testing applications/runtimes that filter out CPU devices.
+pub(crate) fn configured_physical_device_type() -> sys::VkPhysicalDeviceType {
+    match std::env::var("VROOOM_DEVICE_TYPE") {
+        Ok(val) => parse_physical_device_type(&val),
+        Err(_) => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+    }
+}
+
 pub(crate) fn fill_physical_device_properties(
     pd: &VrooomPhysicalDevice,
     props: &mut sys::VkPhysicalDeviceProperties,
@@ -49,7 +72,7 @@ pub(crate) fn fill_physical_device_properties(
     props.driverVersion = VROOOM_DRIVER_VERSION;
     props.vendorID = VROOOM_VENDOR_ID;
     props.deviceID = VROOOM_DEVICE_ID;
-    props.deviceType = sys::VK_PHYSICAL_DEVICE_TYPE_CPU;
+    props.deviceType = configured_physical_device_type();
     write_vk_string(
         &mut props.deviceName,
         &format!(
@@ -3101,5 +3124,50 @@ impl VrooomDriver {
             *p_property_count = 0;
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_device_type_override_parsing() {
+        assert_eq!(
+            parse_physical_device_type("cpu"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        assert_eq!(
+            parse_physical_device_type(""),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        assert_eq!(
+            parse_physical_device_type("unknown_value"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        );
+        for s in ["integrated", "INTEGRATED_GPU", " igpu ", "GPU"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU,
+                "failed for {s:?}"
+            );
+        }
+        for s in ["discrete", "discrete_gpu", "DGPU"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+                "failed for {s:?}"
+            );
+        }
+        for s in ["virtual", "virtual_gpu", "vgpu"] {
+            assert_eq!(
+                parse_physical_device_type(s),
+                sys::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
+                "failed for {s:?}"
+            );
+        }
+        assert_eq!(
+            parse_physical_device_type("other"),
+            sys::VK_PHYSICAL_DEVICE_TYPE_OTHER
+        );
+    }
 }

@@ -97,6 +97,9 @@ When bringing up a full Android UI on a `userdebug` device with a software Vulka
   ```bash
   adb shell setprop ro.hw_timeout_multiplier 100
   ```
+- For testing compute/ML or OpenCL-over-Vulkan workloads that skip `VK_PHYSICAL_DEVICE_TYPE_CPU`
+  adapters, set `VROOOM_DEVICE_TYPE=integrated` (or `discrete`, `virtual`, `other`; default `cpu`)
+  in the test process environment.
 
 ## CPU / SIMD Baseline
 

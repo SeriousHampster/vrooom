@@ -146,6 +146,7 @@ All hot runtime SIMD kernels across `vrooom-rop`, `vrooom-tex`, `vrooom-rast`, a
 | `VROOOM_HIST` / `VROOOM_HIST_FILE` | Control texture/framebuffer workload histograms (requires `--features workload-hist`; `VROOOM_HIST=0` disables, `periodic` prints periodically). |
 | `VROOOM_KILL` | Pipeline kill stage for bottleneck attribution: `draw`, `vs`, `setup`, `bin`, `hiz`, `fs`, `ds`, or `tex` (`none`/`0`/`off` disables). |
 | `VROOOM_WSI_SHM` | `1` to force `wl_shm`/SHM WSI path instead of DMA-BUF. |
+| `VROOOM_DEVICE_TYPE` | Testing override for reported `VkPhysicalDeviceType`: `cpu` (default), `integrated`/`integrated_gpu`/`igpu`/`gpu`, `discrete`/`discrete_gpu`/`dgpu`, `virtual`/`virtual_gpu`/`vgpu`, or `other`. Useful when testing compute/ML or OpenCL-on-Vulkan runtimes that filter out `CPU` devices. |
 | `VROOOM_DEBUG_WSI` / `VROOOM_TRACE_UNIMPL` | Enable WSI debug logs or unimplemented Vulkan entrypoint tracing whenever set (any value, including `=0`, enables). |
 | `VROOOM_TRACE_FILE` | Standalone `.pftrace` output path (requires `--features perfetto`). |
 | `VROOOM_TRACE_LEVEL` | Perfetto verbosity (`off\|0`, `frame\|coarse`, `tile` [default], or `all\|verbose`; requires `--features perfetto`). |

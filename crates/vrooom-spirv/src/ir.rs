@@ -1056,21 +1056,6 @@ impl SpirvModule {
                     }
                 }
                 _ => {
-                    if inst.op == Op::ControlBarrier {
-                        // Only CrossDevice(0), Device(1), or Workgroup(2) execution scopes require
-                        // workgroup-wide coroutine suspension; Subgroup(3)/Invocation(4) stay inline.
-                        let is_wg_scope = ops
-                            .first()
-                            .and_then(|&id| module.consts.get(&id))
-                            .and_then(|c| match c {
-                                SpirvConst::Scalar { bits, .. } => Some((*bits as u32) <= 2),
-                                _ => None,
-                            })
-                            .unwrap_or(true);
-                        if is_wg_scope {
-                            module.has_control_barrier = true;
-                        }
-                    }
                     if let (Some(rid), Some(rty)) = (inst.result_id(), inst.result_type()) {
                         val_types.insert(rid, rty);
                     }
@@ -1114,12 +1099,43 @@ impl SpirvModule {
             }
         }
 
-        // Evaluate `OpSpecConstantOp` expressions in definition order.
+        // Evaluate `OpSpecConstantOp` expressions in definition order with a cumulative
+        // constituent budget so chained CompositeInsert ops cannot cause heap amplification DoS.
+        const MAX_TOTAL_SPEC_CONSTITUENTS: usize = 262_144;
+        let mut spec_constituent_budget = MAX_TOTAL_SPEC_CONSTITUENTS;
         for (res_ty, res_id, raw_op, op_args) in spec_ops {
-            if let Some(val) = module.eval_spec_constant_op(res_ty, raw_op, &op_args) {
+            if let Some(val) =
+                module.eval_spec_constant_op(res_ty, raw_op, &op_args, &mut spec_constituent_budget)
+            {
                 module.consts.insert(res_id, val);
             } else {
                 module.consts.insert(res_id, SpirvConst::Null { ty_id: res_ty });
+            }
+        }
+
+        // Re-evaluate `has_control_barrier` AFTER specialization overrides and `OpSpecConstantOp`
+        // so an `OpControlBarrier` whose execution scope specializes to Workgroup/Device/CrossDevice
+        // (<= 2) is never missed during coroutine lowering.
+        module.has_control_barrier = false;
+        'cb_scan: for func in module.functions.values() {
+            for blk in &func.blocks {
+                for inst in &blk.instructions {
+                    if inst.op == Op::ControlBarrier {
+                        let is_wg_scope = inst
+                            .operands
+                            .first()
+                            .and_then(|id| module.consts.get(id))
+                            .and_then(|c| match c {
+                                SpirvConst::Scalar { bits, .. } => Some((*bits as u32) <= 2),
+                                _ => None,
+                            })
+                            .unwrap_or(true);
+                        if is_wg_scope {
+                            module.has_control_barrier = true;
+                            break 'cb_scan;
+                        }
+                    }
+                }
             }
         }
 
@@ -1600,7 +1616,13 @@ impl SpirvModule {
         }
     }
 
-    fn eval_spec_constant_op(&self, res_ty: u32, raw_op: u32, args: &[u32]) -> Option<SpirvConst> {
+    fn eval_spec_constant_op(
+        &self,
+        res_ty: u32,
+        raw_op: u32,
+        args: &[u32],
+        constituent_budget: &mut usize,
+    ) -> Option<SpirvConst> {
         let op = Op::from_u16(raw_op as u16)?;
         let res_is_bool = matches!(self.types.get(&res_ty), Some(SpirvType::Bool));
         let res_mask = match self.types.get(&res_ty) {
@@ -1655,19 +1677,30 @@ impl SpirvModule {
                 let obj_id = args[0];
                 let comp_id = args[1];
                 let idx = args[2] as usize;
-                match self.consts.get(&comp_id).cloned() {
-                    Some(SpirvConst::Composite {
-                        ty_id,
-                        mut constituents,
-                    }) => {
-                        if idx < constituents.len() {
-                            constituents[idx] = obj_id;
+                match self.consts.get(&comp_id) {
+                    Some(SpirvConst::Composite { ty_id, constituents }) => {
+                        let len = constituents.len();
+                        if len > *constituent_budget {
+                            return None;
                         }
-                        Some(SpirvConst::Composite { ty_id, constituents })
+                        let mut next = Vec::new();
+                        if next.try_reserve_exact(len).is_err() {
+                            return None;
+                        }
+                        next.extend_from_slice(constituents);
+                        *constituent_budget -= len;
+                        if idx < next.len() {
+                            next[idx] = obj_id;
+                        }
+                        Some(SpirvConst::Composite {
+                            ty_id: *ty_id,
+                            constituents: next,
+                        })
                     }
                     Some(SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }) => {
-                        let len = match self.types.get(&ty_id) {
+                        let len = match self.types.get(ty_id) {
                             Some(SpirvType::Vector { count, .. }) => *count as usize,
+                            Some(SpirvType::Matrix { col_count, .. }) => *col_count as usize,
                             Some(SpirvType::Array { len_const_id, .. }) => {
                                 self.const_as_u32(*len_const_id).unwrap_or(0) as usize
                             }
@@ -1675,19 +1708,31 @@ impl SpirvModule {
                             _ => 0,
                         };
                         const MAX_SPEC_COMPOSITE_LEN: usize = 65536;
-                        if len == 0 || len > MAX_SPEC_COMPOSITE_LEN {
+                        if len == 0 || len > MAX_SPEC_COMPOSITE_LEN || len > *constituent_budget {
                             return None;
                         }
-                        let mut constituents = vec![0u32; len];
+                        let mut constituents = Vec::new();
+                        if constituents.try_reserve_exact(len).is_err() {
+                            return None;
+                        }
+                        constituents.resize(len, 0u32);
+                        *constituent_budget -= len;
                         if idx < constituents.len() {
                             constituents[idx] = obj_id;
                         }
-                        Some(SpirvConst::Composite { ty_id, constituents })
+                        Some(SpirvConst::Composite {
+                            ty_id: *ty_id,
+                            constituents,
+                        })
                     }
                     _ => None,
                 }
             }
             Op::VectorShuffle if args.len() >= 3 => {
+                let out_len = args.len() - 2;
+                if out_len > 16 || out_len > *constituent_budget {
+                    return None;
+                }
                 let vec_constituents = |id: u32| -> Option<Vec<u32>> {
                     match self.consts.get(&id) {
                         Some(SpirvConst::Composite { constituents, .. }) => {
@@ -1706,6 +1751,7 @@ impl SpirvModule {
                 };
                 let c1 = vec_constituents(args[0])?;
                 let c2 = vec_constituents(args[1])?;
+                *constituent_budget -= out_len;
                 let n1 = c1.len();
                 let fallback = c1
                     .iter()
@@ -2435,9 +2481,27 @@ impl SpirvModule {
             }
         }
 
+        // 6. Geometry shader entry-point limits (matching VkPhysicalDeviceLimits).
+        for ep in &self.entry_points {
+            if ep.model == ExecutionModel::Geometry
+                && (ep.geom_max_vertices > MAX_GEOMETRY_OUTPUT_VERTICES
+                    || ep.geom_invocations > MAX_GEOMETRY_INVOCATIONS)
+            {
+                return Err(SpirvValidationError::GeometryLimitsExceeded {
+                    max_vertices: ep.geom_max_vertices,
+                    invocations: ep.geom_invocations,
+                });
+            }
+        }
+
         Ok(())
     }
 }
+
+/// Maximum `OutputVertices` allowed for Geometry shaders (matches `maxGeometryOutputVertices`).
+pub const MAX_GEOMETRY_OUTPUT_VERTICES: u32 = 256;
+/// Maximum `Invocations` allowed for Geometry shaders (matches `maxGeometryShaderInvocations`).
+pub const MAX_GEOMETRY_INVOCATIONS: u32 = 128;
 
 /// Errors reported by [`SpirvModule::validate_for_jit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2455,6 +2519,7 @@ pub enum SpirvValidationError {
     MissingBlockTarget(u32),
     InvalidSelfMerge(u32),
     MalformedPhi(u32),
+    GeometryLimitsExceeded { max_vertices: u32, invocations: u32 },
 }
 
 #[cfg(test)]
@@ -2973,5 +3038,105 @@ mod tests {
             res_dos,
             Err(SpirvDecodeError::DecorationBudgetExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn spec_const_op_composite_insert_budget_and_control_barrier_spec() {
+        fn mk_inst(op: Op, ops: &[u32]) -> Vec<u32> {
+            let mut v = Vec::with_capacity(1 + ops.len());
+            v.push((((1 + ops.len()) as u32) << 16) | (op as u32));
+            v.extend_from_slice(ops);
+            v
+        }
+
+        // 1. Chained OpSpecConstantOp CompositeInsert amplifying a large OpConstantNull array
+        //    must stop gracefully at MAX_TOTAL_SPEC_CONSTITUENTS without OOM.
+        let mut w_bomb = vec![crate::SPIRV_MAGIC, 0x0001_0300, 0, 200, 0];
+        w_bomb.extend(mk_inst(Op::TypeInt, &[1, 32, 0]));
+        w_bomb.extend(mk_inst(Op::Constant, &[1, 2, 16384])); // array length
+        w_bomb.extend(mk_inst(Op::Constant, &[1, 3, 7])); // element value
+        w_bomb.extend(mk_inst(Op::TypeArray, &[4, 1, 2]));
+        w_bomb.extend(mk_inst(Op::ConstantNull, &[4, 5]));
+        // 24 chained CompositeInserts * 16,384 = 393,216 > MAX_TOTAL_SPEC_CONSTITUENTS (262,144).
+        let mut prev = 5u32;
+        for step in 0..24u32 {
+            let id = 10 + step;
+            w_bomb.extend(mk_inst(
+                Op::SpecConstantOp,
+                &[4, id, Op::CompositeInsert as u32, 3, prev, step],
+            ));
+            prev = id;
+        }
+        let m_bomb = SpirvModule::from_words(&w_bomb).expect("bounded parse without OOM");
+        // First 16 succeed (16 * 16384 = 262,144); the 17th+ exceed the cumulative budget
+        // and fall back cleanly to zero-alloc `SpirvConst::Null`.
+        assert!(matches!(
+            m_bomb.consts.get(&10),
+            Some(SpirvConst::Composite { .. })
+        ));
+        assert!(matches!(
+            m_bomb.consts.get(&25),
+            Some(SpirvConst::Composite { .. })
+        ));
+        assert!(matches!(
+            m_bomb.consts.get(&26),
+            Some(SpirvConst::Null { .. })
+        ));
+
+        // 2. OpControlBarrier whose execution scope is a SpecConstant (default Subgroup=3,
+        //    overridden to Workgroup=2) must recompute `has_control_barrier` post-specialization.
+        let mut w_bar = vec![crate::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+        w_bar.extend(mk_inst(Op::Decorate, &[4, Decoration::SpecId as u32, 0]));
+        w_bar.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_bar.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_bar.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+        w_bar.extend(mk_inst(Op::SpecConstant, &[3, 4, 3])); // default scope = 3 (Subgroup)
+        w_bar.extend(mk_inst(Op::Constant, &[3, 5, 0])); // semantics = None
+        w_bar.extend(mk_inst(Op::Function, &[1, 10, 0, 2]));
+        w_bar.extend(mk_inst(Op::Label, &[11]));
+        w_bar.extend(mk_inst(Op::ControlBarrier, &[4, 4, 5]));
+        w_bar.extend(mk_inst(Op::Return, &[]));
+        w_bar.extend(mk_inst(Op::FunctionEnd, &[]));
+
+        let m_default = SpirvModule::from_words(&w_bar).expect("default parse");
+        assert!(
+            !m_default.has_control_barrier,
+            "Subgroup-only barrier should not set has_control_barrier"
+        );
+        let mut overrides = HashMap::new();
+        overrides.insert(0u32, 2u64); // override SpecId 0 -> Scope::Workgroup (2)
+        let m_spec =
+            SpirvModule::from_words_with_spec(&w_bar, &overrides).expect("specialized parse");
+        assert!(
+            m_spec.has_control_barrier,
+            "specialized Workgroup barrier must set has_control_barrier"
+        );
+
+        // 3. Unbounded GS OutputVertices / Invocations must be rejected by validate_for_jit.
+        for &(mode, val, expect_max_v, expect_inv) in &[
+            (ExecutionMode::OutputVertices, 0x1000_0000u32, 0x1000_0000u32, 1u32),
+            (ExecutionMode::Invocations, u32::MAX, 0u32, u32::MAX),
+        ] {
+            let mut w_gs = vec![crate::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+            w_gs.extend(mk_inst(
+                Op::EntryPoint,
+                &[ExecutionModel::Geometry as u32, 10, 0x6e69_616d, 0],
+            ));
+            w_gs.extend(mk_inst(Op::ExecutionMode, &[10, mode as u32, val]));
+            w_gs.extend(mk_inst(Op::TypeVoid, &[1]));
+            w_gs.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+            w_gs.extend(mk_inst(Op::Function, &[1, 10, 0, 2]));
+            w_gs.extend(mk_inst(Op::Label, &[11]));
+            w_gs.extend(mk_inst(Op::Return, &[]));
+            w_gs.extend(mk_inst(Op::FunctionEnd, &[]));
+            let m_gs = SpirvModule::from_words(&w_gs).expect("parse gs limits");
+            assert_eq!(
+                m_gs.validate_for_jit(),
+                Err(SpirvValidationError::GeometryLimitsExceeded {
+                    max_vertices: expect_max_v,
+                    invocations: expect_inv,
+                })
+            );
+        }
     }
 }

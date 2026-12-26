@@ -1368,8 +1368,12 @@ fn compile_stage_internal(
     let fs_early_fragment_tests = ep.early_fragment_tests;
     let geom_input = ep.geom_input;
     let geom_output = ep.geom_output;
-    let geom_max_vertices = ep.geom_max_vertices;
-    let geom_invocations = ep.geom_invocations.max(1);
+    let geom_max_vertices = ep
+        .geom_max_vertices
+        .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES);
+    let geom_invocations = ep
+        .geom_invocations
+        .clamp(1, vrooom_spirv::MAX_GEOMETRY_INVOCATIONS);
     let xfb_layout = if stage == CompileStage::Vertex || stage == CompileStage::Geometry {
         extract_xfb_layout(&spv, ep)
     } else {
@@ -2044,8 +2048,12 @@ fn compile_geometry_shader_uncached(
         entry_fn,
         input_topology: out.geom_input.unwrap_or(GeomInputTopology::Triangles),
         output_topology: out.geom_output.unwrap_or(GeomOutputTopology::TriangleStrip),
-        max_vertices: out.geom_max_vertices,
-        invocations: out.geom_invocations.max(1),
+        max_vertices: out
+            .geom_max_vertices
+            .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES),
+        invocations: out
+            .geom_invocations
+            .clamp(1, vrooom_spirv::MAX_GEOMETRY_INVOCATIONS),
         output_varying_scalars: out.max_varying_scalars,
         clip_distance_count: out.clip_distance_count,
         cull_distance_count: out.cull_distance_count,

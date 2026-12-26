@@ -288,6 +288,11 @@ pub(super) struct VsScratch {
     pub(super) vs_descriptors: Box<DescriptorTable>,
     /// Dedicated heap-allocated descriptor table for Geometry Shader invocations.
     pub(super) gs_descriptors: Box<DescriptorTable>,
+    /// Retained extended descriptor storages referenced by `vs_descriptors`/`gs_descriptors`
+    /// so multi-layer state-ring wraps cannot free them mid-draw.
+    pub(super) vs_ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    /// Retained inline UBO slabs referenced by `vs_descriptors`/`gs_descriptors`.
+    pub(super) vs_inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     /// Reusable vertex buffer accumulating one contiguous VS output run before GS assembly.
     pub(super) gs_run_verts: Vec<GsInVertex>,
     /// Reusable output buffer populated by `OpEmitVertex` / `OpEndPrimitive` per GS invocation.
@@ -313,11 +318,19 @@ impl VsScratch {
             out_layer: AlignedU32([0; 64]),
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
+            vs_ext_desc_refs: Default::default(),
+            vs_inline_ubo_refs: Default::default(),
             gs_run_verts: Vec::new(),
             gs_out_verts: Vec::new(),
             vert_cache: PostTransformCache::new(),
             pre_wave: Box::new(PretransformedWave::default()),
         }
+    }
+
+    #[inline]
+    pub(super) fn clear_desc_refs(&mut self) {
+        self.vs_ext_desc_refs = Default::default();
+        self.vs_inline_ubo_refs = Default::default();
     }
 }
 

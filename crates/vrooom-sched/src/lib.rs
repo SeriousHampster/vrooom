@@ -1291,6 +1291,39 @@ impl<T, const CHUNK_SHIFT: usize, const NUM_CHUNKS: usize>
         self.alloc.live
     }
 
+    /// Visit every currently-occupied slot immutably while holding the slab's lock.
+    ///
+    /// Unlike [`for_each_live_mut`], this only hands out shared `&T` references so it never
+    /// creates `&mut T` aliasing against concurrent lock-free readers (`get_ref_lockfree`)
+    /// when interior mutability (e.g. `RwLock` inside `T`) synchronizes mutations.
+    pub fn for_each_live_ref<F: FnMut(&T)>(&self, mut f: F) {
+        let total = self.alloc.next_slot as usize;
+        let chunk_len = ConcurrentSlab::<T, CHUNK_SHIFT, NUM_CHUNKS>::CHUNK_LEN;
+        let mut visited = 0usize;
+        for chunk_idx in 0..NUM_CHUNKS {
+            if visited >= total {
+                break;
+            }
+            let chunk_ptr = self.slab.chunks[chunk_idx].load(Ordering::Acquire);
+            if chunk_ptr.is_null() {
+                visited += chunk_len;
+                continue;
+            }
+            let n = chunk_len.min(total - visited);
+            for i in 0..n {
+                let entry = unsafe { &*chunk_ptr.add(i) };
+                if (entry.state.load(Ordering::Acquire) & SLAB_OCCUPIED_BIT) != 0 {
+                    unsafe {
+                        if *entry.initialized.get() {
+                            f((*entry.value.get()).assume_init_ref());
+                        }
+                    }
+                }
+            }
+            visited += n;
+        }
+    }
+
     /// Visit every currently-occupied slot mutably while holding the slab's exclusive guard.
     pub fn for_each_live_mut<F: FnMut(&mut T)>(&mut self, mut f: F) {
         let total = self.alloc.next_slot as usize;
@@ -2277,5 +2310,11 @@ mod tests {
         assert_eq!(re1, s1);
         assert_ne!(reg1, g1);
         assert!(saw_recycled);
+
+        // Verify for_each_live_ref visits only occupied slots without creating &mut aliasing.
+        let mut seen = Vec::new();
+        g.for_each_live_ref(|v| seen.push(v.clone()));
+        seen.sort();
+        assert_eq!(seen, vec!["delta", "gamma", "recycled_ok"]);
     }
 }

@@ -94,6 +94,12 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
             PtrVal::Workgroup { byte_offset, .. } => {
+                if self.stage != CompileStage::Compute {
+                    return Err(CompileError::Unsupported(format!(
+                        "StorageClass::Workgroup atomic is not valid in {:?} stage",
+                        self.stage
+                    )));
+                }
                 let bo = self.fb.use_var(byte_offset);
                 AtomicTarget::Bounded {
                     base_ptr: self.workgroup_mem_ptr,

@@ -88,9 +88,16 @@ impl<'a> WaveLowerer<'a> {
                         });
                     }
                 }
+                let is_output = gv.storage_class == StorageClass::Output;
+                if !Self::builtin_allowed_for_stage(self.stage, bi, is_output) {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::{bi:?} (output={is_output}) is not valid in {:?} stage",
+                        self.stage
+                    )));
+                }
                 return Ok(PtrVal::Builtin {
                     builtin: bi,
-                    is_output: gv.storage_class == StorageClass::Output,
+                    is_output,
                     comp: None,
                     dyn_comp: None,
                     arr_len,
@@ -270,7 +277,7 @@ impl<'a> WaveLowerer<'a> {
                         row_major: false,
                     });
                 }
-                (_, StorageClass::Workgroup) => {
+                (CompileStage::Compute, StorageClass::Workgroup) => {
                     let pointee_ty = gv.pointee_ty;
                     let base_off = self.lds_var_offsets.get(&id).copied().unwrap_or(0) as i32;
                     let off_v = self.splat_i32(base_off);
@@ -281,6 +288,12 @@ impl<'a> WaveLowerer<'a> {
                         matrix_stride: 0,
                         row_major: false,
                     });
+                }
+                (_, StorageClass::Workgroup) => {
+                    return Err(CompileError::Unsupported(format!(
+                        "StorageClass::Workgroup is not valid in {:?} stage",
+                        self.stage
+                    )));
                 }
                 (_, StorageClass::UniformConstant) => {
                     let set = gv.decorations.descriptor_set.unwrap_or(0);
@@ -1340,6 +1353,12 @@ impl<'a> WaveLowerer<'a> {
                         _ => 0,
                     };
                     if let Some(&bi) = self.spv.member_builtins.get(&(sty, m)) {
+                        if !Self::builtin_allowed_for_stage(self.stage, bi, is_out) {
+                            return Err(CompileError::Unsupported(format!(
+                                "BuiltIn::{bi:?} (output={is_out}) is not valid in {:?} stage",
+                                self.stage
+                            )));
+                        }
                         let arr_len = match self.spv.types.get(&mty) {
                             Some(SpirvType::Array { len_const_id, .. }) => {
                                 self.const_u32(*len_const_id).unwrap_or(1) as usize

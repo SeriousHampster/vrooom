@@ -164,7 +164,8 @@ impl CpTokenSink<'_> {
             };
             match e.kind {
                 0 => {
-                    // Buffer write (lock-free via ConcurrentSlab).
+                    // Buffer write (locked under `--features hardened` so concurrent `scrub_freed_memory_range`
+                    // / `bind_buffer_memory` cannot create `&mut`/`&` aliasing; lock-free otherwise).
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
@@ -172,11 +173,17 @@ impl CpTokenSink<'_> {
                     let mut wrote = false;
                     if e.handle_a != 0 {
                         let buf_h = GenHandle(e.handle_a);
-                        if let Some(buf) = unsafe {
+                        #[cfg(feature = "hardened")]
+                        let bufs_guard = pools.buffers.lock().unpoisoned();
+                        #[cfg(feature = "hardened")]
+                        let buf_opt = bufs_guard.get(buf_h.slot(), buf_h.generation());
+                        #[cfg(not(feature = "hardened"))]
+                        let buf_opt = unsafe {
                             pools
                                 .buffers
                                 .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                        } {
+                        };
+                        if let Some(buf) = buf_opt {
                             if !buf.bound_ptr.is_null() && e.offset <= buf.bound_size {
                                 let avail = buf.bound_size - e.offset;
                                 let whole = e.range == u64::MAX;
@@ -199,7 +206,7 @@ impl CpTokenSink<'_> {
                     }
                 }
                 1 => {
-                    // Image / sampler write (lock-free via ConcurrentSlab).
+                    // Image / sampler write.
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
@@ -212,6 +219,31 @@ impl CpTokenSink<'_> {
                         let mut wrote_img = false;
                         if e.handle_a != 0 {
                             let vh = GenHandle(e.handle_a);
+                            #[cfg(feature = "hardened")]
+                            {
+                                let view_opt = pools
+                                    .image_views
+                                    .lock()
+                                    .unpoisoned()
+                                    .get(vh.slot(), vh.generation())
+                                    .cloned();
+                                if let Some(view) = view_opt {
+                                    if let Some(ref binding) = view.cached_desc_binding {
+                                        ds.write_image_ref(binding_idx, binding);
+                                        wrote_img = true;
+                                    } else {
+                                        let imgs = pools.images.lock().unpoisoned();
+                                        if let Some(img) =
+                                            imgs.get(view.image.slot(), view.image.generation())
+                                        {
+                                            let b = img.to_descriptor_binding(&view);
+                                            ds.write_image_ref(binding_idx, &b);
+                                            wrote_img = true;
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(feature = "hardened"))]
                             if let Some(view) = unsafe {
                                 pools
                                     .image_views
@@ -240,9 +272,15 @@ impl CpTokenSink<'_> {
                         let mut wrote_samp = false;
                         if e.handle_b != 0 {
                             let sh = GenHandle(e.handle_b);
-                            if let Some(samp) = unsafe {
+                            #[cfg(feature = "hardened")]
+                            let samps_guard = pools.samplers.lock().unpoisoned();
+                            #[cfg(feature = "hardened")]
+                            let samp_opt = samps_guard.get(sh.slot(), sh.generation());
+                            #[cfg(not(feature = "hardened"))]
+                            let samp_opt = unsafe {
                                 pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
-                            } {
+                            };
+                            if let Some(samp) = samp_opt {
                                 ds.write_sampler_ref(binding_idx, &samp.0);
                                 wrote_samp = true;
                             }
@@ -256,7 +294,7 @@ impl CpTokenSink<'_> {
                     }
                 }
                 2 => {
-                    // Texel buffer view write (lock-free via ConcurrentSlab).
+                    // Texel buffer view write.
                     let binding_idx = ds.map_binding(e.dst_binding, e.dst_array_elem);
                     if binding_idx >= cap {
                         continue;
@@ -264,6 +302,31 @@ impl CpTokenSink<'_> {
                     let mut wrote_bv = false;
                     if e.handle_a != 0 {
                         let bvh = GenHandle(e.handle_a);
+                        #[cfg(feature = "hardened")]
+                        {
+                            let bv_opt = pools
+                                .buffer_views
+                                .lock()
+                                .unpoisoned()
+                                .get(bvh.slot(), bvh.generation())
+                                .cloned();
+                            if let Some(bv) = bv_opt {
+                                if let Some(ref binding) = bv.cached_desc_binding {
+                                    ds.write_image_ref(binding_idx, binding);
+                                    wrote_bv = true;
+                                } else {
+                                    let bufs = pools.buffers.lock().unpoisoned();
+                                    if let Some(buf) =
+                                        bufs.get(bv.buffer.slot(), bv.buffer.generation())
+                                    {
+                                        let b = bv.to_descriptor_binding(buf);
+                                        ds.write_image_ref(binding_idx, &b);
+                                        wrote_bv = true;
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(feature = "hardened"))]
                         if let Some(bv) = unsafe {
                             pools
                                 .buffer_views
@@ -329,9 +392,15 @@ impl CpTokenSink<'_> {
                         continue;
                     }
                     let ash = GenHandle(e.handle_a);
-                    let accel_structs = pools.accel_structs.lock().unpoisoned();
-                    if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
-                        let (a_ptr, a_size) = unsafe { resolve_as_ptr_size_lockfree(pools, a) };
+                    let a_opt = {
+                        let accel_structs = pools.accel_structs.lock().unpoisoned();
+                        accel_structs.get(ash.slot(), ash.generation()).copied()
+                    };
+                    if let Some(a) = a_opt {
+                        #[cfg(feature = "hardened")]
+                        let (a_ptr, a_size) = resolve_as_ptr_size(pools, &a);
+                        #[cfg(not(feature = "hardened"))]
+                        let (a_ptr, a_size) = unsafe { resolve_as_ptr_size_lockfree(pools, &a) };
                         ds.write_buffer(
                             binding_idx,
                             DescriptorBufferBinding {
@@ -900,6 +969,7 @@ impl CpTokenSink<'_> {
         self.state.active_depth_discard_on_end = false;
         self.state.active_color0_direct_resolve_ok = false;
         self.state.active_subpass_inputs_use_dirty_mask = false;
+        self.state.vs_scratch.clear_desc_refs();
         if self.state.trace_rp_start_ns != 0 {
             crate::perfetto::record_gpu_stage(
                 crate::perfetto::GpuQueue::Graphics,

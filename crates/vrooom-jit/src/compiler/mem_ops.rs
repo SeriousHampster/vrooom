@@ -777,6 +777,12 @@ impl<'a> WaveLowerer<'a> {
                 arr_len,
                 ..
             } => {
+                if !Self::builtin_allowed_for_stage(self.stage, builtin, is_output) {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::{builtin:?} (output={is_output}) is not valid in {:?} stage",
+                        self.stage
+                    )));
+                }
                 if self.stage == CompileStage::Geometry
                     && (is_output
                         || matches!(
@@ -1025,6 +1031,12 @@ impl<'a> WaveLowerer<'a> {
                     BuiltIn::DrawIndex => vec![self.vs_draw_index_v],
                     BuiltIn::DeviceIndex => vec![self.splat_i32(0)],
                     BuiltIn::Position => {
+                        if self.stage != CompileStage::Vertex || !is_output {
+                            return Err(CompileError::Unsupported(format!(
+                                "BuiltIn::Position load is not valid in {:?} stage (output={is_output})",
+                                self.stage
+                            )));
+                        }
                         let base_addr = self.fb.ins().iadd(self.vs_out_pos_ptr, self.strip_byte_off);
                         let mut pos = Vec::with_capacity(4);
                         for c in 0..4usize {
@@ -1437,6 +1449,12 @@ impl<'a> WaveLowerer<'a> {
                 row_major,
                 ..
             } => {
+                if self.stage != CompileStage::Compute {
+                    return Err(CompileError::Unsupported(format!(
+                        "StorageClass::Workgroup load is not valid in {:?} stage",
+                        self.stage
+                    )));
+                }
                 let bo = self.fb.use_var(byte_offset);
                 self.emit_load_from_mem(
                     self.workgroup_mem_ptr,
@@ -3089,6 +3107,11 @@ impl<'a> WaveLowerer<'a> {
                 no_perspective,
                 centroid,
             } => {
+                if !is_output {
+                    return Err(CompileError::Unsupported(
+                        "cannot store to non-Output interface block".into(),
+                    ));
+                }
                 let member_tys = match self.spv.types.get(&struct_ty) {
                     Some(SpirvType::Struct { member_tys, .. }) => member_tys.clone(),
                     _ => Vec::new(),
@@ -3198,11 +3221,17 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin,
+                is_output,
                 comp,
                 dyn_comp,
                 arr_len,
                 ..
             } if self.stage == CompileStage::Geometry => {
+                if !is_output || !Self::builtin_allowed_for_stage(self.stage, builtin, true) {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::{builtin:?} store is not valid in Geometry stage (output={is_output})"
+                    )));
+                }
                 let comps_vec: Vec<Value> = comps.to_vec();
                 match builtin {
                     BuiltIn::Position => {
@@ -3355,10 +3384,17 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::Position,
+                is_output,
                 comp,
                 dyn_comp,
                 ..
             } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::Position store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 let base_addr = self.fb.ins().iadd(self.vs_out_pos_ptr, self.strip_byte_off);
                 let mask = self.fb.use_var(self.exec_mask_var);
                 let start = comp.unwrap_or(0);
@@ -3404,8 +3440,15 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::FragDepth,
+                is_output,
                 ..
             } => {
+                if self.stage != CompileStage::Fragment || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::FragDepth store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 self.writes_depth = true;
                 let addr = self.fb.ins().iadd(self.fs_out_depth_ptr, self.strip_byte_off);
                 let is_uncond_top =
@@ -3423,8 +3466,15 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::FragStencilRefEXT,
+                is_output,
                 ..
             } => {
+                if self.stage != CompileStage::Fragment || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::FragStencilRefEXT store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 let non_null = self
                     .fb
                     .ins()
@@ -3459,10 +3509,17 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::SampleMask,
+                is_output,
                 comp,
                 dyn_comp,
                 ..
             } => {
+                if self.stage != CompileStage::Fragment || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::SampleMask store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 if comp.unwrap_or(0) == 0 {
                     let non_null = self
                         .fb
@@ -3494,8 +3551,15 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::PointSize,
+                is_output,
                 ..
             } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::PointSize store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 let non_null = self
                     .fb
                     .ins()
@@ -3519,8 +3583,15 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::Layer,
+                is_output,
                 ..
-            } if self.stage == CompileStage::Vertex => {
+            } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::Layer store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 self.gs_writes_layer = true;
                 let non_null = self
                     .fb
@@ -3545,8 +3616,15 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::ViewportIndex,
+                is_output,
                 ..
             } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::ViewportIndex store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 self.gs_writes_viewport_index = true;
                 let non_null = self
                     .fb
@@ -3571,11 +3649,18 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::ClipDistance,
+                is_output,
                 comp,
                 dyn_comp,
                 arr_len,
                 ..
             } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::ClipDistance store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 let start = comp.unwrap_or(0);
                 let non_null = self
                     .fb
@@ -3637,11 +3722,18 @@ impl<'a> WaveLowerer<'a> {
             }
             PtrVal::Builtin {
                 builtin: BuiltIn::CullDistance,
+                is_output,
                 comp,
                 dyn_comp,
                 arr_len,
                 ..
             } => {
+                if self.stage != CompileStage::Vertex || !is_output {
+                    return Err(CompileError::Unsupported(format!(
+                        "BuiltIn::CullDistance store is not valid in {:?} stage (output={is_output})",
+                        self.stage
+                    )));
+                }
                 let start = comp.unwrap_or(0);
                 let non_null = self
                     .fb
@@ -3962,6 +4054,12 @@ impl<'a> WaveLowerer<'a> {
                 matrix_stride,
                 row_major,
             } => {
+                if self.stage != CompileStage::Compute {
+                    return Err(CompileError::Unsupported(format!(
+                        "StorageClass::Workgroup store is not valid in {:?} stage",
+                        self.stage
+                    )));
+                }
                 let bo = self.fb.use_var(byte_offset);
                 let mut cursor = 0usize;
                 self.emit_store_typed_mem(

@@ -781,6 +781,8 @@ impl VrooomDriver {
             return;
         }
         let dev = &*cb.device;
+        #[cfg(feature = "hardened")]
+        let _host_slab_guard = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let tpl_h = GenHandle::from_raw_handle(descriptor_update_template);
         let Some(tpl) = dev
             .pools

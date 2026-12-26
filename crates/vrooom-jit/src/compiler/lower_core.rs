@@ -3047,6 +3047,11 @@ impl<'a> WaveLowerer<'a> {
                 Ok((out, Some((bases, ends))))
             }
             PtrVal::Workgroup { byte_offset, .. } => {
+                if self.stage != CompileStage::Compute {
+                    return Err(CompileError::Unsupported(
+                        "Workgroup storage class is only valid in Compute shaders".into(),
+                    ));
+                }
                 let not_null = self
                     .fb
                     .ins()
@@ -3152,11 +3157,36 @@ impl<'a> WaveLowerer<'a> {
                 }) => Ok(SimdVal::Scalar(self.splat_i32((*bits as u16) as i32))),
                 _ => Ok(SimdVal::Scalar(self.splat_i32(*bits as i32))),
             },
-            SpirvConst::Composite { constituents, .. } => {
+            SpirvConst::Composite { ty_id, constituents } => {
                 let mut out = Vec::with_capacity(constituents.len());
-                for &cid in constituents {
-                    let v = self.eval_val(cid)?;
-                    out.extend(v.as_components());
+                let elem_tys: Option<Vec<u32>> = match self.spv.types.get(ty_id) {
+                    Some(SpirvType::Vector { elem_ty, count }) => {
+                        Some(vec![*elem_ty; *count as usize])
+                    }
+                    Some(SpirvType::Matrix { col_ty, col_count }) => {
+                        Some(vec![*col_ty; *col_count as usize])
+                    }
+                    Some(SpirvType::Array { elem_ty, .. }) => {
+                        Some(vec![*elem_ty; constituents.len()])
+                    }
+                    Some(SpirvType::Struct { member_tys, .. }) => Some(member_tys.clone()),
+                    _ => None,
+                };
+                for (i, &cid) in constituents.iter().enumerate() {
+                    if cid == 0 {
+                        // Null/undef constituent (e.g. from OpSpecConstantOp CompositeInsert
+                        // into OpConstantNull / OpUndef).
+                        if let Some(slot_ty) = elem_tys.as_ref().and_then(|ts| ts.get(i).copied()) {
+                            for vty in self.type_component_types(slot_ty) {
+                                out.push(self.zero_vec(vty));
+                            }
+                        } else {
+                            out.push(self.zero_vec(types::I32X4));
+                        }
+                    } else {
+                        let v = self.eval_val(cid)?;
+                        out.extend(v.as_components());
+                    }
                 }
                 Ok(SimdVal::Vector(out))
             }
@@ -3170,6 +3200,109 @@ impl<'a> WaveLowerer<'a> {
                     Ok(SimdVal::Vector(vals))
                 }
             }
+        }
+    }
+
+    /// Returns whether `builtin` with direction `is_output` (`StorageClass::Output` vs `Input`)
+    /// is valid in `stage`. Enforces strict stage isolation so a shader cannot access another
+    /// stage's context fields.
+    pub(super) fn builtin_allowed_for_stage(
+        stage: CompileStage,
+        builtin: BuiltIn,
+        is_output: bool,
+    ) -> bool {
+        if !is_output
+            && matches!(
+                builtin,
+                BuiltIn::SubgroupSize
+                    | BuiltIn::SubgroupMaxSize
+                    | BuiltIn::SubgroupLocalInvocationId
+                    | BuiltIn::SubgroupEqMask
+                    | BuiltIn::SubgroupGeMask
+                    | BuiltIn::SubgroupGtMask
+                    | BuiltIn::SubgroupLeMask
+                    | BuiltIn::SubgroupLtMask
+                    | BuiltIn::DeviceIndex
+            )
+        {
+            return true;
+        }
+        match (stage, is_output) {
+            (CompileStage::Compute, false) => matches!(
+                builtin,
+                BuiltIn::NumWorkgroups
+                    | BuiltIn::WorkgroupSize
+                    | BuiltIn::WorkgroupId
+                    | BuiltIn::LocalInvocationId
+                    | BuiltIn::GlobalInvocationId
+                    | BuiltIn::LocalInvocationIndex
+                    | BuiltIn::SubgroupId
+                    | BuiltIn::NumSubgroups
+                    | BuiltIn::NumEnqueuedSubgroups
+            ),
+            (CompileStage::Compute, true) => false,
+            (CompileStage::Vertex, false) => matches!(
+                builtin,
+                BuiltIn::VertexIndex
+                    | BuiltIn::VertexId
+                    | BuiltIn::InstanceIndex
+                    | BuiltIn::InstanceId
+                    | BuiltIn::BaseVertex
+                    | BuiltIn::BaseInstance
+                    | BuiltIn::DrawIndex
+                    | BuiltIn::ViewIndex
+            ),
+            (CompileStage::Vertex, true) => matches!(
+                builtin,
+                BuiltIn::Position
+                    | BuiltIn::PointSize
+                    | BuiltIn::ClipDistance
+                    | BuiltIn::CullDistance
+                    | BuiltIn::Layer
+                    | BuiltIn::ViewportIndex
+            ),
+            (CompileStage::Geometry, false) => matches!(
+                builtin,
+                // Per-vertex GS inputs (`Position`/`PointSize`/`ClipDistance`/`CullDistance`)
+                // are always arrays (`gl_in[]`) and route through `GsInputArray`/`GsInputBuiltin`,
+                // never `PtrVal::Builtin`.
+                BuiltIn::PrimitiveId | BuiltIn::InvocationId | BuiltIn::ViewIndex
+            ),
+            (CompileStage::Geometry, true) => matches!(
+                builtin,
+                BuiltIn::Position
+                    | BuiltIn::PointSize
+                    | BuiltIn::ClipDistance
+                    | BuiltIn::CullDistance
+                    | BuiltIn::PrimitiveId
+                    | BuiltIn::Layer
+                    | BuiltIn::ViewportIndex
+            ),
+            (CompileStage::Fragment, false) => matches!(
+                builtin,
+                BuiltIn::FragCoord
+                    | BuiltIn::PointCoord
+                    | BuiltIn::FrontFacing
+                    | BuiltIn::PrimitiveId
+                    | BuiltIn::Layer
+                    | BuiltIn::ViewportIndex
+                    | BuiltIn::SampleId
+                    | BuiltIn::SamplePosition
+                    | BuiltIn::SampleMask
+                    | BuiltIn::HelperInvocation
+                    | BuiltIn::ClipDistance
+                    | BuiltIn::CullDistance
+                    | BuiltIn::ViewIndex
+                    | BuiltIn::BaryCoordKHR
+                    | BuiltIn::BaryCoordNoPerspKHR
+                    | BuiltIn::FragSizeEXT
+                    | BuiltIn::FragInvocationCountEXT
+                    | BuiltIn::ShadingRateKHR
+            ),
+            (CompileStage::Fragment, true) => matches!(
+                builtin,
+                BuiltIn::FragDepth | BuiltIn::FragStencilRefEXT | BuiltIn::SampleMask
+            ),
         }
     }
 

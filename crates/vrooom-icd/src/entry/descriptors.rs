@@ -238,6 +238,7 @@ impl VrooomDriver {
                 dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 if detached {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     let _removed = dev
                         .pools
                         .samplers
@@ -814,6 +815,7 @@ impl VrooomDriver {
                         }
                         if !allocated.is_empty() {
                             dev.cp_shared.wait_cp_idle();
+                            dev.pools.drain_hardened_host_readers();
                             let mut sets = dev.pools.desc_sets.lock().unpoisoned();
                             for sh in allocated {
                                 sets.finish_detached_recycle(
@@ -874,6 +876,7 @@ impl VrooomDriver {
                     }
                     if !sets_to_free.is_empty() {
                         dev.cp_shared.wait_cp_idle();
+                        dev.pools.drain_hardened_host_readers();
                         let mut sets = dev.pools.desc_sets.lock().unpoisoned();
                         for sh in sets_to_free {
                             sets.finish_detached_recycle(
@@ -977,7 +980,7 @@ impl VrooomDriver {
             };
 
             let Some((slot, gen)) = sets.alloc_reused(DescriptorSetSlot::default, |ds_slot| {
-                let ds = ds_slot.inner.get_mut().unpoisoned();
+                let mut ds = ds_slot.inner.write().unpoisoned();
                 ds.layout = lh;
                 if let Some(layout) = layout_opt {
                     ds.dynamic_count = layout.dynamic_count as u8;
@@ -1056,21 +1059,52 @@ impl VrooomDriver {
                 }
             }) else {
                 // Roll back any sets allocated earlier in this call per Vulkan spec.
-                if let Some(ref mut pool) = pool_opt {
-                    for prev in pool.allocated_sets.drain(prev_pool_len..) {
-                        sets.remove_recycle(
-                            prev.slot(),
-                            prev.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+                #[cfg(feature = "hardened")]
+                {
+                    let mut detached_slots = Vec::new();
+                    if let Some(ref mut pool) = pool_opt {
+                        for prev in pool.allocated_sets.drain(prev_pool_len..) {
+                            if sets.detach(prev.slot(), prev.generation()) {
+                                detached_slots.push(prev.slot());
+                            }
+                        }
+                    } else {
+                        for prev in fallback_handles {
+                            if sets.detach(prev.slot(), prev.generation()) {
+                                detached_slots.push(prev.slot());
+                            }
+                        }
                     }
-                } else {
-                    for prev in fallback_handles {
-                        sets.remove_recycle(
-                            prev.slot(),
-                            prev.generation(),
-                            DescriptorSetSlot::reset_for_reuse,
-                        );
+                    drop(sets);
+                    drop(pools);
+                    drop(layouts);
+                    if !detached_slots.is_empty() {
+                        dev.cp_shared.wait_cp_idle();
+                        dev.pools.drain_hardened_host_readers();
+                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
+                        for slot in detached_slots {
+                            sets.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
+                        }
+                    }
+                }
+                #[cfg(not(feature = "hardened"))]
+                {
+                    if let Some(ref mut pool) = pool_opt {
+                        for prev in pool.allocated_sets.drain(prev_pool_len..) {
+                            sets.remove_recycle(
+                                prev.slot(),
+                                prev.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
+                    } else {
+                        for prev in fallback_handles {
+                            sets.remove_recycle(
+                                prev.slot(),
+                                prev.generation(),
+                                DescriptorSetSlot::reset_for_reuse,
+                            );
+                        }
                     }
                 }
                 stats::STATS.desc_sets_fail.fetch_add(1, Ordering::Relaxed);
@@ -1140,6 +1174,7 @@ impl VrooomDriver {
                 }
                 if n_detached > 0 {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     let mut sets = dev.pools.desc_sets.lock().unpoisoned();
                     for &slot in &detached[..n_detached] {
                         sets.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
@@ -1206,6 +1241,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let pools = &dev.pools;
+        #[cfg(feature = "hardened")]
+        let _host_slab_guard = pools.hardened_host_read_lock.read().unpoisoned();
 
         // Lock-free updates using ConcurrentSlab: per Vulkan §14.2.5, host access to
         // `pDescriptorWrites[i].dstSet` and `pDescriptorCopies[i].dstSet` is externally
@@ -1785,6 +1822,7 @@ impl VrooomDriver {
                     .detach(h.slot(), h.generation());
                 if detached {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     let _removed = dev
                         .pools
                         .desc_update_templates
@@ -1820,6 +1858,8 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let pools = &dev.pools;
+        #[cfg(feature = "hardened")]
+        let _host_slab_guard = pools.hardened_host_read_lock.read().unpoisoned();
         let Some(tpl_h) = typed_handle(
             descriptor_update_template,
             HandleKind::DescriptorUpdateTemplate,

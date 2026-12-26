@@ -148,6 +148,11 @@ pub(crate) fn scrub_freed_memory_range(
         let a = p as u64;
         a >= mem_ptr && a < mem_end
     };
+    // Hold the exclusive host-reader lock across all slab scrubs so no concurrent
+    // `vkUpdateDescriptorSets` / template update holds a lock-free `&T` while we mutate
+    // `buffers`/`image_views`/`buffer_views`, and no host thread can copy a stale pointer
+    // into `desc_sets` after `desc_sets` is scrubbed.
+    let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
     vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
     dev.pools.buffers.lock().unpoisoned().for_each_live_mut(|b| {
         if in_mem(b.bound_ptr) {
@@ -203,8 +208,8 @@ pub(crate) fn scrub_freed_memory_range(
         }
     });
     {
-        let mut ds_slab = dev.pools.desc_sets.lock().unpoisoned();
-        ds_slab.for_each_live_mut(|slot| {
+        let ds_slab = dev.pools.desc_sets.lock().unpoisoned();
+        ds_slab.for_each_live_ref(|slot| {
             let mut ds = slot.inner.write().unpoisoned();
             let mut mutated = false;
             for b in &mut ds.buffers {
@@ -1129,6 +1134,7 @@ impl VrooomDriver {
                 dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 if detached {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     dev.pools
                         .buffers
                         .lock()
@@ -1256,6 +1262,8 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
+        #[cfg(feature = "hardened")]
+        let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
         let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -1268,6 +1276,8 @@ impl VrooomDriver {
         let b_addr = buf.bound_ptr as u64;
         let b_sz = buf.bound_size;
         drop(bufs);
+        #[cfg(feature = "hardened")]
+        drop(_host_w);
         dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
         if b_sz > 0 {
             emit_address_binding_report(
@@ -2743,6 +2753,7 @@ impl VrooomDriver {
                 dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 if detached {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     let _removed = dev
                         .pools
                         .image_views
@@ -2827,6 +2838,7 @@ impl VrooomDriver {
                 dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
                 if detached {
                     dev.cp_shared.wait_cp_idle();
+                    dev.pools.drain_hardened_host_readers();
                     let _removed = dev
                         .pools
                         .buffer_views

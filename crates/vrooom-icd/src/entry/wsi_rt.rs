@@ -681,6 +681,7 @@ impl VrooomDriver {
                     return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                 };
                 sc.image_handles[i] = GenHandle::pack(HandleKind::Image, slot, gen);
+                sc.image_spans[i] = (m.ptr as u64, m.size as u64);
             }
         }
 
@@ -718,7 +719,6 @@ impl VrooomDriver {
         if device.is_null() || swapchain.is_null() {
             return;
         }
-        let _ = Self::device_wait_idle(device);
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(swapchain);
         dev.pools
@@ -726,6 +726,9 @@ impl VrooomDriver {
         if !h.matches_kind(HandleKind::SwapchainKHR) {
             return;
         }
+        // Unpublish swapchain and its image handles FIRST, scrub any cached views/descriptors
+        // pointing at their mapped backing memory, drain CP + host readers, invalidate caches,
+        // and only THEN drop `SwapchainState` (which unmaps SHM/DMA-BUF backing storage).
         let removed = dev
             .pools
             .swapchains
@@ -733,13 +736,31 @@ impl VrooomDriver {
             .unpoisoned()
             .remove(h.slot(), h.generation());
         if let Some(sc) = removed {
-            let mut imgs = dev.pools.images.lock().unpoisoned();
-            for i in 0..sc.image_count {
-                let ih = sc.image_handles[i];
-                dev.pools
-                    .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, ih.0);
-                imgs.remove(ih.slot(), ih.generation());
+            {
+                let mut imgs = dev.pools.images.lock().unpoisoned();
+                for i in 0..sc.image_count {
+                    let ih = sc.image_handles[i];
+                    dev.pools
+                        .remove_object_name(sys::VK_OBJECT_TYPE_IMAGE, ih.0);
+                    imgs.remove(ih.slot(), ih.generation());
+                }
             }
+            for &(ptr, size) in &sc.image_spans[..sc.image_count] {
+                if ptr != 0 && size > 0 {
+                    #[cfg(feature = "hardened")]
+                    crate::entry::resources::scrub_freed_memory_range(dev, ptr, size, None);
+                    vrooom_jit::unregister_device_memory_range(ptr, size);
+                }
+            }
+            dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);
+            dev.pools.descriptor_epoch.fetch_add(1, Ordering::Release);
+            dev.cp_shared.mem_free_epoch.fetch_add(1, Ordering::Release);
+            dev.cp_shared.wait_cp_idle();
+            #[cfg(feature = "hardened")]
+            dev.pools.drain_hardened_host_readers();
+            vrooom_jit::SharedCachePool::invalidate_textures_if_init();
+            dev.cp_shared.graphics_arena.bump_track_epoch();
+            drop(sc);
         }
     }
 
@@ -1917,7 +1938,7 @@ impl VrooomDriver {
                 match query_type {
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
                     | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => {
-                        vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size)
+                        vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
                     }
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => {
                         vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
@@ -1925,7 +1946,7 @@ impl VrooomDriver {
                     sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => {
                         vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
                     }
-                    _ => vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size),
+                    _ => vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size),
                 }
             } else {
                 0

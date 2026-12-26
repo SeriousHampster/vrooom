@@ -1350,17 +1350,36 @@ pub unsafe fn build_tlas_ext(
 // Copy, Compaction, Serialization & Query Helpers
 // ============================================================================
 
-/// Read compacted byte size of a built AS.
-pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
-    if as_ptr.is_null() {
-        return size_of::<AsHeader>() as u64;
+/// Read compacted byte size of a built AS, bounded to `max_bytes` of valid AS storage.
+/// Returns `0` if `as_ptr` is null, unregistered (under `--features hardened`), or smaller
+/// than `size_of::<AsHeader>()`.
+pub unsafe fn query_compacted_size_bounded(as_ptr: *const u8, max_bytes: u64) -> u64 {
+    let hdr_sz = size_of::<AsHeader>() as u64;
+    if as_ptr.is_null() || max_bytes < hdr_sz {
+        return 0;
     }
+    #[cfg(feature = "hardened")]
+    let max_bytes = {
+        let Some(reg_sz) = crate::runtime::validate_as_ptr(as_ptr as u64) else {
+            return 0;
+        };
+        let eff = max_bytes.min(reg_sz);
+        if eff < hdr_sz {
+            return 0;
+        }
+        eff
+    };
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
     if hdr.magic == AS_MAGIC_BLAS || hdr.magic == AS_MAGIC_TLAS {
-        hdr.used_bytes.max(size_of::<AsHeader>() as u64)
+        hdr.used_bytes.max(hdr_sz).min(max_bytes)
     } else {
-        size_of::<AsHeader>() as u64
+        hdr_sz.min(max_bytes)
     }
+}
+
+/// Read compacted byte size of a built AS.
+pub unsafe fn query_compacted_size(as_ptr: *const u8) -> u64 {
+    query_compacted_size_bounded(as_ptr, u64::MAX)
 }
 
 /// Collect all active (non-zero) BLAS pointers referenced by a TLAS in instance order
@@ -1436,7 +1455,7 @@ pub unsafe fn copy_as_bounded(src_ptr: *const u8, src_size: u64, dst_ptr: *mut u
     {
         return;
     }
-    let bytes = query_compacted_size(src_ptr).min(src_size).min(dst_size) as usize;
+    let bytes = query_compacted_size_bounded(src_ptr, src_size).min(dst_size) as usize;
     if bytes > 0 {
         core::ptr::copy(src_ptr, dst_ptr, bytes);
     }
@@ -3884,5 +3903,33 @@ mod tests {
                 "zero-prim AS with huge prims_offset must safely clear HAS_AABBS"
             );
         }
+    }
+
+    #[test]
+    fn query_compacted_size_bounded_handles_short_and_valid_buffers() {
+        let short_buf = [0u8; 4];
+        unsafe {
+            assert_eq!(query_compacted_size_bounded(core::ptr::null(), 4096), 0);
+            assert_eq!(
+                query_compacted_size_bounded(short_buf.as_ptr(), short_buf.len() as u64),
+                0
+            );
+        }
+
+        let hdr = AsHeader {
+            magic: AS_MAGIC_BLAS,
+            version: AS_FORMAT_VERSION,
+            used_bytes: 512,
+            ..AsHeader::default()
+        };
+        let ptr = (&hdr as *const AsHeader) as *const u8;
+        let hdr_sz = size_of::<AsHeader>() as u64;
+        crate::runtime::register_as_range(ptr as u64, 1024);
+        unsafe {
+            assert_eq!(query_compacted_size_bounded(ptr, 1024), 512);
+            assert_eq!(query_compacted_size_bounded(ptr, hdr_sz), hdr_sz);
+            assert_eq!(query_compacted_size_bounded(ptr, hdr_sz - 1), 0);
+        }
+        crate::runtime::unregister_as_range(ptr as u64);
     }
 }

@@ -694,15 +694,20 @@ impl CpTokenSink<'_> {
         let fb_layers = self.state.active_fb_layers.max(1);
         let is_line_draw = eff_polygon_mode == sys::VK_POLYGON_MODE_LINE
             || matches!(gs.output_topology, GeomOutputTopology::LineStrip);
-        let invocations = gs.invocations.max(1);
+        let invocations = gs
+            .invocations
+            .clamp(1, vrooom_spirv::MAX_GEOMETRY_INVOCATIONS);
+        let max_vertices = gs
+            .max_vertices
+            .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES);
         let mut gs_ctx = GeometryWaveContext::default();
         gs_ctx.in_verts = prim_verts.as_ptr();
         gs_ctx.in_vert_count = prim_verts.len() as u32;
         gs_ctx.in_prim_id = in_prim_id;
-        gs_ctx.max_vertices = gs.max_vertices;
+        gs_ctx.max_vertices = max_vertices;
         gs_ctx.out_varying_count = active_varyings as u32;
         gs_ctx.out_buf = out_verts.as_mut_ptr();
-        gs_ctx.out_cap = out_verts.len() as u32;
+        gs_ctx.out_cap = out_verts.len().min(u32::MAX as usize) as u32;
         gs_ctx.descriptors = desc_ptr_for_gs;
         gs_ctx.push_constants = self.state.push_constants.as_ptr();
         gs_ctx.push_constants_size = self.state.push_constants_size;
@@ -1168,9 +1173,18 @@ impl CpTokenSink<'_> {
 
         let mut run_verts = core::mem::take(&mut self.state.vs_scratch.gs_run_verts);
         let mut out_verts = core::mem::take(&mut self.state.vs_scratch.gs_out_verts);
-        let needed_out_cap = ((gs.max_vertices as usize) * 3 + 16).max(32);
+        let clamped_max_verts = gs
+            .max_vertices
+            .min(vrooom_spirv::MAX_GEOMETRY_OUTPUT_VERTICES) as usize;
+        let needed_out_cap = clamped_max_verts
+            .saturating_mul(3)
+            .saturating_add(16)
+            .max(32);
         if out_verts.len() < needed_out_cap {
-            out_verts.resize(needed_out_cap, GsOutVertex::default());
+            let add = needed_out_cap - out_verts.len();
+            if out_verts.try_reserve(add).is_ok() {
+                out_verts.resize(needed_out_cap, GsOutVertex::default());
+            }
         }
 
         let mut layer_slots = [usize::MAX; 64];

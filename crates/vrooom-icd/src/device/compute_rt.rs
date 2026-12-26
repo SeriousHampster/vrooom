@@ -592,9 +592,29 @@ pub struct DevicePools {
     pub desc_sets_write_epoch: AtomicU64,
     /// Monotonic epoch bumped whenever a pipeline is destroyed (invalidates CP bound handle cache).
     pub pipeline_epoch: AtomicU64,
+    /// Under `--features hardened`, host threads performing lock-free `ConcurrentSlab` reads
+    /// (`vkUpdateDescriptorSets`, `vkUpdateDescriptorSetWithTemplate`,
+    /// `vkCmdPushDescriptorSetWithTemplate`) hold a shared `.read()` guard while two-phase
+    /// slab reclamation and `scrub_freed_memory_range` / `bind_buffer_memory` acquire an
+    /// exclusive `.write()` guard to guarantee no host reader holds a `&T` across drop/mutation.
+    ///
+    /// Lock order (strictly acyclic):
+    /// `hardened_host_read_lock` -> `{desc_pools, desc_sets, buffers, image_views, buffer_views,
+    /// samplers, desc_update_templates}` -> `slot.inner` -> `{images, pipeline_layouts,
+    /// retained_push_layouts, accel_structs}`.
+    #[cfg(feature = "hardened")]
+    pub hardened_host_read_lock: std::sync::RwLock<()>,
 }
 
 impl DevicePools {
+    /// Drain all active host-thread lock-free slab readers before finishing a detached slab
+    /// retirement (`finish_detached_remove` / `finish_detached_recycle`).
+    #[cfg(feature = "hardened")]
+    #[inline]
+    pub fn drain_hardened_host_readers(&self) {
+        let _w = self.hardened_host_read_lock.write().unpoisoned();
+    }
+
     /// Bump `desc_sets_write_epoch` without a locked RMW instruction; caller MUST hold `desc_sets`.
     #[inline(always)]
     pub fn bump_desc_sets_epoch_locked(&self) {
@@ -672,6 +692,13 @@ pub fn resolve_as_ptr_size_with_bufs(
 }
 
 /// Lock-free resolution of `(ptr, size)` for an acceleration structure using `ConcurrentSlab`.
+///
+/// # Safety
+/// Under `--features hardened`, callers MUST hold `pools.hardened_host_read_lock.read()` (which
+/// prevents concurrent `buffers` slab reclamation, `scrub_freed_memory_range`, and
+/// `bind_buffer_memory`). Callers on the CP thread should copy `AccelerationStructureState` out
+/// of `pools.accel_structs`, drop that lock, and call `resolve_as_ptr_size` instead so lock order
+/// (`buffers` -> `accel_structs`) is never inverted.
 #[inline]
 pub unsafe fn resolve_as_ptr_size_lockfree(
     pools: &DevicePools,
@@ -1070,7 +1097,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                     match *query_type {
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR
                         | sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR => unsafe {
-                            vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size)
+                            vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size)
                         },
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR => unsafe {
                             vrooom_jit::rt::query_serialization_size_bounded(a_ptr, a_size)
@@ -1078,7 +1105,7 @@ pub fn execute_as_cmd_job(pools: &DevicePools, job: &AsCmdJob) {
                         sys::VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR => unsafe {
                             vrooom_jit::rt::query_serialization_blas_pointers_bounded(a_ptr, a_size)
                         },
-                        _ => unsafe { vrooom_jit::rt::query_compacted_size(a_ptr).min(a_size) },
+                        _ => unsafe { vrooom_jit::rt::query_compacted_size_bounded(a_ptr, a_size) },
                     }
                 } else {
                     0
@@ -1130,6 +1157,8 @@ impl DevicePools {
             descriptor_epoch: AtomicU64::new(1),
             desc_sets_write_epoch: AtomicU64::new(0),
             pipeline_epoch: AtomicU64::new(1),
+            #[cfg(feature = "hardened")]
+            hardened_host_read_lock: std::sync::RwLock::new(()),
         })
     }
 }

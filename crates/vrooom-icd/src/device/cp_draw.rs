@@ -1108,9 +1108,13 @@ impl CpTokenSink<'_> {
                         self.state.active_subpass_inputs_use_dirty_mask;
 
                     if let Some(ref gs) = pipe.gs {
-                        // Keep independent VS & GS descriptor copies in `vs_scratch` so multi-layer
-                        // state-ring wraps can never invalidate VS/GS descriptor pointers mid-draw.
+                        // Keep independent VS & GS descriptor copies and retained Arcs in
+                        // `vs_scratch` so multi-layer state-ring wraps can never invalidate
+                        // VS/GS descriptor pointers or backing ext/inline slabs mid-draw.
                         *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
+                        self.state.vs_scratch.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
+                        self.state.vs_scratch.vs_inline_ubo_refs =
+                            dst_state.inline_ubo_refs.clone();
                         if !pipe.vs.sample_sites.is_empty() {
                             pipe.vs.resolve_sampler_sites(
                                 &mut self.state.vs_scratch.vs_descriptors,
@@ -1139,9 +1143,13 @@ impl CpTokenSink<'_> {
                             );
                         }
                         if pipe.vs.writes_layer || !pipe.vs.sample_sites.is_empty() {
-                            // Keep an independent VS descriptor copy so layered state-ring
-                            // wraps cannot invalidate the VS descriptor pointer mid-draw.
+                            // Keep an independent VS descriptor copy and retained Arcs so layered
+                            // state-ring wraps cannot invalidate VS descriptors or ext/inline slabs.
                             *self.state.vs_scratch.vs_descriptors = dst_state.descriptors;
+                            self.state.vs_scratch.vs_ext_desc_refs =
+                                dst_state.ext_desc_refs.clone();
+                            self.state.vs_scratch.vs_inline_ubo_refs =
+                                dst_state.inline_ubo_refs.clone();
                             if !pipe.vs.sample_sites.is_empty() {
                                 pipe.vs.resolve_sampler_sites(
                                     &mut self.state.vs_scratch.vs_descriptors,

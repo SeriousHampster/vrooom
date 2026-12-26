@@ -21,7 +21,7 @@ pub use generated::grammar;
 pub use ir::{
     BlockTerminator, Decorations, EntryPoint, GeomInputTopology, GeomOutputTopology, MergeInfo,
     SpirvBlock, SpirvConst, SpirvFunction, SpirvInst, SpirvModule, SpirvType,
-    SpirvValidationError, SpirvVar,
+    SpirvValidationError, SpirvVar, MAX_GEOMETRY_INVOCATIONS, MAX_GEOMETRY_OUTPUT_VERTICES,
 };
 pub use grammar::{
     BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel, GlslStd450Op, Op, OpInfo,

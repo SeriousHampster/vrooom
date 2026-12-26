@@ -2735,7 +2735,12 @@ impl VrooomDriver {
             && (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) == 0;
         *p_image_format_properties = sys::VkImageFormatProperties {
             maxExtent: max_extent,
-            maxMipLevels: max_mips,
+            // The only DRM modifier is LINEAR. Its explicit plane layout accepts one mip.
+            maxMipLevels: if tiling == sys::VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT {
+                1
+            } else {
+                max_mips
+            },
             maxArrayLayers: max_layers,
             sampleCounts: if supports_4x {
                 sys::VK_SAMPLE_COUNT_1_BIT | sys::VK_SAMPLE_COUNT_4_BIT

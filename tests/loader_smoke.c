@@ -145,6 +145,28 @@ int main(void) {
         assert(modifier2.drmFormatModifierTilingFeatures == features.linearTilingFeatures);
     }
 
+    // The linear DRM modifier accepts explicit plane layouts with a single mip.
+    VkPhysicalDeviceImageDrmFormatModifierInfoEXT linear = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .drmFormatModifier = 0,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VkPhysicalDeviceImageFormatInfo2 drm_info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &linear,
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkImageFormatProperties2 limits = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(pd, &drm_info, &limits));
+    assert(limits.imageFormatProperties.maxMipLevels == 1);
+    drm_info.pNext = NULL;
+    drm_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(pd, &drm_info, &limits));
+    assert(limits.imageFormatProperties.maxMipLevels > 1);
+
     // A zero handle type must leave the external output alone. Unsupported
     // handle types must fail even when no external output was requested.
     VkPhysicalDeviceExternalImageFormatInfo external = {

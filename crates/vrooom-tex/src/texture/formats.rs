@@ -1827,8 +1827,8 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
     let flv = sv.floor();
     let x0_raw = fast_floor_i32(flu);
     let y0_raw = fast_floor_i32(flv);
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
@@ -1918,8 +1918,8 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     let flv = sv.floor();
     let x0_raw = fast_floor_i32(flu);
     let y0_raw = fast_floor_i32(flv);
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
     let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
     let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
     let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);

@@ -163,6 +163,18 @@ fn floor_to_i32x4_sat<S: Simd>(simd: S, fl: f32x4<S>) -> i32x4<S> {
     i32x4::truncate_from(fl_n.min(hi).max(lo))
 }
 
+#[inline(always)]
+fn bilinear_frac_simd<S: Simd>(simd: S, s: S::f32s, fl: S::f32s) -> S::f32s {
+    let f = s - fl;
+    f.simd_eq(f).select(f, S::f32s::splat(simd, 0.0))
+}
+
+#[inline(always)]
+fn bilinear_frac_x4<S: Simd>(simd: S, s: f32x4<S>, fl: f32x4<S>) -> f32x4<S> {
+    let f = s - fl;
+    f.simd_eq(f).select(f, f32x4::splat(simd, 0.0))
+}
+
 /// Fold a mirrored address in either a native-width wave or a four-lane quad.
 #[inline(always)]
 fn wrap_mirror<S: Simd, V: SimdInt<S, Element = i32>>(
@@ -752,8 +764,8 @@ unsafe fn sample_quad4_rgba8_unorm<
     let sv = vv.mul_add(mh_f, -half);
     let flu = su.floor();
     let flv = sv.floor();
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac_x4(simd, su, flu);
+    let fy = bilinear_frac_x4(simd, sv, flv);
     let x0_raw = floor_to_i32x4_sat(simd, flu);
     let y0_raw = floor_to_i32x4_sat(simd, flv);
     let x1_raw = x0_raw + one_i;
@@ -1632,8 +1644,8 @@ unsafe fn sample_level_vec<
     let sv = vv.mul_add(mh_f, -half);
     let flu = su.floor();
     let flv = sv.floor();
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac_simd(simd, su, flu);
+    let fy = bilinear_frac_simd(simd, sv, flv);
     let x0_raw = floor_to_i32_sat(simd, flu);
     let y0_raw = floor_to_i32_sat(simd, flv);
     let x1_raw = x0_raw + one_i;
@@ -2850,8 +2862,8 @@ unsafe fn sample_wave_cached_rgba8_inner<
             let sv = vv.mul_add(mh_v, -half);
             let flu = su.floor();
             let flv = sv.floor();
-            (su - flu).store_slice(&mut fxs[base..base + w]);
-            (sv - flv).store_slice(&mut fys[base..base + w]);
+            bilinear_frac_simd(simd, su, flu).store_slice(&mut fxs[base..base + w]);
+            bilinear_frac_simd(simd, sv, flv).store_slice(&mut fys[base..base + w]);
             let x0_raw = floor_to_i32_sat(simd, flu);
             let y0_raw = floor_to_i32_sat(simd, flv);
             let x0_v = wrap_vec::<S, ADDR, POW2>(simd, x0_raw, mw, au, zero_i, max_w_i);
@@ -3187,8 +3199,8 @@ unsafe fn sample_quad_rgba8_soa_impl<
     let sv = vv.mul_add(mh_f, -half);
     let flu = su.floor();
     let flv = sv.floor();
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac_x4(simd, su, flu);
+    let fy = bilinear_frac_x4(simd, sv, flv);
     let x0_raw = floor_to_i32x4_sat(simd, flu);
     let y0_raw = floor_to_i32x4_sat(simd, flv);
     let x0 = wrap_quad4(x0_raw, mw, pow2_w, addr_u, zero_i, max_w_i);

@@ -600,10 +600,12 @@ unsafe fn sample_chroma_implicit(
     }
     let su = cu - 0.5;
     let sv = cv - 0.5;
-    let x0 = su.floor() as i32;
-    let y0 = sv.floor() as i32;
-    let fx = su - x0 as f32;
-    let fy = sv - y0 as f32;
+    let flu = su.floor();
+    let flv = sv.floor();
+    let x0 = flu as i32;
+    let y0 = flv as i32;
+    let fx = crate::texture::bilinear_frac(su, flu);
+    let fy = crate::texture::bilinear_frac(sv, flv);
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
     let c00 = fetch_raw_chroma(img, layer, x0, y0, cw, ch, addr_u, addr_v);
@@ -661,10 +663,12 @@ pub unsafe fn sample_ycbcr_2d(
         }
         let su = fu - 0.5;
         let sv = fv - 0.5;
-        let x0 = su.floor() as i32;
-        let y0 = sv.floor() as i32;
-        let fx = su - x0 as f32;
-        let fy = sv - y0 as f32;
+        let flu = su.floor();
+        let flv = sv.floor();
+        let x0 = flu as i32;
+        let y0 = flv as i32;
+        let fx = crate::texture::bilinear_frac(su, flu);
+        let fy = crate::texture::bilinear_frac(sv, flv);
         let x1 = x0.saturating_add(1);
         let y1 = y0.saturating_add(1);
         let c00 = sample_texel(x0, y0);
@@ -700,10 +704,12 @@ pub unsafe fn sample_ycbcr_2d(
         }
         let su = fu - 0.5;
         let sv = fv - 0.5;
-        let x0 = su.floor() as i32;
-        let y0 = sv.floor() as i32;
-        let fx = su - x0 as f32;
-        let fy = sv - y0 as f32;
+        let flu = su.floor();
+        let flv = sv.floor();
+        let x0 = flu as i32;
+        let y0 = flv as i32;
+        let fx = crate::texture::bilinear_frac(su, flu);
+        let fy = crate::texture::bilinear_frac(sv, flv);
         let x1 = x0.saturating_add(1);
         let y1 = y0.saturating_add(1);
         let c00 = fetch_explicit(x0, y0);
@@ -733,10 +739,12 @@ pub unsafe fn sample_ycbcr_2d(
         } else {
             let su = fu - 0.5;
             let sv = fv - 0.5;
-            let x0 = su.floor() as i32;
-            let y0 = sv.floor() as i32;
-            let fx = su - x0 as f32;
-            let fy = sv - y0 as f32;
+            let flu = su.floor();
+            let flv = sv.floor();
+            let x0 = flu as i32;
+            let y0 = flv as i32;
+            let fx = crate::texture::bilinear_frac(su, flu);
+            let fy = crate::texture::bilinear_frac(sv, flv);
             let x1 = x0.saturating_add(1);
             let y1 = y0.saturating_add(1);
             let y00 = fetch_raw_luma(img, layer, x0, y0, mw, mh, samp.address_u, samp.address_v);

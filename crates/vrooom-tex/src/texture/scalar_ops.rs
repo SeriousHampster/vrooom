@@ -120,7 +120,7 @@ pub(super) unsafe fn sample_level_2d(
         let su = fu - 0.5;
         let flu = su.floor();
         let x0 = flu as i32;
-        let fx = su - flu;
+        let fx = bilinear_frac(su, flu);
         return lerp4(fetch_one(x0, 0), fetch_one(x0.saturating_add(1), 0), fx);
     }
 
@@ -130,8 +130,8 @@ pub(super) unsafe fn sample_level_2d(
     let flv = sv.floor();
     let x0 = flu as i32;
     let y0 = flv as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -193,8 +193,8 @@ pub(super) unsafe fn sample_level_cube_seamless(
     let flv = sv.floor();
     let x0 = flu as i32;
     let y0 = flv as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);
@@ -289,9 +289,9 @@ pub(super) unsafe fn sample_level_3d(
     let x0 = flu as i32;
     let y0 = flv as i32;
     let z0 = flw as i32;
-    let fx = su - flu;
-    let fy = sv - flv;
-    let fz = sw - flw;
+    let fx = bilinear_frac(su, flu);
+    let fy = bilinear_frac(sv, flv);
+    let fz = bilinear_frac(sw, flw);
 
     let x1 = x0.saturating_add(1);
     let y1 = y0.saturating_add(1);

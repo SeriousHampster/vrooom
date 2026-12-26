@@ -174,6 +174,15 @@ pub(super) fn clamp_lod_bias(sampler_bias: f32, shader_bias: f32) -> f32 {
     (sampler_bias + shader_bias).clamp(-MAX_SAMPLER_LOD_BIAS, MAX_SAMPLER_LOD_BIAS)
 }
 
+/// Compute bilinear fractional weight `s - floor(s)` in `[0.0, 1.0]`, sanitizing non-finite
+/// results (`±Inf - ±Inf` or `NaN - NaN`) to `0.0` so non-finite coordinates under clamped
+/// or border addressing never poison bilinear filtering with `NaN`.
+#[inline(always)]
+pub(crate) fn bilinear_frac(s: f32, fl: f32) -> f32 {
+    let f = s - fl;
+    if f.is_nan() { 0.0 } else { f }
+}
+
 // Sample flags bitfield shared with compiler.rs
 pub const SAMPLE_FLAG_EXPLICIT_LOD: u32 = 1 << 0;
 pub const SAMPLE_FLAG_DREF: u32 = 1 << 1;
@@ -234,22 +243,116 @@ mod non_finite_coord_tests {
         samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 
-        let bad_coords = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 1.0e38, -1.0e38];
+        let bad_coords = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FA0_0001), // sNaN
+            1.0e9,
+            -1.0e9,
+            1.0e38,
+            -1.0e38,
+        ];
         for &u in &bad_coords {
             for &v in &bad_coords {
                 for &linear in &[false, true] {
                     unsafe {
-                        let _ = sample_rgba8_prepared::<false>(
+                        let c1 = sample_rgba8_prepared::<false>(
                             base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
                         );
-                        let _ = sample_rgba8_srgb_prepared::<false>(
+                        let c2 = sample_rgba8_srgb_prepared::<false>(
                             base_ptr, 4, 4, 16, true, true, 2, 2, u, v, linear,
                         );
-                        let _ = sample_level_2d(
+                        let c3 = sample_level_2d(
                             &img, &samp, 0, 0, u, v, i32::MAX, i32::MIN, linear, None, false,
                         );
+                        for ch in 0..4 {
+                            assert!(!c1[ch].is_nan(), "sample_rgba8_prepared NaN for ({u},{v})");
+                            assert!(!c2[ch].is_nan(), "sample_rgba8_srgb_prepared NaN for ({u},{v})");
+                            assert!(!c3[ch].is_nan(), "sample_level_2d NaN for ({u},{v})");
+                        }
                     }
                 }
+            }
+        }
+
+        // Verify SIMD quad & wave samplers (including CLAMP_TO_BORDER) and YCbCr bilinear
+        // never produce NaN or catastrophic cancellation on ±Inf/sNaN/large coordinates.
+        let mut desc = Box::new(crate::abi::DescriptorTable::default());
+        desc.images[0][0] = img;
+        desc.samplers[0][0] = samp;
+        let u4 = [f32::from_bits(0x7FA0_0001), f32::INFINITY, f32::NEG_INFINITY, 1.0e9];
+        let v4 = [1.0, f32::NEG_INFINITY, f32::INFINITY, -1.0e9];
+        let zero4 = [0.0f32; 4];
+        let mut out_fast = [0.0f32; 16];
+        let mut out_scalar = [0.0f32; 16];
+        unsafe {
+            vrooom_sample_2d_single_mip_fast::<true, true, true>(
+                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+            );
+            vrooom_sample_2d_quad(
+                &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_scalar.as_mut_ptr(),
+            );
+        }
+        for i in 0..16 {
+            assert!(!out_fast[i].is_nan(), "fast quad sampler NaN at {i}");
+            assert!(!out_scalar[i].is_nan(), "scalar quad sampler NaN at {i}");
+        }
+
+        let mut border_samp = samp;
+        border_samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        border_samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        let mut req = crate::abi::TexWaveRequest {
+            img: &img,
+            samp: &border_samp,
+            lane_count: 8,
+            flags: 0,
+            lod_offset: 0.0,
+            active_quad_mask: 0x3,
+            _pad0: 0,
+            _pad: [0; 8],
+            data: [[0.0; 64]; 4],
+        };
+        for l in 0..4 {
+            req.data[0][l] = u4[l];
+            req.data[1][l] = v4[l];
+            req.data[0][4 + l] = u4[l];
+            req.data[1][4 + l] = v4[l];
+        }
+        let wave_fn = select_wave_2d_single(false, false, true, wave_simd::ADDR_CLAMP_BORDER);
+        unsafe { wave_fn(&mut req) };
+        for ch in 0..4 {
+            for l in 0..8 {
+                assert!(!req.data[ch][l].is_nan(), "wave border sampler NaN ch={ch} l={l}");
+            }
+        }
+
+        // YCbCr bilinear with large finite / Inf / NaN coordinates must stay finite and exact.
+        let mut ycbcr_buf = [0x80u8; 64];
+        let mut y_img = DescriptorImageBinding::default();
+        y_img.ptr = ycbcr_buf.as_mut_ptr();
+        y_img.size = ycbcr_buf.len() as u64;
+        y_img.width = 4;
+        y_img.height = 4;
+        y_img.depth = 1;
+        y_img.mip_count = 1;
+        y_img.layer_count = 1;
+        y_img.format = 1000156000; // G8B8G8R8_422_UNORM
+        y_img.bpp = 4;
+        y_img.mip_strides[0] = 8;
+        y_img.layout_kind = crate::abi::IMG_LAYOUT_YCBCR_PACKED422;
+        y_img.chroma_flags = (1 << 2) | 1;
+        let mut y_samp = samp;
+        y_samp.ycbcr_enable = 1;
+        y_samp.ycbcr_chroma_filter = VK_FILTER_LINEAR as u8;
+        for &u in &bad_coords {
+            let c = unsafe {
+                crate::ycbcr::sample_ycbcr_2d(
+                    &y_img, &y_samp, 0, 0, u, 0.5, 0, 0, true, |_, _| [0.0; 4],
+                )
+            };
+            for ch in 0..4 {
+                assert!(c[ch].is_finite(), "YCbCr non-finite output {:?} for u={u}", c);
             }
         }
     }

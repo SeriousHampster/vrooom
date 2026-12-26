@@ -444,8 +444,8 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
         let flv = sv.floor();
         let x0_raw = fast_floor_i32(flu);
         let y0_raw = fast_floor_i32(flv);
-        fxs[l] = su - flu;
-        fys[l] = sv - flv;
+        fxs[l] = bilinear_frac(su, flu);
+        fys[l] = bilinear_frac(sv, flv);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, au);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, au);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, av);
@@ -727,8 +727,8 @@ pub(super) unsafe extern "C" fn vrooom_sample_wave_cached_rgba8<
                 let flv = sv.floor();
                 let x0_raw = fast_floor_i32(flu);
                 let y0_raw = fast_floor_i32(flv);
-                fxs[l] = su - flu;
-                fys[l] = sv - flv;
+                fxs[l] = bilinear_frac(su, flu);
+                fys[l] = bilinear_frac(sv, flv);
                 let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, au);
                 let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, au);
                 let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, av);
@@ -1861,8 +1861,8 @@ pub(super) unsafe fn sample_quad_compressed_8bit_soa<const CODEC: u8, const SRGB
         let flv = sv.floor();
         let x0_raw = fast_floor_i32(flu);
         let y0_raw = fast_floor_i32(flv);
-        let fx = su - flu;
-        let fy = sv - flv;
+        let fx = bilinear_frac(su, flu);
+        let fy = bilinear_frac(sv, flv);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);
@@ -2134,8 +2134,8 @@ pub(super) unsafe fn sample_quad_astc_unorm_soa(
         let flv = sv.floor();
         let x0_raw = fast_floor_i32(flu);
         let y0_raw = fast_floor_i32(flv);
-        let fx = su - flu;
-        let fy = sv - flv;
+        let fx = bilinear_frac(su, flu);
+        let fy = bilinear_frac(sv, flv);
         let x0 = wrap_fast_2d(x0_raw, mw, pow2_w, addr_u);
         let x1 = wrap_fast_2d(x0_raw.saturating_add(1), mw, pow2_w, addr_u);
         let y0 = wrap_fast_2d(y0_raw, mh, pow2_h, addr_v);

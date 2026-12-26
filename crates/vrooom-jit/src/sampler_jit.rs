@@ -1149,12 +1149,17 @@ fn build_cranelift_sampler_kernel(
                 )
             } else {
                 let half = fb.ins().f32const(0.5);
+                let zero_f = fb.ins().f32const(0.0);
                 let su = fb.ins().fsub(fu, half);
                 let sv = fb.ins().fsub(fv, half);
                 let fl_u = fb.ins().floor(su);
                 let fl_v = fb.ins().floor(sv);
-                let fx = fb.ins().fsub(su, fl_u);
-                let fy = fb.ins().fsub(sv, fl_v);
+                let fx_raw = fb.ins().fsub(su, fl_u);
+                let fy_raw = fb.ins().fsub(sv, fl_v);
+                let fx_ok = fb.ins().fcmp(FloatCC::Equal, fx_raw, fx_raw);
+                let fy_ok = fb.ins().fcmp(FloatCC::Equal, fy_raw, fy_raw);
+                let fx = fb.ins().select(fx_ok, fx_raw, zero_f);
+                let fy = fb.ins().select(fy_ok, fy_raw, zero_f);
                 let x0 = fb.ins().fcvt_to_sint_sat(types::I32, fl_u);
                 let y0 = fb.ins().fcvt_to_sint_sat(types::I32, fl_v);
                 // Saturate `x0 + 1` so `+Inf` (`i32::MAX`) never wraps to `i32::MIN`.

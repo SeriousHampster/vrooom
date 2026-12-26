@@ -852,11 +852,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let rho_x_sq = du_dx[0] * du_dx[0] + dv_dx[0] * dv_dx[0];
                 let rho_y_sq = du_dy[0] * du_dy[0] + dv_dy[0] * dv_dy[0];
                 let rho_sq = rho_x_sq.max(rho_y_sq);
-                let base_lambda = if rho_sq <= 1e-20 {
-                    0.0
-                } else {
-                    0.5 * fast_log2_f32(rho_sq)
-                };
+                let base_lambda = 0.5 * footprint_log2(rho_sq);
                 let lambda_prime = (base_lambda + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
                 let ul = if lambda_prime <= 0.0 {
                     samp.mag_filter == VK_FILTER_LINEAR
@@ -916,11 +912,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     let rho_x_sq = du_dx[lane] * du_dx[lane] + dv_dx[lane] * dv_dx[lane];
                     let rho_y_sq = du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane];
                     let rho_sq = rho_x_sq.max(rho_y_sq);
-                    let base_lambda = if rho_sq <= 1e-20 {
-                        0.0
-                    } else {
-                        0.5 * fast_log2_f32(rho_sq)
-                    };
+                    let base_lambda = 0.5 * footprint_log2(rho_sq);
                     let bias = if has_bias { extra[lane] } else { 0.0 };
                     base_lambda + samp.mip_lod_bias + bias
                 };
@@ -1019,11 +1011,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let rho_x_sq = du_dx[0] * du_dx[0] + dv_dx[0] * dv_dx[0];
             let rho_y_sq = du_dy[0] * du_dy[0] + dv_dy[0] * dv_dy[0];
             let rho_sq = rho_x_sq.max(rho_y_sq);
-            let base_lambda = if rho_sq <= 1e-20 {
-                0.0
-            } else {
-                0.5 * fast_log2_f32(rho_sq)
-            };
+            let base_lambda = 0.5 * footprint_log2(rho_sq);
             let lambda_prime = (base_lambda + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
             let ul = if lambda_prime <= 0.0 {
                 samp.mag_filter == VK_FILTER_LINEAR
@@ -1139,7 +1127,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 (du_dy[lane] * inv_w, dv_dy[lane] * inv_h)
             };
             let rho = p_max / eta.max(1.0);
-            let base_lambda = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+            let base_lambda = footprint_log2(rho);
             let bias = if has_bias { extra[lane] } else { 0.0 };
             let raw_lod = base_lambda + samp.mip_lod_bias + bias;
             let eff_min_lod = if has_min_lod {
@@ -1227,7 +1215,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 (du_dy[lane] / base_w, dv_dy[lane] / base_h)
             };
             let rho = p_max / eta.max(1.0);
-            let base_lambda = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+            let base_lambda = footprint_log2(rho);
             base_lambda + samp.mip_lod_bias + lane_bias
         } else {
             let rho_x_sq =
@@ -1235,11 +1223,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let rho_y_sq =
                 du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane] + dw_dy[lane] * dw_dy[lane];
             let rho_sq = rho_x_sq.max(rho_y_sq);
-            let base_lambda = if rho_sq <= 1e-20 {
-                0.0
-            } else {
-                0.5 * fast_log2_f32(rho_sq)
-            };
+            let base_lambda = 0.5 * footprint_log2(rho_sq);
             base_lambda + samp.mip_lod_bias + lane_bias
         };
         let eff_min_lod = if has_min_lod {

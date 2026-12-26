@@ -200,7 +200,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
             (0.0, 0.0)
         };
         let rho = p_max / eta.max(1.0);
-        let bl = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+        let bl = footprint_log2(rho);
         (bl, au, av, n)
     } else {
         let dudx = ((u[1] - u[0]) + (u[3] - u[2])) * (0.5 * base_w);
@@ -208,11 +208,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         let dudy = ((u[2] - u[0]) + (u[3] - u[1])) * (0.5 * base_w);
         let dvdy = ((v[2] - v[0]) + (v[3] - v[1])) * (0.5 * base_h);
         let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-        let bl = if rho_sq <= 1e-20 {
-            0.0
-        } else {
-            0.5 * fast_log2_f32(rho_sq)
-        };
+        let bl = 0.5 * footprint_log2(rho_sq);
         (bl, 0.0, 0.0, 1u32)
     };
 
@@ -1297,11 +1293,7 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
         let dudy = (u2 - u0) * base_w;
         let dvdy = (v2 - v0) * base_h;
         let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-        let base_lambda = if rho_sq <= 1e-20 {
-            0.0
-        } else {
-            0.5 * fast_log2_f32(rho_sq)
-        };
+        let base_lambda = 0.5 * footprint_log2(rho_sq);
         let lod = (base_lambda + const_bias + extra_b).clamp(samp_min_lod, samp_max_lod);
         let (m0, m1, frac, use_lin) = lod_to_quad(lod);
         if m0 != m1 {
@@ -1642,7 +1634,7 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                 (0.0, 0.0)
             };
             let rho = p_max / eta.max(1.0);
-            let base_lambda = if rho <= 1e-20 { 0.0 } else { fast_log2_f32(rho) };
+            let base_lambda = footprint_log2(rho);
 
             if !has_bias || uniform_lod {
                 let bias = if has_bias { r.lod_offset } else { 0.0 };
@@ -1981,11 +1973,7 @@ unsafe fn sample_wave_compressed_impl(
                 let dudy = (u[2] - u[0]) * base_w;
                 let dvdy = (v[2] - v[0]) * base_h;
                 let rho_sq = (dudx * dudx + dvdx * dvdx).max(dudy * dudy + dvdy * dvdy);
-                let base_lambda = if rho_sq <= 1e-20 {
-                    0.0
-                } else {
-                    0.5 * fast_log2_f32(rho_sq)
-                };
+                let base_lambda = 0.5 * footprint_log2(rho_sq);
                 let bias = if has_bias {
                     if uniform_lod { r.lod_offset } else { r.data[3][base] }
                 } else {

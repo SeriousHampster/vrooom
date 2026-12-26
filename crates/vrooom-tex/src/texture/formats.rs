@@ -1732,6 +1732,17 @@ pub(super) fn fast_ceil_i32(x: f32) -> i32 {
     i.saturating_add((x > (i as f32)) as i32)
 }
 
+// A constant coordinate has lambda = -infinity before bias and sampler
+// clamping. Starting at zero would let a positive bias select a coarser mip.
+#[inline(always)]
+pub(super) fn footprint_log2(rho: f32) -> f32 {
+    if rho <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        fast_log2_f32(rho)
+    }
+}
+
 /// Fast IEEE-754 `log2(x)` for positive `x` (max error < 1e-4, ~6 cycles, zero libm FFI).
 #[inline(always)]
 pub(super) fn fast_log2_f32(x: f32) -> f32 {

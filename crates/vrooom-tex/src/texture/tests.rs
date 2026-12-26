@@ -25,6 +25,82 @@ use crate::abi::{
 };
 
 #[test]
+fn constant_uv_bias_respects_magnification_and_min_lod() {
+    // Red 2x2 base level, blue 1x1 mip. A bias of +1 cannot turn a zero
+    // footprint into minification, but minLod can still force the blue mip.
+    let mut pixels = [[255u8, 0, 0, 255]; 5];
+    pixels[4] = [0, 0, 255, 255];
+    let mut img = DescriptorImageBinding::default();
+    img.ptr = pixels.as_mut_ptr().cast();
+    img.size = 20;
+    img.width = 2;
+    img.height = 2;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.layer_count = 1;
+    img.view_type = 1;
+    img.mip_count = 2;
+    img.mip_strides[..2].copy_from_slice(&[8, 4]);
+    img.mip_offsets[1] = 16;
+    img.layer_stride = 20;
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mip_lod_bias = 1.0;
+    samp.max_lod = 1.0;
+    samp.min_filter = VK_FILTER_LINEAR;
+    let v = [0.25; 4];
+    for (step, min_lod, mip) in [(0.0, 0.0, 0), (1e-12, 0.0, 0), (0.5, 0.0, 1), (0.0, 1.0, 1)] {
+        samp.min_lod = min_lod;
+        let u = [0.0, step, 0.0, step];
+        let sample = |sampler: &DescriptorSamplerBinding, flags| {
+            let mut out = [0.0; 16];
+            sample_2d_quad_resolved::<false>(
+                &img,
+                sampler,
+                u.as_ptr(),
+                v.as_ptr(),
+                [0.0; 4].as_ptr(),
+                flags,
+                out.as_mut_ptr(),
+            );
+            // Linear filtering may introduce a small rounding error on solid colors.
+            assert!((out[0] + out[8] - 1.0).abs() < 1e-5);
+            u32::from(out[8] > 0.5)
+        };
+        assert_eq!(sample(&samp, 0), mip, "step={step}, min_lod={min_lod}");
+        // Explicit LOD zero still gets the sampler bias.
+        assert_eq!(sample(&samp, SAMPLE_FLAG_EXPLICIT_LOD), 1);
+        if step == 0.0 {
+            samp.anisotropy_enable = 1;
+            samp.max_anisotropy = 4.0;
+            assert_eq!(sample(&samp, 0), mip);
+            samp.anisotropy_enable = 0;
+        }
+
+        let plan = unsafe {
+            resolve_wave_lod_for_req(
+                &img,
+                &samp,
+                0,
+                0.0,
+                u.as_ptr(),
+                v.as_ptr(),
+                std::ptr::null(),
+                4,
+                1,
+                false,
+                false,
+                true,
+            )
+        }
+        .unwrap()
+        .unwrap();
+        assert_eq!((plan.m0[0], plan.lin[0]), (mip, mip == 1));
+    }
+}
+
+#[test]
 fn robust_oob_alpha_depends_on_format_components() {
     let mut img = DescriptorImageBinding::default();
     img.format = VK_FORMAT_R8G8B8A8_UNORM;

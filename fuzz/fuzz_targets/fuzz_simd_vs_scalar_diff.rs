@@ -1,0 +1,560 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#![no_main]
+
+use arbitrary::Arbitrary;
+use libfuzzer_sys::fuzz_target;
+use vrooom_rast::Z_ORDER_QUAD_OFFSETS;
+use vrooom_rop::rop::{
+    is_noop_alpha_over_wave, read_color_pixel_fast, resolve_rt_tile_fn, resolve_rt_wave_fn,
+    write_color_pixel_fast, TileU32,
+};
+use vrooom_rop::types::{ActiveAttachment, ColorBlendState};
+use vrooom_tex::abi::{
+    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, TexWaveRequest,
+};
+use vrooom_tex::texture::{
+    select_wave_2d_single, vrooom_sample_2d_quad, vrooom_sample_2d_single_mip_fast,
+    SAMPLE_FLAG_CONST_OFFSET,
+};
+use vrooom_vk::sys;
+
+/// Biased float generator covering normal values plus adversarial IEEE-754 edge cases
+/// (`sNaN`, `qNaN`, `±Inf`, `-0.0`, subnormals, large magnitudes).
+#[derive(Arbitrary, Debug, Copy, Clone)]
+enum EdgeF32 {
+    Raw(u32),
+    Zero,
+    NegZero,
+    One,
+    NegOne,
+    SNaN,
+    QNaN,
+    PosInf,
+    NegInf,
+    Subnormal,
+    BigPos,
+    BigNeg,
+    Unit(u8),
+}
+
+impl EdgeF32 {
+    fn to_f32(self) -> f32 {
+        match self {
+            Self::Raw(bits) => f32::from_bits(bits),
+            Self::Zero => 0.0,
+            Self::NegZero => -0.0,
+            Self::One => 1.0,
+            Self::NegOne => -1.0,
+            Self::SNaN => f32::from_bits(0x7FA0_0001),
+            Self::QNaN => f32::from_bits(0x7FC0_0001),
+            Self::PosInf => f32::INFINITY,
+            Self::NegInf => f32::NEG_INFINITY,
+            Self::Subnormal => f32::from_bits(1),
+            Self::BigPos => 1.0e30,
+            Self::BigNeg => -1.0e30,
+            Self::Unit(v) => (v as f32) / 255.0,
+        }
+    }
+}
+
+/// Biased 64-lane mask generator ensuring full-wave (`u64::MAX`) SIMD paths are hit continuously.
+#[derive(Arbitrary, Debug, Copy, Clone)]
+enum EdgeMask {
+    Full,
+    Empty,
+    HalfLo,
+    HalfHi,
+    SingleLane(u8),
+    Raw(u64),
+}
+
+impl EdgeMask {
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::Full => u64::MAX,
+            Self::Empty => 0,
+            Self::HalfLo => 0x0000_0000_FFFF_FFFF,
+            Self::HalfHi => 0xFFFF_FFFF_0000_0000,
+            Self::SingleLane(l) => 1u64 << (l & 63),
+            Self::Raw(m) => m,
+        }
+    }
+}
+
+#[derive(Arbitrary, Debug)]
+struct DiffInput {
+    case_sel: u8,
+    fmt_sel: u8,
+    blend_mode: u8,
+    write_mask: u8,
+    surviving_mask: EdgeMask,
+    unaligned_pad: bool,
+    src_r: [EdgeF32; 8],
+    src_g: [EdgeF32; 8],
+    src_b: [EdgeF32; 8],
+    src_a: [EdgeF32; 8],
+    dst_pixels: [u32; 64],
+    tex_u: [EdgeF32; 4],
+    tex_v: [EdgeF32; 4],
+    tex_linear: bool,
+    tex_bgra: bool,
+    tex_srgb: bool,
+    tex_addr_u: u8,
+    tex_addr_v: u8,
+    tex_pixels: [u32; 16],
+}
+
+const ROP_FORMATS: &[sys::VkFormat] = &[
+    sys::VK_FORMAT_R8G8B8A8_UNORM,
+    sys::VK_FORMAT_B8G8R8A8_UNORM,
+    sys::VK_FORMAT_R8G8B8A8_SRGB,
+    sys::VK_FORMAT_B8G8R8A8_SRGB,
+    sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+];
+
+fn make_blend(blend_mode: u8, write_mask: u8) -> ColorBlendState {
+    let mut b = ColorBlendState::default();
+    b.write_mask = (write_mask & 0xF) as u32;
+    match blend_mode % 3 {
+        0 => {
+            b.enable = false;
+        }
+        1 => {
+            // Standard alpha-over
+            b.enable = true;
+            b.src_color = sys::VK_BLEND_FACTOR_SRC_ALPHA;
+            b.dst_color = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            b.color_op = sys::VK_BLEND_OP_ADD;
+            b.src_alpha = sys::VK_BLEND_FACTOR_ONE;
+            b.dst_alpha = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            b.alpha_op = sys::VK_BLEND_OP_ADD;
+        }
+        _ => {
+            // Premultiplied alpha-over
+            b.enable = true;
+            b.src_color = sys::VK_BLEND_FACTOR_ONE;
+            b.dst_color = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            b.color_op = sys::VK_BLEND_OP_ADD;
+            b.src_alpha = sys::VK_BLEND_FACTOR_ONE;
+            b.dst_alpha = sys::VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            b.alpha_op = sys::VK_BLEND_OP_ADD;
+        }
+    }
+    b
+}
+
+fn check_packed_lsb_within(fmt: sys::VkFormat, a: u32, b: u32, max_lsb: u32) -> bool {
+    if fmt == sys::VK_FORMAT_A2B10G10R10_UNORM_PACK32 {
+        (a & 0x3FF).abs_diff(b & 0x3FF) <= max_lsb
+            && ((a >> 10) & 0x3FF).abs_diff((b >> 10) & 0x3FF) <= max_lsb
+            && ((a >> 20) & 0x3FF).abs_diff((b >> 20) & 0x3FF) <= max_lsb
+            && ((a >> 30) & 0x3).abs_diff((b >> 30) & 0x3) <= max_lsb
+    } else {
+        (a & 0xFF).abs_diff(b & 0xFF) <= max_lsb
+            && ((a >> 8) & 0xFF).abs_diff((b >> 8) & 0xFF) <= max_lsb
+            && ((a >> 16) & 0xFF).abs_diff((b >> 16) & 0xFF) <= max_lsb
+            && ((a >> 24) & 0xFF).abs_diff((b >> 24) & 0xFF) <= max_lsb
+    }
+}
+
+fuzz_target!(|input: DiffInput| {
+    let surviving_mask = input.surviving_mask.to_u64();
+    match input.case_sel % 3 {
+        0 => {
+            // Differential oracle 1: SIMD tile ROP vs Attachment wave ROP (including unaligned
+            // attachment pointers and sNaN/qNaN/±Inf inputs).
+            let fmt = ROP_FORMATS[(input.fmt_sel as usize) % ROP_FORMATS.len()];
+            let blend = make_blend(input.blend_mode, input.write_mask);
+            let Some(tile_fn) = resolve_rt_tile_fn(fmt, &blend, false) else {
+                return;
+            };
+            let wave_fn = resolve_rt_wave_fn(fmt, &blend, false);
+
+            let mut soa = [0.0f32; 256];
+            for i in 0..64 {
+                soa[i] = input.src_r[i & 7].to_f32();
+                soa[64 + i] = input.src_g[i & 7].to_f32();
+                soa[128 + i] = input.src_b[i & 7].to_f32();
+                soa[192 + i] = input.src_a[i & 7].to_f32();
+            }
+
+            // Prepare tile in quad-linear layout and matching linear 8x8 backing image
+            // (optionally at an unaligned byte offset `ptr.add(1)`).
+            let mut tile = TileU32([0u32; 64]);
+            let mut raw_img = vec![0u8; 8 * 8 * 4 + 4];
+            let pad = if input.unaligned_pad { 1 } else { 0 };
+            let img_ptr = unsafe { raw_img.as_mut_ptr().add(pad) };
+
+            for (q, &(qx, qy)) in Z_ORDER_QUAD_OFFSETS.iter().enumerate() {
+                let qx = qx as usize;
+                let qy = qy as usize;
+                for sub in 0..4usize {
+                    let px = qx + (sub & 1);
+                    let py = qy + (sub >> 1);
+                    let w = input.dst_pixels[py * 8 + px];
+                    tile.0[q * 4 + sub] = w;
+                    unsafe {
+                        core::ptr::write_unaligned(
+                            img_ptr.add((py * 8 + px) * 4) as *mut u32,
+                            w,
+                        );
+                    }
+                }
+            }
+
+            let att = ActiveAttachment {
+                ptr: img_ptr,
+                row_stride: 8 * 4,
+                width: 8,
+                height: 8,
+                format: fmt,
+                bpp: 4,
+                samples: 1,
+                ..ActiveAttachment::default()
+            };
+
+            unsafe {
+                tile_fn(
+                    tile.0.as_mut_ptr() as *mut u8,
+                    0,
+                    0,
+                    8,
+                    8,
+                    true,
+                    0,
+                    surviving_mask,
+                    &soa,
+                    core::ptr::null(),
+                    &blend,
+                    [0.0; 4],
+                    sys::VK_LOGIC_OP_COPY,
+                );
+                wave_fn(
+                    &att,
+                    0,
+                    0,
+                    0,
+                    surviving_mask,
+                    &soa,
+                    core::ptr::null(),
+                    &blend,
+                    [0.0; 4],
+                    sys::VK_LOGIC_OP_COPY,
+                );
+            }
+
+            // Compare all 64 pixels between SIMD tile path and wave attachment path.
+            for (q, &(qx, qy)) in Z_ORDER_QUAD_OFFSETS.iter().enumerate() {
+                let qx = qx as usize;
+                let qy = qy as usize;
+                for sub in 0..4usize {
+                    let px = qx + (sub & 1);
+                    let py = qy + (sub >> 1);
+                    let got_tile = tile.0[q * 4 + sub];
+                    let got_wave = unsafe {
+                        core::ptr::read_unaligned(
+                            img_ptr.add((py * 8 + px) * 4) as *const u32,
+                        )
+                    };
+                    if got_tile != got_wave {
+                        // Allow 1-LSB FMA rounding difference only on blended conversions;
+                        // opaque UNORM/sRGB/A2B10 must be bit-exact (including NaN -> 0.0).
+                        if !blend.enable {
+                            assert_eq!(
+                                got_tile, got_wave,
+                                "opaque SIMD tile vs wave mismatch at ({px},{py}) fmt={fmt:?} mask={:#x}",
+                                blend.write_mask
+                            );
+                        } else {
+                            assert!(
+                                check_packed_lsb_within(fmt, got_tile, got_wave, 1),
+                                "blended SIMD tile vs wave >1 LSB mismatch at ({px},{py}) fmt={fmt:?}: tile={got_tile:#010x} wave={got_wave:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Also smoke scalar pixel roundtrip with adversarial floats (never panics).
+            let mut scratch = [0u8; 4];
+            let rgba = [
+                input.src_r[0].to_f32(),
+                input.src_g[0].to_f32(),
+                input.src_b[0].to_f32(),
+                input.src_a[0].to_f32(),
+            ];
+            write_color_pixel_fast(scratch.as_mut_ptr(), fmt, rgba);
+            let _ = read_color_pixel_fast(scratch.as_ptr(), fmt);
+        }
+        1 => {
+            // Differential oracle 2: SIMD `is_noop_alpha_over_wave` vs exact scalar predicate
+            // across arbitrary lane counts & masks (never false-positive on NaN/non-zero alpha).
+            let mut soa = [0.0f32; 256];
+            for i in 0..64 {
+                soa[i] = input.src_r[i & 7].to_f32();
+                soa[64 + i] = input.src_g[i & 7].to_f32();
+                soa[128 + i] = input.src_b[i & 7].to_f32();
+                soa[192 + i] = input.src_a[i & 7].to_f32();
+            }
+            let fmt = if (input.fmt_sel & 1) == 0 {
+                sys::VK_FORMAT_R8G8B8A8_UNORM
+            } else {
+                sys::VK_FORMAT_R16G16B16A16_SFLOAT
+            };
+            let premul = (input.blend_mode & 1) != 0;
+            let blend = make_blend(if premul { 2 } else { 1 }, 0xF);
+            let got = is_noop_alpha_over_wave(fmt, &blend, false, surviving_mask, &soa, false);
+            let clamped = fmt == sys::VK_FORMAT_R8G8B8A8_UNORM;
+            let expected = if surviving_mask == 0 {
+                false
+            } else {
+                let mut ok = true;
+                for lane in 0..64usize {
+                    if (surviving_mask & (1u64 << lane)) != 0 {
+                        let r = soa[lane];
+                        let g = soa[64 + lane];
+                        let b = soa[128 + lane];
+                        let a = soa[192 + lane];
+                        let lane_noop = if clamped {
+                            if premul {
+                                r <= 0.0 && g <= 0.0 && b <= 0.0 && a <= 0.0
+                            } else {
+                                a <= 0.0
+                            }
+                        } else if premul {
+                            r == 0.0 && g == 0.0 && b == 0.0 && a == 0.0
+                        } else {
+                            a == 0.0 && r.is_finite() && g.is_finite() && b.is_finite()
+                        };
+                        if !lane_noop {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
+            assert_eq!(
+                got, expected,
+                "is_noop_alpha_over_wave mismatch (got={got}, expected={expected}) fmt={fmt:?} premul={premul} mask={surviving_mask:#018x}"
+            );
+        }
+        _ => {
+            // Differential oracle 3: Fast SIMD quad sampler vs scalar quad sampler on 4x4 RGBA8/BGRA8/SRGB.
+            let mut desc = Box::new(DescriptorTable::default());
+            let mut tex_buf = [0u8; 4 * 4 * 4 + 4];
+            let pad = if input.unaligned_pad { 1 } else { 0 };
+            let ptr = unsafe { tex_buf.as_mut_ptr().add(pad) };
+            for i in 0..16 {
+                unsafe {
+                    core::ptr::write_unaligned(ptr.add(i * 4) as *mut u32, input.tex_pixels[i]);
+                }
+            }
+            let fmt = match (input.tex_bgra, input.tex_srgb) {
+                (false, false) => sys::VK_FORMAT_R8G8B8A8_UNORM,
+                (true, false) => sys::VK_FORMAT_B8G8R8A8_UNORM,
+                (false, true) => sys::VK_FORMAT_R8G8B8A8_SRGB,
+                (true, true) => sys::VK_FORMAT_B8G8R8A8_SRGB,
+            };
+            let mut img = DescriptorImageBinding::default();
+            img.ptr = ptr;
+            img.size = (4 * 4 * 4) as u64;
+            img.width = 4;
+            img.height = 4;
+            img.depth = 1;
+            img.mip_count = 1;
+            img.layer_count = 1;
+            img.format = fmt;
+            img.bpp = 4;
+            img.mip_strides[0] = 4 * 4;
+            img.layer_stride = 4 * 4 * 4;
+            desc.images[0][0] = img;
+
+            // Valid address modes for `vrooom_sample_2d_single_mip_fast` (CLAMP_TO_BORDER is
+            // routed to the wave border kernel or scalar fallback, tested separately below).
+            const FAST_ADDR_MODES: [u32; 4] = [0, 1, 2, 4]; // REPEAT, MIRRORED, CLAMP_EDGE, MIRROR_CLAMP_EDGE
+            let mut samp = DescriptorSamplerBinding::default();
+            samp.mag_filter = if input.tex_linear { 1 } else { 0 };
+            samp.min_filter = samp.mag_filter;
+            samp.address_u = FAST_ADDR_MODES[(input.tex_addr_u as usize) % FAST_ADDR_MODES.len()];
+            samp.address_v = FAST_ADDR_MODES[(input.tex_addr_v as usize) % FAST_ADDR_MODES.len()];
+            desc.samplers[0][0] = samp;
+
+            let u4 = [
+                input.tex_u[0].to_f32(),
+                input.tex_u[1].to_f32(),
+                input.tex_u[2].to_f32(),
+                input.tex_u[3].to_f32(),
+            ];
+            let v4 = [
+                input.tex_v[0].to_f32(),
+                input.tex_v[1].to_f32(),
+                input.tex_v[2].to_f32(),
+                input.tex_v[3].to_f32(),
+            ];
+            let zero4 = [0.0f32; 4];
+            let mut out_fast = [0.0f32; 16];
+            let mut out_scalar = [0.0f32; 16];
+
+            unsafe {
+                match (input.tex_bgra, input.tex_srgb, input.tex_linear) {
+                    (false, false, false) => vrooom_sample_2d_single_mip_fast::<false, false, false>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (false, false, true) => vrooom_sample_2d_single_mip_fast::<false, false, true>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (true, false, false) => vrooom_sample_2d_single_mip_fast::<true, false, false>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (true, false, true) => vrooom_sample_2d_single_mip_fast::<true, false, true>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (false, true, false) => vrooom_sample_2d_single_mip_fast::<false, true, false>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (false, true, true) => vrooom_sample_2d_single_mip_fast::<false, true, true>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (true, true, false) => vrooom_sample_2d_single_mip_fast::<true, true, false>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                    (true, true, true) => vrooom_sample_2d_single_mip_fast::<true, true, true>(
+                        &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), 0, out_fast.as_mut_ptr(),
+                    ),
+                }
+                // Pass SAMPLE_FLAG_CONST_OFFSET with (ox=0, oy=0) to bypass `fast_rgba8`
+                // and force the true scalar `sample_level_2d` reference path.
+                vrooom_sample_2d_quad(
+                    &*desc, 0, 0, u4.as_ptr(), v4.as_ptr(), zero4.as_ptr(), SAMPLE_FLAG_CONST_OFFSET, out_scalar.as_mut_ptr(),
+                );
+            }
+
+            // Finite UV coordinates must match within tolerance; non-finite UVs must never produce NaN.
+            for lane in 0..4 {
+                let finite_uv = u4[lane].is_finite() && v4[lane].is_finite()
+                    && u4[lane].abs() < 1e6
+                    && v4[lane].abs() < 1e6;
+                for ch in 0..4 {
+                    let f = out_fast[ch * 4 + lane];
+                    let s = out_scalar[ch * 4 + lane];
+                    assert!(!f.is_nan(), "fast sampler produced NaN at lane {lane} ch {ch}");
+                    assert!(!s.is_nan(), "scalar sampler produced NaN at lane {lane} ch {ch}");
+                    if finite_uv {
+                        let tol = if input.tex_linear {
+                            2.0 / 255.0
+                        } else if input.tex_srgb {
+                            3.5e-4
+                        } else {
+                            1e-5
+                        };
+                        let diff = (f - s).abs();
+                        assert!(
+                            diff <= tol,
+                            "SIMD vs scalar sampler mismatch diff={diff} (fast={f}, scalar={s}) lane={lane} ch={ch} u={} v={} linear={} bgra={} srgb={} addr=({},{})",
+                            u4[lane], v4[lane], input.tex_linear, input.tex_bgra, input.tex_srgb, samp.address_u, samp.address_v
+                        );
+                    }
+                }
+            }
+
+            // Also test the 64-lane SIMD wave sampler across ALL 5 address modes (including
+            // CLAMP_TO_BORDER + standard border colors) against the scalar quad oracle.
+            let mut wave_samp = samp;
+            wave_samp.address_u = (input.tex_addr_u % 5) as u32;
+            wave_samp.address_v = (input.tex_addr_v % 5) as u32;
+            const FLOAT_BORDERS: [u32; 3] = [0, 2, 4]; // FLOAT_{TRANSPARENT_BLACK,OPAQUE_BLACK,OPAQUE_WHITE}
+            wave_samp.border_color = FLOAT_BORDERS[(input.fmt_sel as usize) % FLOAT_BORDERS.len()];
+            desc.samplers[0][0] = wave_samp;
+            let addr_mode = if wave_samp.address_u == 3 || wave_samp.address_v == 3 {
+                3u8 // ADDR_CLAMP_BORDER
+            } else if wave_samp.address_u == 0 && wave_samp.address_v == 0 {
+                0u8 // ADDR_REPEAT
+            } else if wave_samp.address_u == 2 && wave_samp.address_v == 2 {
+                1u8 // ADDR_CLAMP
+            } else {
+                2u8 // ADDR_GENERAL
+            };
+            let wave_fn = select_wave_2d_single(
+                input.tex_bgra,
+                input.tex_srgb,
+                input.tex_linear,
+                addr_mode,
+            );
+            let mut req = TexWaveRequest {
+                img: &desc.images[0][0],
+                samp: &desc.samplers[0][0],
+                lane_count: 8,
+                flags: 0,
+                lod_offset: 0.0,
+                active_quad_mask: 0x3,
+                _pad0: 0,
+                _pad: [0; 8],
+                data: [[0.0; 64]; 4],
+            };
+            for l in 0..4 {
+                req.data[0][l] = u4[l];
+                req.data[1][l] = v4[l];
+                req.data[0][4 + l] = u4[l];
+                req.data[1][4 + l] = v4[l];
+            }
+            let mut out_scalar_wave = [0.0f32; 16];
+            unsafe {
+                wave_fn(&mut req);
+                vrooom_sample_2d_quad(
+                    &*desc,
+                    0,
+                    0,
+                    u4.as_ptr(),
+                    v4.as_ptr(),
+                    zero4.as_ptr(),
+                    SAMPLE_FLAG_CONST_OFFSET,
+                    out_scalar_wave.as_mut_ptr(),
+                );
+            }
+            for lane in 0..4 {
+                let finite_uv = u4[lane].is_finite()
+                    && v4[lane].is_finite()
+                    && u4[lane].abs() < 1e6
+                    && v4[lane].abs() < 1e6;
+                for ch in 0..4 {
+                    let w0 = req.data[ch][lane];
+                    let w1 = req.data[ch][4 + lane];
+                    let s = out_scalar_wave[ch * 4 + lane];
+                    assert!(!w0.is_nan(), "wave sampler produced NaN at lane {lane} ch {ch}");
+                    assert!(!w1.is_nan(), "wave sampler produced NaN at lane {} ch {ch}", 4 + lane);
+                    assert!(!s.is_nan(), "scalar border sampler produced NaN at lane {lane} ch {ch}");
+                    assert_eq!(w0.to_bits(), w1.to_bits(), "wave quad-0 vs quad-1 mismatch");
+                    if finite_uv {
+                        let tol = if input.tex_linear {
+                            2.0 / 255.0
+                        } else if input.tex_srgb {
+                            3.5e-4
+                        } else {
+                            1e-5
+                        };
+                        let diff = (w0 - s).abs();
+                        assert!(
+                            diff <= tol,
+                            "wave SIMD vs scalar sampler mismatch diff={diff} (wave={w0}, scalar={s}) lane={lane} ch={ch} u={} v={} linear={} bgra={} srgb={} addr=({},{}) border={}",
+                            u4[lane], v4[lane], input.tex_linear, input.tex_bgra, input.tex_srgb, wave_samp.address_u, wave_samp.address_v, wave_samp.border_color
+                        );
+                    }
+                }
+            }
+        }
+    }
+});

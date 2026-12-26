@@ -433,6 +433,11 @@ mod pb {
 #[path = "perfetto_ipc.rs"]
 mod ipc;
 
+#[cfg(all(feature = "perfetto", unix))]
+pub(crate) fn fuzz_probe_ipc_bytes(data: &[u8]) {
+    ipc::fuzz_probe_ipc_bytes(data);
+}
+
 #[cfg(feature = "perfetto")]
 mod imp {
     use super::pb::PbBuf;

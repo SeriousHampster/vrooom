@@ -1835,6 +1835,21 @@ fn connect_unix_socket(path: &str) -> Option<RawFd> {
     Some(fd)
 }
 
+/// Exercises protobuf wire decoding (`PbReader`), `DataSourceConfig`, and `TrackEventFilter`
+/// parsing on untrusted bytes without touching sockets or OS FDs.
+pub(crate) fn fuzz_probe_ipc_bytes(data: &[u8]) {
+    let _ = parse_data_source_config(data);
+    let _ = TrackEventFilter::parse(data);
+    let mut r = PbReader::new(data);
+    let mut steps = 0usize;
+    while let Some((_, wt)) = r.next_tag() {
+        steps += 1;
+        if steps > 4096 || !r.skip(wt) {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -53,7 +53,7 @@ jobs:
               echo "Missing Apache 2.0 license header: $f" >&2
               missing=$((missing + 1))
             fi
-          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'tests/*.c' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'android/*.c')
+          done < <(git ls-files 'crates/*.rs' 'crates/*.c' 'crates/*.h' 'fuzz/fuzz_targets/*.rs' 'tests/*.c' 'tools/*.c' 'scripts/*.sh' 'scripts/*.py' 'android/*.c')
           if [[ "$missing" -ne 0 ]]; then
             echo "ERROR: $missing source file(s) missing Apache 2.0 license headers." >&2
             exit 1

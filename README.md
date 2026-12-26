@@ -11,7 +11,7 @@
 - **Out-of-Order Multicore Scheduler**: Per-device Command Processor (CP) thread + fixed-size worker pool (`SuperTileScheduler` supporting up to 8K render targets, `ParallelGeomBatch`, dedicated `ComputeUnit`s with 64 KiB LDS) with adaptive backpressure ("join the party").
 - **Configurable Wide-Wave SIMD & Variable Subgroups via Cranelift**: Logical wave widths (`W ∈ {4, 16, 64}` — 1 quad, 4×4 half-tile, or full 8×8 tile) lowered to 128-bit Cranelift `F32X4`/`I32X4` vectors, variable compute subgroup sizes (`4/8/16/32/64` via `VK_EXT_subgroup_size_control`), SIMD integer dot-product (`OpSDot`/`*AccSat`) & ML compute ops, `depthBounds`, 4× MSAA, `multiViewport` (16 viewports), Geometry Shaders, Transform Feedback, BC1–BC7/ASTC/ETC2/YCbCr, `VK_EXT_memory_budget`, and `VK_KHR_ray_query` / `VK_KHR_acceleration_structure`.
 - **Desktop & Android WSI**: Wayland (`VK_KHR_wayland_surface`, `zwp_linux_dmabuf_v1` + `wl_shm` fallback), X11 (`VK_KHR_xcb_surface` & `VK_KHR_xlib_surface`, `MIT-SHM` + `xcb_put_image`), `VK_EXT_headless_surface` for CI/CTS, and Android 18 SP-HAL (`vulkan.vrooom.so`).
-- **Optional Cargo Features**: `--features hardened` (runtime BDA/AS/texture/loop-fuel sandboxing for untrusted shaders), `--features perfetto` (standalone `.pftrace`, `traced` ProducerPort IPC, `VK_EXT_debug_utils` label/marker forwarding, and Android ATrace), and `--features workload-hist` (texture/ROP profiling histograms).
+- **Optional Cargo Features**: `--features hardened` (best-effort runtime BDA/AS/texture/loop-fuel bounds and validation checks), `--features perfetto` (standalone `.pftrace`, `traced` ProducerPort IPC, `VK_EXT_debug_utils` label/marker forwarding, and Android ATrace), and `--features workload-hist` (texture/ROP profiling histograms).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for the full architecture, [AGENTS.md](AGENTS.md) for the 9-crate module map and invariants, or explore the interactive 3D [**VROOOM Explainer for Humans**](docs/explainer/index.html) (`docs/explainer/index.html` — built with Three.js, light/dark themes, and live GPU pipeline animations).
 
@@ -64,3 +64,5 @@ Eligibility for the [Google Open Source Software Vulnerability Rewards Program](
 ## License
 
 VROOOM is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+
+This is an experimental project and not an officially supported Google product.

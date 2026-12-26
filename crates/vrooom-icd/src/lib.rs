@@ -41,6 +41,22 @@ mod stats;
 pub mod sync_file;
 mod wsi;
 
+/// Entrypoints for out-of-workspace fuzzing harnesses (`fuzz/`).
+#[doc(hidden)]
+pub mod fuzz_probes {
+    /// Exercise `VK_KHR_pipeline_binary` compute and graphics deserializers on arbitrary bytes.
+    pub fn probe_pipeline_binary(data: &[u8]) {
+        let _ = crate::pipeline_bin::deserialize_compute_binary(data);
+        let _ = crate::pipeline_bin::deserialize_graphics_binary(data);
+    }
+
+    /// Exercise Perfetto protobuf and IPC config parsers on arbitrary bytes.
+    #[cfg(all(feature = "perfetto", unix))]
+    pub fn probe_perfetto_ipc(data: &[u8]) {
+        crate::perfetto::fuzz_probe_ipc_bytes(data);
+    }
+}
+
 use core::ffi::{c_char, c_void, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::collections::HashMap;

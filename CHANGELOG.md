@@ -4,6 +4,8 @@ All notable changes to **VROOOM** (**V**ulkan **R**ust **O**ut-**o**f-**O**rder 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.y.z` while pre-1.0).
 
+## [Unreleased]
+
 ## [0.1.0] - 2026-12-27
 
 First public release of VROOOM, a 64-bit pure-Rust (+ minimal C Wayland/XCB/Xlib WSI) software Vulkan 1.4 Installable Client Driver (`libvulkan_vrooom.so` on Linux, `vulkan.vrooom.so` on 64-bit Android).

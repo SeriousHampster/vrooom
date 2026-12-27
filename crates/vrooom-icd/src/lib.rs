@@ -152,7 +152,7 @@ pub const VROOOM_DRIVER_VERSION_MAJOR: u32 =
 pub const VROOOM_DRIVER_VERSION_MINOR: u32 =
     parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_MINOR"), 1);
 pub const VROOOM_DRIVER_VERSION_PATCH: u32 =
-    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_PATCH"), 0);
+    parse_pkg_version_part(option_env!("CARGO_PKG_VERSION_PATCH"), 1);
 pub const VROOOM_DRIVER_VERSION: u32 = vk_make_api_version(
     0,
     VROOOM_DRIVER_VERSION_MAJOR,

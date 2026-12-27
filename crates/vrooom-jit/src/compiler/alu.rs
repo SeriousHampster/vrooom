@@ -4316,10 +4316,10 @@ impl<'a> WaveLowerer<'a> {
                     // PR34-5: Prevent cross-allocation host-VA probing via OpPtrEqual / OpPtrNotEqual
                     // while still supporting valid VariablePointers (RawAddr vs Buffer/Workgroup/dyn_binding).
                     let is_eq = inst.op == Op::PtrEqual;
-                    if let (PtrVal::Local { vars: va, .. }, PtrVal::Local { vars: vb, .. }) =
+                    if let (PtrVal::Local { storage: sa, .. }, PtrVal::Local { storage: sb, .. }) =
                         (&pa, &pb)
                     {
-                        if va.first() != vb.first() {
+                        if !sa.same_allocation(sb) {
                             let sv = self.splat_i32(if is_eq { 0 } else { -1 });
                             self.define_ssa(rid, rt, SimdVal::Scalar(sv));
                             return Ok(());

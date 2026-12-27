@@ -922,6 +922,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
+        self.dyn_indexed_locals = collect_dyn_indexed_locals(self.spv, self.func, true);
         for lv in &self.func.local_vars {
             if let Some(rq_count) = self.ray_query_elem_count(lv.pointee_ty) {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
@@ -930,14 +931,10 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let comp_tys = self.type_component_types(lv.pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            for &vty in &comp_tys {
-                let z = self.zero_vec(vty);
-                let var = self.new_tracked_var(vty, z);
-                vars.push(var);
-            }
-            let n_vars = vars.len();
-            self.local_vars.insert(lv.id, vars);
+            let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
+            let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+            let n_vars = storage.len();
+            self.local_vars.insert(lv.id, storage);
             self.local_var_tys.insert(lv.id, lv.pointee_ty);
             if self.type_contains_non_bda_ptr(lv.pointee_ty) {
                 let z = self.fb.ins().iconst(types::I64, 0);
@@ -966,14 +963,10 @@ impl<'a> WaveLowerer<'a> {
                 continue;
             }
             let comp_tys = self.type_component_types(pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            for &vty in &comp_tys {
-                let z = self.zero_vec(vty);
-                let var = self.new_tracked_var(vty, z);
-                vars.push(var);
-            }
-            let n_vars = vars.len();
-            self.local_vars.insert(gv_id, vars);
+            let is_dyn = self.dyn_indexed_locals.contains(&gv_id);
+            let storage = self.declare_local_storage(pointee_ty, &comp_tys, is_dyn);
+            let n_vars = storage.len();
+            self.local_vars.insert(gv_id, storage);
             self.local_var_tys.insert(gv_id, pointee_ty);
             if self.type_contains_non_bda_ptr(pointee_ty) {
                 let z = self.fb.ins().iconst(types::I64, 0);
@@ -1638,7 +1631,14 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
-            let vars = self.local_vars[&lv_id].clone();
+            let storage = self.local_vars[&lv_id].clone();
+            let vars = match storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(slot, &comp_tys, init_opt)?;
+                    continue;
+                }
+                LocalStorage::Vars(vars) => vars,
+            };
             if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&lv_id).cloned() {
                 let pty = self.local_var_tys[&lv_id];
                 if let Some(init_id) = init_opt {
@@ -1708,7 +1708,14 @@ impl<'a> WaveLowerer<'a> {
                 self.fb.ins().call(self.math.rq_zero, &[rq_ptr, cnt]);
                 continue;
             }
-            let vars = self.local_vars[&gv_id].clone();
+            let storage = self.local_vars[&gv_id].clone();
+            let vars = match storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(slot, &comp_tys, init_opt)?;
+                    continue;
+                }
+                LocalStorage::Vars(vars) => vars,
+            };
             if let Some((b_vars, e_vars)) = self.local_ptr_bounds.get(&gv_id).cloned() {
                 let pty = self.local_var_tys[&gv_id];
                 if let Some(init_id) = init_opt {
@@ -3303,6 +3310,158 @@ impl<'a> WaveLowerer<'a> {
         }
         self.fs_bary_inited = false;
         self.fs_persp_inited = false;
+        Ok(())
+    }
+
+    /// Lower a pure SPIR-V helper function as a standalone `CallConv::Tail` Cranelift function.
+    ///
+    /// Signature: `(exec_mask: I32X4, [hardened: loop_fuel: I32], ...flattened_params) ->
+    /// (...flattened_ret_comps, [hardened: loop_fuel_out: I32])`.
+    pub(super) fn emit_outlined_helper(
+        &mut self,
+        spec: &OutlinedHelperSpec,
+    ) -> Result<(), CompileError> {
+        let entry_blk = self.fb.create_block();
+        self.fb.append_block_params_for_function_params(entry_blk);
+        self.fb.switch_to_block(entry_blk);
+        self.fb.seal_block(entry_blk);
+
+        self.ssa_plan = self.get_or_build_ssa_plan(self.func);
+        self.cur_func_has_barriers = false;
+        self.live_cf_stack.clear();
+        self.live_cf_stack.push(0);
+        self.next_cf_arm_id = 1;
+        self.live_bar_epoch = 0;
+
+        let params: Vec<Value> = self.fb.block_params(entry_blk).to_vec();
+        let mut p_cursor = 0usize;
+        let exec_mask_in = params[p_cursor];
+        p_cursor += 1;
+        self.fb.def_var(self.exec_mask_var, exec_mask_in);
+        self.fb.def_var(self.alive_mask_var, exec_mask_in);
+        #[cfg(feature = "hardened")]
+        {
+            let loop_fuel_in = params[p_cursor];
+            p_cursor += 1;
+            self.fb.def_var(self.loop_fuel_var, loop_fuel_in);
+        }
+
+        // Bind incoming helper parameters (by-value SSA or copy-in Function local).
+        for &(param_ty, param_id, ref kind) in &spec.params {
+            match kind {
+                OutlinedParamKind::Value { comp_tys } => {
+                    let vals = params[p_cursor..p_cursor + comp_tys.len()].to_vec();
+                    p_cursor += comp_tys.len();
+                    let sv = if vals.len() == 1 {
+                        SimdVal::Scalar(vals[0])
+                    } else {
+                        SimdVal::Vector(vals)
+                    };
+                    self.define_ssa(param_id, param_ty, sv);
+                }
+                OutlinedParamKind::FunctionPtrCopyIn {
+                    pointee_ty,
+                    comp_tys,
+                    ..
+                } => {
+                    let vals = &params[p_cursor..p_cursor + comp_tys.len()];
+                    p_cursor += comp_tys.len();
+                    let mut vars = Vec::with_capacity(comp_tys.len());
+                    for (&vty, &val) in comp_tys.iter().zip(vals.iter()) {
+                        vars.push(self.new_tracked_var(vty, val));
+                    }
+                    self.local_vars.insert(param_id, LocalStorage::Vars(vars));
+                    self.local_var_tys.insert(param_id, *pointee_ty);
+                }
+            }
+        }
+
+        // Pre-declare OpPhi variables for this helper.
+        for blk in &self.func.blocks {
+            for binst in &blk.instructions {
+                if binst.op == Op::Phi {
+                    if let (Some(ty_id), Some(res_id)) = (binst.result_type, binst.result_id) {
+                        let comp_tys = self.type_component_types(ty_id);
+                        let mut vars = Vec::with_capacity(comp_tys.len());
+                        for &vty in &comp_tys {
+                            let z = self.zero_vec(vty);
+                            vars.push(self.new_tracked_var(vty, z));
+                        }
+                        self.phi_vars.insert(res_id, vars);
+                        self.ssa_types.insert(res_id, ty_id);
+                    }
+                }
+            }
+        }
+
+        // Allocate & initialize helper-scoped local variables (with StackSlot backing for
+        // large or dynamically-indexed arrays).
+        self.dyn_indexed_locals = collect_dyn_indexed_locals(self.spv, self.func, false);
+        for lv in &self.func.local_vars {
+            let comp_tys = self.type_component_types(lv.pointee_ty);
+            let is_dyn = self.dyn_indexed_locals.contains(&lv.id);
+            let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+            match &storage {
+                LocalStorage::Slot { slot, comp_tys } => {
+                    self.init_local_slot(*slot, comp_tys, lv.initializer)?;
+                }
+                LocalStorage::Vars(vars) => {
+                    if let Some(init_id) = lv.initializer {
+                        let init_comps = self.eval_val(init_id)?.as_components();
+                        for (&var, &val) in vars.iter().zip(init_comps.iter()) {
+                            self.fb.def_var(var, val);
+                        }
+                    }
+                }
+            }
+            self.local_vars.insert(lv.id, storage);
+            self.local_var_tys.insert(lv.id, lv.pointee_ty);
+        }
+
+        let is_void = spec.ret_comp_tys.is_empty();
+        if !is_void {
+            let mut rvars = Vec::with_capacity(spec.ret_comp_tys.len());
+            for &vty in &spec.ret_comp_tys {
+                let z = self.zero_vec(vty);
+                rvars.push(self.new_tracked_var(vty, z));
+            }
+            self.call_ret_stack.push(CallRetSlot {
+                ret_ty: spec.ret_ty,
+                vars: rvars,
+                ptr_bounds: None,
+                ptr_is_readonly: false,
+                ptr_is_image: false,
+            });
+        }
+
+        let fn_done_blk = self.fb.create_block();
+        self.fn_early_exit_stack.push(Some(fn_done_blk));
+        self.call_depth = 1;
+        let emit_res = if let Some(first_blk) = self.func.blocks.first() {
+            self.emit_region(first_blk.label_id, None, None, None)
+        } else {
+            Ok(())
+        };
+        self.fn_early_exit_stack.pop();
+        emit_res?;
+
+        self.fb.ins().jump(fn_done_blk, &[]);
+        self.fb.switch_to_block(fn_done_blk);
+        self.fb.seal_block(fn_done_blk);
+
+        let mut ret_vals = Vec::with_capacity(spec.ret_comp_tys.len() + 1);
+        if !is_void {
+            if let Some(slot) = self.call_ret_stack.pop() {
+                for &rv in &slot.vars {
+                    ret_vals.push(self.fb.use_var(rv));
+                }
+            }
+        }
+        #[cfg(feature = "hardened")]
+        {
+            ret_vals.push(self.fb.use_var(self.loop_fuel_var));
+        }
+        self.fb.ins().return_(&ret_vals);
         Ok(())
     }
 }

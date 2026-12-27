@@ -1769,6 +1769,11 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
     let mut id_slots = Vec::new();
     let mut any_inlined = false;
 
+    // Precompute reachable static call counts so multi-called medium/loopy pure helpers stay
+    // outlined as shared `CallConv::Tail` Cranelift functions instead of being duplicated into
+    // the entry function.
+    let call_counts = count_reachable_call_sites(spv, entry_id);
+
     for _ in 0..MAX_INLINES {
         let Some(entry) = spv.functions.get(&entry_id) else {
             return;
@@ -1791,6 +1796,12 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
                         if let Some(callee) = spv.functions.get(&cid) {
                             let callee_insts: usize =
                                 callee.blocks.iter().map(|b| b.instructions.len()).sum();
+                            let multi_called = call_counts.get(&cid).copied().unwrap_or(0) >= 2;
+                            if multi_called
+                                && callee_should_defer_to_outliner(spv, callee, entry_id)
+                            {
+                                continue;
+                            }
                             if entry_insts + callee_insts <= MAX_ENTRY_INSTS
                                 && callee_can_inline_ir(spv, callee, entry_id, MAX_CALLEE_INSTS)
                             {
@@ -2336,10 +2347,30 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             }
             let final_val = cur;
 
-            let added = body_blk
-                .instructions
-                .len()
-                .saturating_mul(iter_vals.len().saturating_sub(1));
+            // Charge transitive callee instruction cost for any `OpFunctionCall` in the loop body
+            // so constant-trip loops calling non-trivial helpers are not multiplied up to 8×.
+            const MAX_UNROLL_CALLEE_INSTS: usize = 24;
+            let mut eff_body_insts = 0usize;
+            let mut has_heavy_call = false;
+            for inst in &body_blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        let cost = transitive_func_insts(spv, cid, 0);
+                        if cost > MAX_UNROLL_CALLEE_INSTS {
+                            has_heavy_call = true;
+                            break;
+                        }
+                        eff_body_insts = eff_body_insts.saturating_add(cost.max(1));
+                        continue;
+                    }
+                }
+                eff_body_insts = eff_body_insts.saturating_add(1);
+            }
+            if has_heavy_call {
+                continue;
+            }
+
+            let added = eff_body_insts.saturating_mul(iter_vals.len().saturating_sub(1));
             if total_insts.saturating_add(added) > MAX_UNROLLED_FUNC_INSTS {
                 continue;
             }
@@ -4677,4 +4708,1107 @@ pub(super) fn classify_func_ssa(
         direct_ok_ids,
         loop_hdr_escaping_ids: cls.loop_hdr_escaping,
     }
+}
+
+// ============================================================================
+// Selective Cranelift Helper Outlining & Local StackSlot Classification
+// ============================================================================
+
+/// How a single SPIR-V parameter of an outlined `CallConv::Tail` Cranelift helper is passed.
+#[derive(Clone, Debug)]
+pub(super) enum OutlinedParamKind {
+    /// Pure value parameter passed directly as flattened SIMD4 (`F32X4`/`I32X4`) components.
+    Value { comp_tys: Vec<types::Type> },
+    /// `Pointer<Function, T>` parameter copied into the callee by value.
+    /// When `written_by_callee` is `false`, any valid `Pointer<Function, T>` argument is sound;
+    /// when `written_by_callee` is `true`, callers may only call the outlined helper at sites in
+    /// `OutlinedHelperPlan::dead_copy_in_calls` where mutations are provably unobservable.
+    FunctionPtrCopyIn {
+        pointee_ty: u32,
+        comp_tys: Vec<types::Type>,
+        written_by_callee: bool,
+    },
+}
+
+/// Compilation spec for one outlined pure SPIR-V helper function.
+#[derive(Clone, Debug)]
+pub(super) struct OutlinedHelperSpec {
+    pub(super) params: Vec<(u32, u32, OutlinedParamKind)>, // (param_ty, param_id, kind)
+    pub(super) ret_ty: u32,
+    pub(super) ret_comp_tys: Vec<types::Type>,
+    pub(super) has_written_ptr_param: bool,
+    /// Maximum call-chain depth rooted at this helper (0 = leaf), used to enforce the
+    /// global call-depth < 16 guard even across outlined calls.
+    pub(super) max_subdepth: usize,
+}
+
+/// Module-wide outlining plan built once per shader stage compilation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OutlinedHelperPlan {
+    /// Helper SPIR-V function IDs in topological post-order (callees compiled before callers).
+    pub(super) order: Vec<u32>,
+    /// Per-helper specs keyed by SPIR-V function ID.
+    pub(super) specs: HashMap<u32, OutlinedHelperSpec>,
+    /// Globally unique `OpFunctionCall` result IDs where every `written_by_callee`
+    /// `Pointer<Function, T>` argument is a caller-local dead copy-in temporary overwritten
+    /// in the same basic block before the call, never aliased within the call, and never
+    /// read anywhere else in the caller.
+    pub(super) dead_copy_in_calls: HashSet<u32>,
+}
+
+/// Compute transitive instruction count of `func_id` (capped to avoid exponential blowup).
+pub(super) fn transitive_func_insts(spv: &SpirvModule, func_id: u32, depth: usize) -> usize {
+    const CAP: usize = 10_000;
+    if depth >= 16 {
+        return CAP;
+    }
+    let Some(f) = spv.functions.get(&func_id) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for blk in &f.blocks {
+        for inst in &blk.instructions {
+            if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    total = total.saturating_add(transitive_func_insts(spv, cid, depth + 1));
+                    if total >= CAP {
+                        return CAP;
+                    }
+                    continue;
+                }
+            }
+            total = total.saturating_add(1);
+            if total >= CAP {
+                return CAP;
+            }
+        }
+    }
+    total
+}
+
+/// Count static `OpFunctionCall` sites targeting each callee across all functions reachable
+/// from `entry_id`.
+fn count_reachable_call_sites(spv: &SpirvModule, entry_id: u32) -> HashMap<u32, usize> {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = vec![entry_id];
+    while let Some(fid) = stack.pop() {
+        if !visited.insert(fid) {
+            continue;
+        }
+        let Some(f) = spv.functions.get(&fid) else {
+            continue;
+        };
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        *counts.entry(cid).or_insert(0) += 1;
+                        stack.push(cid);
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Flatten a pure SPIR-V value type into SIMD4 (`F32X4` / `I32X4`) Cranelift component types.
+/// Returns `None` for any pointer, 64-bit scalar, resource, ray query, opaque, or oversized type.
+fn spirv_pure_simd4_components(
+    spv: &SpirvModule,
+    ty_id: u32,
+    depth: usize,
+    max_comps: usize,
+    out: &mut Vec<types::Type>,
+) -> bool {
+    if depth >= 32 || out.len() > max_comps {
+        return false;
+    }
+    match spv.types.get(&ty_id) {
+        Some(SpirvType::Float { width: 16 | 32 }) => {
+            if out.len() + 1 > max_comps {
+                return false;
+            }
+            out.push(types::F32X4);
+            true
+        }
+        Some(
+            SpirvType::Bool
+            | SpirvType::Int {
+                width: 8 | 16 | 32, ..
+            },
+        ) => {
+            if out.len() + 1 > max_comps {
+                return false;
+            }
+            out.push(types::I32X4);
+            true
+        }
+        Some(SpirvType::Vector { elem_ty, count }) => {
+            if *count == 0 || *count > 16 {
+                return false;
+            }
+            for _ in 0..*count {
+                if !spirv_pure_simd4_components(spv, *elem_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Matrix { col_ty, col_count }) => {
+            if *col_count == 0 || *col_count > 16 {
+                return false;
+            }
+            for _ in 0..*col_count {
+                if !spirv_pure_simd4_components(spv, *col_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Array {
+            elem_ty,
+            len_const_id,
+            ..
+        }) => {
+            let Some(len) = spv.const_as_u32(*len_const_id) else {
+                return false;
+            };
+            if len == 0 || (len as usize) > max_comps {
+                return false;
+            }
+            for _ in 0..len {
+                if !spirv_pure_simd4_components(spv, *elem_ty, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Some(SpirvType::Struct { member_tys, .. }) => {
+            if member_tys.is_empty() {
+                return false;
+            }
+            for &m in member_tys {
+                if !spirv_pure_simd4_components(spv, m, depth + 1, max_comps, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn spirv_type_contains_any_ptr_or_opaque(spv: &SpirvModule, ty_id: u32, depth: usize) -> bool {
+    if depth >= 32 {
+        return true;
+    }
+    match spv.types.get(&ty_id) {
+        Some(
+            SpirvType::Bool | SpirvType::Int { .. } | SpirvType::Float { .. } | SpirvType::Void,
+        ) => false,
+        Some(SpirvType::Vector { elem_ty, .. })
+        | Some(SpirvType::Matrix {
+            col_ty: elem_ty, ..
+        })
+        | Some(SpirvType::Array { elem_ty, .. }) => {
+            spirv_type_contains_any_ptr_or_opaque(spv, *elem_ty, depth + 1)
+        }
+        Some(SpirvType::Struct { member_tys, .. }) => member_tys
+            .iter()
+            .any(|&m| spirv_type_contains_any_ptr_or_opaque(spv, m, depth + 1)),
+        _ => true,
+    }
+}
+
+/// Strict allowlist of pure SPIR-V opcodes safe inside standalone outlined helpers (no stage I/O,
+/// no descriptors/globals/push-constants/LDS, no barriers, no kill/demote, no atomics, no images,
+/// no ray queries, no pointer casts/comparisons/copies).
+fn is_outlined_pure_op(spv: &SpirvModule, inst: &SpirvInst) -> bool {
+    match inst.op {
+        Op::Nop
+        | Op::Undef
+        | Op::Phi
+        | Op::CopyObject
+        | Op::Load
+        | Op::Store
+        | Op::AccessChain
+        | Op::InBoundsAccessChain
+        | Op::FunctionCall
+        | Op::CompositeConstruct
+        | Op::CompositeExtract
+        | Op::CompositeInsert
+        | Op::VectorShuffle
+        | Op::VectorExtractDynamic
+        | Op::VectorInsertDynamic
+        | Op::Transpose
+        | Op::VectorTimesScalar
+        | Op::MatrixTimesScalar
+        | Op::VectorTimesMatrix
+        | Op::MatrixTimesVector
+        | Op::MatrixTimesMatrix
+        | Op::OuterProduct
+        | Op::Dot
+        | Op::SDot
+        | Op::UDot
+        | Op::SUDot
+        | Op::SDotAccSat
+        | Op::UDotAccSat
+        | Op::SUDotAccSat
+        | Op::DPdx
+        | Op::DPdy
+        | Op::Fwidth
+        | Op::DPdxFine
+        | Op::DPdyFine
+        | Op::FwidthFine
+        | Op::DPdxCoarse
+        | Op::DPdyCoarse
+        | Op::FwidthCoarse
+        | Op::FNegate
+        | Op::FAdd
+        | Op::FSub
+        | Op::FMul
+        | Op::FDiv
+        | Op::FRem
+        | Op::FMod
+        | Op::SNegate
+        | Op::IAdd
+        | Op::ISub
+        | Op::IMul
+        | Op::UDiv
+        | Op::SDiv
+        | Op::UMod
+        | Op::SRem
+        | Op::SMod
+        | Op::IAddCarry
+        | Op::ISubBorrow
+        | Op::UMulExtended
+        | Op::SMulExtended
+        | Op::ShiftRightLogical
+        | Op::ShiftRightArithmetic
+        | Op::ShiftLeftLogical
+        | Op::BitwiseOr
+        | Op::BitwiseXor
+        | Op::BitwiseAnd
+        | Op::Not
+        | Op::BitFieldInsert
+        | Op::BitFieldSExtract
+        | Op::BitFieldUExtract
+        | Op::BitReverse
+        | Op::BitCount
+        | Op::LogicalEqual
+        | Op::LogicalNotEqual
+        | Op::LogicalOr
+        | Op::LogicalAnd
+        | Op::LogicalNot
+        | Op::Select
+        | Op::Any
+        | Op::All
+        | Op::IsNan
+        | Op::IsInf
+        | Op::IsFinite
+        | Op::IsNormal
+        | Op::SignBitSet
+        | Op::LessOrGreater
+        | Op::Ordered
+        | Op::Unordered
+        | Op::IEqual
+        | Op::INotEqual
+        | Op::UGreaterThan
+        | Op::SGreaterThan
+        | Op::UGreaterThanEqual
+        | Op::SGreaterThanEqual
+        | Op::ULessThan
+        | Op::SLessThan
+        | Op::ULessThanEqual
+        | Op::SLessThanEqual
+        | Op::FOrdEqual
+        | Op::FUnordEqual
+        | Op::FOrdNotEqual
+        | Op::FUnordNotEqual
+        | Op::FOrdLessThan
+        | Op::FUnordLessThan
+        | Op::FOrdGreaterThan
+        | Op::FUnordGreaterThan
+        | Op::FOrdLessThanEqual
+        | Op::FUnordLessThanEqual
+        | Op::FOrdGreaterThanEqual
+        | Op::FUnordGreaterThanEqual
+        | Op::ConvertFToU
+        | Op::ConvertFToS
+        | Op::ConvertSToF
+        | Op::ConvertUToF
+        | Op::UConvert
+        | Op::SConvert
+        | Op::FConvert
+        | Op::QuantizeToF16 => true,
+        Op::Bitcast => {
+            // Only value-to-value bitcasts (never pointer bitcasts).
+            inst.result_type
+                .is_some_and(|rt| !matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. })))
+        }
+        Op::ExtInst => {
+            // Allow pure GLSL.std.450 math ops; forbid stage-dependent InterpolateAt* (76..=78)
+            // and pointer-writing Modf (35) / Frexp (51) so pointer-param write tracking stays simple.
+            let ext_set = inst.operands.get(2).copied().unwrap_or(0);
+            let ext_op = inst.operands.get(3).copied().unwrap_or(0);
+            spv.glsl_std_450_id == Some(ext_set) && !matches!(ext_op, 35 | 51 | 76 | 77 | 78)
+        }
+        _ => false,
+    }
+}
+
+/// Check if a single function's own body/locals/terminators are self-contained pure (ignoring
+/// transitive callees, which are checked separately in topological order).
+fn func_own_body_is_pure(spv: &SpirvModule, func: &SpirvFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    for lv in &func.local_vars {
+        if lv.storage_class != StorageClass::Function {
+            return false;
+        }
+        if spirv_type_contains_any_ptr_or_opaque(spv, lv.pointee_ty, 0) {
+            return false;
+        }
+        if let Some(init_id) = lv.initializer {
+            if spv.global_vars.contains_key(&init_id) {
+                return false;
+            }
+        }
+    }
+    let mut id_slots = Vec::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if !is_outlined_pure_op(spv, inst) {
+                return false;
+            }
+            if let Some(rt) = inst.result_type {
+                if let Some(SpirvType::Pointer { storage_class, .. }) = spv.types.get(&rt) {
+                    if *storage_class != StorageClass::Function {
+                        return false;
+                    }
+                }
+            }
+            // Reject any reference to module-scope global variables (UBO/SSBO/PC/Input/Output/
+            // Private/Workgroup/UniformConstant/RayQuery).
+            if inst.op == Op::Phi {
+                let mut i = 2;
+                while i + 1 < inst.operands.len() {
+                    if spv.global_vars.contains_key(&inst.operands[i]) {
+                        return false;
+                    }
+                    i += 2;
+                }
+            } else {
+                if !spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                    return false;
+                }
+                for &slot in &id_slots {
+                    if spv.global_vars.contains_key(&inst.operands[slot]) {
+                        return false;
+                    }
+                }
+            }
+        }
+        match blk.terminator {
+            BlockTerminator::Branch(_) => {}
+            BlockTerminator::BranchConditional { cond_id, .. } => {
+                if spv.global_vars.contains_key(&cond_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Switch { selector_id, .. } => {
+                if spv.global_vars.contains_key(&selector_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Return | BlockTerminator::Unreachable => {}
+            BlockTerminator::ReturnValue(val_id) => {
+                if spv.global_vars.contains_key(&val_id) {
+                    return false;
+                }
+            }
+            BlockTerminator::Kill => return false,
+        }
+    }
+    true
+}
+
+/// Analyze parameter ABI + pointer-param write flags for a pure candidate function.
+/// Returns `None` if parameters or return type exceed the `CallConv::Tail` SIMD4 ABI envelope
+/// or if a pointer parameter is used in an unrecognized way.
+fn analyze_outlined_signature(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    written_callee_params: &HashMap<u32, Vec<bool>>,
+) -> Option<(Vec<(u32, u32, OutlinedParamKind)>, Vec<types::Type>)> {
+    const MAX_OUTLINED_PARAM_COMPS: usize = 24;
+    const MAX_OUTLINED_RET_COMPS: usize = 7;
+
+    let mut ret_comp_tys = Vec::new();
+    if !matches!(spv.types.get(&func.ret_ty), Some(SpirvType::Void)) {
+        if !spirv_pure_simd4_components(
+            spv,
+            func.ret_ty,
+            0,
+            MAX_OUTLINED_RET_COMPS,
+            &mut ret_comp_tys,
+        ) || ret_comp_tys.is_empty()
+        {
+            return None;
+        }
+    }
+
+    // Map each derived pointer SSA ID back to its root parameter index (if rooted at a ptr param).
+    let mut ptr_param_root: HashMap<u32, usize> = HashMap::new();
+    let mut param_kinds: Vec<(u32, u32, OutlinedParamKind)> = Vec::with_capacity(func.params.len());
+    let mut total_param_comps = 0usize;
+
+    for (idx, &(param_ty, param_id)) in func.params.iter().enumerate() {
+        if let Some(&SpirvType::Pointer {
+            storage_class: StorageClass::Function,
+            pointee_ty,
+        }) = spv.types.get(&param_ty)
+        {
+            let mut comp_tys = Vec::new();
+            let rem = MAX_OUTLINED_PARAM_COMPS.saturating_sub(total_param_comps);
+            if !spirv_pure_simd4_components(spv, pointee_ty, 0, rem, &mut comp_tys)
+                || comp_tys.is_empty()
+            {
+                return None;
+            }
+            total_param_comps += comp_tys.len();
+            ptr_param_root.insert(param_id, idx);
+            param_kinds.push((
+                param_ty,
+                param_id,
+                OutlinedParamKind::FunctionPtrCopyIn {
+                    pointee_ty,
+                    comp_tys,
+                    written_by_callee: false,
+                },
+            ));
+        } else {
+            let mut comp_tys = Vec::new();
+            let rem = MAX_OUTLINED_PARAM_COMPS.saturating_sub(total_param_comps);
+            if !spirv_pure_simd4_components(spv, param_ty, 0, rem, &mut comp_tys)
+                || comp_tys.is_empty()
+            {
+                return None;
+            }
+            total_param_comps += comp_tys.len();
+            param_kinds.push((param_ty, param_id, OutlinedParamKind::Value { comp_tys }));
+        }
+    }
+
+    // Track all derived pointers from `Function` pointer params (fixed point over blocks in case
+    // blocks are not in RPO) and detect whether any derived pointer is written.
+    if !ptr_param_root.is_empty() {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for blk in &func.blocks {
+                for inst in &blk.instructions {
+                    if matches!(
+                        inst.op,
+                        Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                    ) {
+                        if let (Some(rid), Some(&base_id)) = (inst.result_id, inst.operands.get(2))
+                        {
+                            if let Some(&root_idx) = ptr_param_root.get(&base_id) {
+                                if ptr_param_root.insert(rid, root_idx).is_none() {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut written_flags = vec![false; func.params.len()];
+        let mut id_slots = Vec::new();
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                match inst.op {
+                    Op::Load => {
+                        // Reading from a pointer param is read-only.
+                    }
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject => {
+                        // Already propagated above; verify index operands don't reference ptrs.
+                    }
+                    Op::Store => {
+                        if let Some(&dst) = inst.operands.first() {
+                            if let Some(&root_idx) = ptr_param_root.get(&dst) {
+                                written_flags[root_idx] = true;
+                            }
+                        }
+                    }
+                    Op::FunctionCall => {
+                        let callee_id = inst.operands.get(2).copied().unwrap_or(0);
+                        let callee_w = written_callee_params.get(&callee_id);
+                        for (arg_pos, &arg_id) in inst.operands.iter().skip(3).enumerate() {
+                            if let Some(&root_idx) = ptr_param_root.get(&arg_id) {
+                                let nested_writes = callee_w
+                                    .and_then(|v| v.get(arg_pos).copied())
+                                    .unwrap_or(true);
+                                if nested_writes {
+                                    written_flags[root_idx] = true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        // Any other use of a pointer param (e.g., OpPhi/OpSelect on ptrs) -> bail out.
+                        if inst.op == Op::Phi {
+                            let mut i = 2;
+                            while i + 1 < inst.operands.len() {
+                                if ptr_param_root.contains_key(&inst.operands[i]) {
+                                    return None;
+                                }
+                                i += 2;
+                            }
+                        } else if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                            for &slot in &id_slots {
+                                if ptr_param_root.contains_key(&inst.operands[slot]) {
+                                    return None;
+                                }
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, &w) in written_flags.iter().enumerate() {
+            if let OutlinedParamKind::FunctionPtrCopyIn {
+                written_by_callee, ..
+            } = &mut param_kinds[idx].2
+            {
+                *written_by_callee = w;
+            }
+        }
+    }
+
+    Some((param_kinds, ret_comp_tys))
+}
+
+/// Quick check used by `inline_single_exit_helpers` to avoid duplicating multi-called pure
+/// helpers that the Cranelift outliner will compile once into `CallConv::Tail`.
+fn callee_should_defer_to_outliner(
+    spv: &SpirvModule,
+    callee: &SpirvFunction,
+    entry_id: u32,
+) -> bool {
+    if callee.id == entry_id || callee.blocks.is_empty() {
+        return false;
+    }
+    let eff = transitive_func_insts(spv, callee.id, 0);
+    let has_loop = callee
+        .blocks
+        .iter()
+        .any(|b| matches!(b.merge, Some(MergeInfo::Loop { .. })));
+    if eff < 160 && !(has_loop && eff >= 50) {
+        return false;
+    }
+    if !func_own_body_is_pure(spv, callee) {
+        return false;
+    }
+    let empty = HashMap::new();
+    analyze_outlined_signature(spv, callee, &empty).is_some()
+}
+
+/// Check if an `OpFunctionCall` site inside `caller` satisfies the strict dead-copy-in contract
+/// for every `written_by_callee` `Pointer<Function, T>` parameter of `callee_spec`.
+fn call_site_is_dead_copy_in(
+    caller: &SpirvFunction,
+    blk_idx: usize,
+    call_idx: usize,
+    callee_spec: &OutlinedHelperSpec,
+    caller_local_ids: &HashSet<u32>,
+    caller_var_uses: &HashMap<u32, (usize, usize)>, // id -> (store_dst_count, other_use_count)
+) -> bool {
+    if !callee_spec.has_written_ptr_param {
+        return true;
+    }
+    let blk = &caller.blocks[blk_idx];
+    let call_inst = &blk.instructions[call_idx];
+    let args = &call_inst.operands[3..];
+    if args.len() != callee_spec.params.len() {
+        return false;
+    }
+    for (p_idx, (_, _, kind)) in callee_spec.params.iter().enumerate() {
+        let OutlinedParamKind::FunctionPtrCopyIn {
+            written_by_callee: true,
+            ..
+        } = kind
+        else {
+            continue;
+        };
+        let arg_id = args[p_idx];
+        // 1. Must be directly a caller Function local variable (never a param, global, or AccessChain).
+        if !caller_local_ids.contains(&arg_id) {
+            return false;
+        }
+        // 2. Must appear strictly once in this call's argument list (no same-call aliasing).
+        if args.iter().filter(|&&a| a == arg_id).count() != 1 {
+            return false;
+        }
+        // 3. Across the ENTIRE caller function, `arg_id` must have zero non-store uses other
+        //    than this exact `OpFunctionCall` (so `caller` can never observe callee mutations).
+        let (_, other_uses) = caller_var_uses.get(&arg_id).copied().unwrap_or((0, 0));
+        if other_uses != 1 {
+            return false;
+        }
+        // 4. Must be unconditionally overwritten by a full `OpStore %arg_id %val` earlier in
+        //    the SAME basic block so repeated loop iterations never observe a prior mutation.
+        let has_same_blk_store = blk.instructions[..call_idx]
+            .iter()
+            .any(|pi| pi.op == Op::Store && pi.operands.first() == Some(&arg_id));
+        if !has_same_blk_store {
+            return false;
+        }
+    }
+    true
+}
+
+/// Build the module-wide `OutlinedHelperPlan` for `entry_func_id`.
+pub(super) fn plan_outlined_helpers(
+    spv: &SpirvModule,
+    entry_func_id: u32,
+    has_barrier_coroutine: bool,
+) -> OutlinedHelperPlan {
+    if has_barrier_coroutine || spv.functions.len() <= 1 {
+        return OutlinedHelperPlan::default();
+    }
+
+    // 1. Discover reachable functions and compute topological post-order (callees before callers)
+    //    while rejecting any function participating in a call cycle or reaching `entry_func_id`.
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut on_stack: HashSet<u32> = HashSet::new();
+    let mut cyclic: HashSet<u32> = HashSet::new();
+    let mut postorder: Vec<u32> = Vec::new();
+    let mut call_counts: HashMap<u32, usize> = HashMap::new();
+
+    fn dfs(
+        spv: &SpirvModule,
+        fid: u32,
+        visited: &mut HashSet<u32>,
+        on_stack: &mut HashSet<u32>,
+        cyclic: &mut HashSet<u32>,
+        postorder: &mut Vec<u32>,
+        call_counts: &mut HashMap<u32, usize>,
+    ) {
+        if on_stack.contains(&fid) {
+            cyclic.insert(fid);
+            return;
+        }
+        if !visited.insert(fid) {
+            return;
+        }
+        on_stack.insert(fid);
+        if let Some(f) = spv.functions.get(&fid) {
+            let mut callees: Vec<u32> = Vec::new();
+            for blk in &f.blocks {
+                for inst in &blk.instructions {
+                    if inst.op == Op::FunctionCall {
+                        if let Some(&cid) = inst.operands.get(2) {
+                            *call_counts.entry(cid).or_insert(0) += 1;
+                            callees.push(cid);
+                        }
+                    }
+                }
+            }
+            for cid in callees {
+                if on_stack.contains(&cid) {
+                    cyclic.insert(fid);
+                    cyclic.insert(cid);
+                } else {
+                    dfs(spv, cid, visited, on_stack, cyclic, postorder, call_counts);
+                    if cyclic.contains(&cid) {
+                        cyclic.insert(fid);
+                    }
+                }
+            }
+        }
+        on_stack.remove(&fid);
+        postorder.push(fid);
+    }
+
+    dfs(
+        spv,
+        entry_func_id,
+        &mut visited,
+        &mut on_stack,
+        &mut cyclic,
+        &mut postorder,
+        &mut call_counts,
+    );
+
+    // 2. Bottom-up purity, loop, depth, and effective-size analysis (callees before callers).
+    let mut is_pure: HashMap<u32, bool> = HashMap::new();
+    let mut written_callee_params: HashMap<u32, Vec<bool>> = HashMap::new();
+    let mut eff_insts: HashMap<u32, usize> = HashMap::new();
+    let mut has_loop_map: HashMap<u32, bool> = HashMap::new();
+    let mut max_subdepth: HashMap<u32, usize> = HashMap::new();
+    let mut candidate_specs: HashMap<u32, OutlinedHelperSpec> = HashMap::new();
+    let mut selected_set: HashSet<u32> = HashSet::new();
+    let mut selected_order: Vec<u32> = Vec::new();
+
+    for &fid in &postorder {
+        let Some(f) = spv.functions.get(&fid) else {
+            continue;
+        };
+        let mut own_pure = !cyclic.contains(&fid) && func_own_body_is_pure(spv, f);
+        let mut own_insts = 0usize;
+        let mut cur_eff = 0usize;
+        let mut cur_has_loop = false;
+        let mut cur_subdepth = 0usize;
+
+        for blk in &f.blocks {
+            if matches!(blk.merge, Some(MergeInfo::Loop { .. })) {
+                cur_has_loop = true;
+            }
+            for inst in &blk.instructions {
+                own_insts = own_insts.saturating_add(1);
+                if inst.op == Op::FunctionCall {
+                    if let Some(&cid) = inst.operands.get(2) {
+                        if cid == entry_func_id || !is_pure.get(&cid).copied().unwrap_or(false) {
+                            own_pure = false;
+                        }
+                        let cd = max_subdepth.get(&cid).copied().unwrap_or(16);
+                        cur_subdepth = cur_subdepth.max(cd.saturating_add(1));
+                        if selected_set.contains(&cid) {
+                            cur_eff = cur_eff.saturating_add(1);
+                        } else {
+                            cur_eff =
+                                cur_eff.saturating_add(eff_insts.get(&cid).copied().unwrap_or(1));
+                            if has_loop_map.get(&cid).copied().unwrap_or(false) {
+                                cur_has_loop = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                cur_eff = cur_eff.saturating_add(1);
+            }
+        }
+        let _ = own_insts;
+        eff_insts.insert(fid, cur_eff);
+        has_loop_map.insert(fid, cur_has_loop);
+        max_subdepth.insert(fid, cur_subdepth);
+
+        if fid == entry_func_id || !own_pure || cur_subdepth >= 15 {
+            is_pure.insert(fid, false);
+            continue;
+        }
+        is_pure.insert(fid, true);
+
+        let Some((params, ret_comp_tys)) =
+            analyze_outlined_signature(spv, f, &written_callee_params)
+        else {
+            continue;
+        };
+        let w_vec: Vec<bool> = params
+            .iter()
+            .map(|(_, _, k)| {
+                matches!(
+                    k,
+                    OutlinedParamKind::FunctionPtrCopyIn {
+                        written_by_callee: true,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        let has_written = w_vec.iter().any(|&w| w);
+        written_callee_params.insert(fid, w_vec);
+
+        let cc = call_counts.get(&fid).copied().unwrap_or(0);
+        let worth_outlining = cc >= 2 && (cur_eff >= 160 || (cur_has_loop && cur_eff >= 50));
+        if worth_outlining {
+            candidate_specs.insert(
+                fid,
+                OutlinedHelperSpec {
+                    params,
+                    ret_ty: f.ret_ty,
+                    ret_comp_tys,
+                    has_written_ptr_param: has_written,
+                    max_subdepth: cur_subdepth,
+                },
+            );
+            selected_set.insert(fid);
+            selected_order.push(fid);
+        }
+    }
+
+    if selected_order.is_empty() {
+        return OutlinedHelperPlan::default();
+    }
+
+    // 3. Audit all call sites across reachable functions for `dead_copy_in_calls`, and drop
+    //    any `has_written_ptr_param` helper that ended up with < 2 qualifying call sites.
+    let mut dead_copy_in_calls: HashSet<u32> = HashSet::new();
+    let mut qualifying_counts: HashMap<u32, usize> = HashMap::new();
+    let mut id_slots = Vec::new();
+
+    for &caller_fid in &postorder {
+        let Some(caller) = spv.functions.get(&caller_fid) else {
+            continue;
+        };
+        let caller_local_ids: HashSet<u32> = caller
+            .local_vars
+            .iter()
+            .filter(|lv| lv.storage_class == StorageClass::Function)
+            .map(|lv| lv.id)
+            .collect();
+        let mut var_uses: HashMap<u32, (usize, usize)> = HashMap::new();
+        for blk in &caller.blocks {
+            for inst in &blk.instructions {
+                if inst.op == Op::Store {
+                    if let Some(&dst) = inst.operands.first() {
+                        if caller_local_ids.contains(&dst) {
+                            var_uses.entry(dst).or_default().0 += 1;
+                        }
+                    }
+                    if let Some(&val) = inst.operands.get(1) {
+                        if caller_local_ids.contains(&val) {
+                            var_uses.entry(val).or_default().1 += 1;
+                        }
+                    }
+                } else if inst.op == Op::Phi {
+                    let mut i = 2;
+                    while i + 1 < inst.operands.len() {
+                        let id = inst.operands[i];
+                        if caller_local_ids.contains(&id) {
+                            var_uses.entry(id).or_default().1 += 1;
+                        }
+                        i += 2;
+                    }
+                } else if spirv_inst_id_operand_indices(inst, &mut id_slots) {
+                    for &slot in &id_slots {
+                        let id = inst.operands[slot];
+                        if caller_local_ids.contains(&id) {
+                            var_uses.entry(id).or_default().1 += 1;
+                        }
+                    }
+                } else {
+                    for &op in &inst.operands {
+                        if caller_local_ids.contains(&op) {
+                            var_uses.entry(op).or_default().1 += 1;
+                        }
+                    }
+                }
+            }
+            match blk.terminator {
+                BlockTerminator::BranchConditional { cond_id: id, .. }
+                | BlockTerminator::Switch {
+                    selector_id: id, ..
+                }
+                | BlockTerminator::ReturnValue(id)
+                    if caller_local_ids.contains(&id) =>
+                {
+                    var_uses.entry(id).or_default().1 += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for (blk_idx, blk) in caller.blocks.iter().enumerate() {
+            for (call_idx, inst) in blk.instructions.iter().enumerate() {
+                if inst.op != Op::FunctionCall {
+                    continue;
+                }
+                let Some(call_rid) = inst.result_id else {
+                    continue;
+                };
+                let Some(&callee_id) = inst.operands.get(2) else {
+                    continue;
+                };
+                let Some(spec) = candidate_specs.get(&callee_id) else {
+                    continue;
+                };
+                if call_site_is_dead_copy_in(
+                    caller,
+                    blk_idx,
+                    call_idx,
+                    spec,
+                    &caller_local_ids,
+                    &var_uses,
+                ) {
+                    dead_copy_in_calls.insert(call_rid);
+                    *qualifying_counts.entry(callee_id).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    // Keep only helpers with at least 2 qualifying call sites (avoid compiling dead helpers
+    // whose only call sites require in-place `inout` mutation).
+    let mut final_order = Vec::with_capacity(selected_order.len());
+    let mut final_specs = HashMap::with_capacity(candidate_specs.len());
+    for fid in selected_order {
+        if qualifying_counts.get(&fid).copied().unwrap_or(0) >= 2 {
+            if let Some(spec) = candidate_specs.remove(&fid) {
+                final_specs.insert(fid, spec);
+                final_order.push(fid);
+            }
+        }
+    }
+
+    OutlinedHelperPlan {
+        order: final_order,
+        specs: final_specs,
+        dead_copy_in_calls,
+    }
+}
+
+/// Collect `Function` local variable IDs (and optionally `Private` global IDs) within `func`
+/// (and any transitively-inlined callees) that are indexed dynamically via `OpAccessChain` /
+/// `OpInBoundsAccessChain`.
+pub(super) fn collect_dyn_indexed_locals(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    include_private: bool,
+) -> HashSet<u32> {
+    let mut dyn_roots: HashSet<u32> = HashSet::new();
+    let mut roots: HashMap<u32, u32> = HashMap::new();
+    for lv in &func.local_vars {
+        roots.insert(lv.id, lv.id);
+    }
+    if include_private {
+        for gv in spv.global_vars.values() {
+            if gv.storage_class == StorageClass::Private {
+                roots.insert(gv.id, gv.id);
+            }
+        }
+    }
+    if roots.is_empty() {
+        return dyn_roots;
+    }
+
+    // Propagate pointer-root aliases through AccessChain/CopyObject within `func`.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &func.blocks {
+            for inst in &blk.instructions {
+                if matches!(
+                    inst.op,
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                ) {
+                    if let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2)) {
+                        if let Some(&root) = roots.get(&base) {
+                            if roots.insert(rid, root).is_none() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check dynamic indices in `func` itself and in callees receiving a rooted pointer arg.
+    let mut callee_param_dyn: HashMap<(u32, usize), bool> = HashMap::new();
+    for blk in &func.blocks {
+        for inst in &blk.instructions {
+            if matches!(inst.op, Op::AccessChain | Op::InBoundsAccessChain) {
+                if let Some(&base) = inst.operands.get(2) {
+                    if let Some(&root) = roots.get(&base) {
+                        if inst
+                            .operands
+                            .iter()
+                            .skip(3)
+                            .any(|&idx| spv.const_as_u32(idx).is_none())
+                        {
+                            dyn_roots.insert(root);
+                        }
+                    }
+                }
+            } else if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    for (arg_pos, &arg_id) in inst.operands.iter().skip(3).enumerate() {
+                        if let Some(&root) = roots.get(&arg_id) {
+                            let is_dyn =
+                                *callee_param_dyn.entry((cid, arg_pos)).or_insert_with(|| {
+                                    callee_param_is_dyn_indexed(spv, cid, arg_pos, 0)
+                                });
+                            if is_dyn {
+                                dyn_roots.insert(root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dyn_roots
+}
+
+fn callee_param_is_dyn_indexed(
+    spv: &SpirvModule,
+    func_id: u32,
+    param_idx: usize,
+    depth: usize,
+) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(f) = spv.functions.get(&func_id) else {
+        return false;
+    };
+    let Some(&(_, pid)) = f.params.get(param_idx) else {
+        return false;
+    };
+    let mut derived: HashSet<u32> = HashSet::new();
+    derived.insert(pid);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for blk in &f.blocks {
+            for inst in &blk.instructions {
+                if matches!(
+                    inst.op,
+                    Op::AccessChain | Op::InBoundsAccessChain | Op::CopyObject
+                ) {
+                    if let (Some(rid), Some(&base)) = (inst.result_id, inst.operands.get(2)) {
+                        if derived.contains(&base) && derived.insert(rid) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for blk in &f.blocks {
+        for inst in &blk.instructions {
+            if matches!(inst.op, Op::AccessChain | Op::InBoundsAccessChain) {
+                if let Some(&base) = inst.operands.get(2) {
+                    if derived.contains(&base)
+                        && inst
+                            .operands
+                            .iter()
+                            .skip(3)
+                            .any(|&idx| spv.const_as_u32(idx).is_none())
+                    {
+                        return true;
+                    }
+                }
+            } else if inst.op == Op::FunctionCall {
+                if let Some(&cid) = inst.operands.get(2) {
+                    for (ap, &aid) in inst.operands.iter().skip(3).enumerate() {
+                        if derived.contains(&aid)
+                            && callee_param_is_dyn_indexed(spv, cid, ap, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }

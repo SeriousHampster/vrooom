@@ -10789,3 +10789,318 @@ mod glsl_int_ext_signedness {
         }
     }
 }
+
+#[test]
+fn outlined_helpers_divergent_return_nested_copy_in_and_inout_fallback() {
+    let spv_words = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        layout(local_size_x = 16, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) buffer Out { float out_vals[]; };
+
+        // Mutates copy-in `p`, has a loop (>= 50 insts) and a divergent early return.
+        float innerLoop(float p, int n) {
+            float acc = 0.0;
+            for (int i = 0; i < n; ++i) {
+                p = p + 0.5;
+                float t = p * 1.25 + float(i) * 0.25;
+                acc += t * 0.5 + sin(t) * 0.0 + (t - t);
+                acc += (p * 0.125) - (p * 0.125);
+                if (i == 1 && p > 4.0) {
+                    return acc + 100.0;
+                }
+                acc += float(i & 3) * 0.125;
+            }
+            return acc + p;
+        }
+
+        // Calls outlined `innerLoop` twice, also has a loop (>= 50 own insts) and divergent early return.
+        float outerLoop(float x, int n) {
+            float s = 0.0;
+            for (int k = 0; k < 2; ++k) {
+                float a0 = innerLoop(x + float(k), n);
+                float a1 = innerLoop(x * 0.5 + float(k), n);
+                float mix_k = (a0 * 0.5 + a1 * 0.5) * 2.0;
+                float corr = (x * 0.25 + float(k)) - (x * 0.25 + float(k));
+                s += mix_k + corr;
+                if (k == 0 && x > 10.0) {
+                    return s + 500.0;
+                }
+            }
+            return s;
+        }
+
+        // Mutates `inout` parameter — callers that read `acc` afterwards MUST NOT use copy-in!
+        float mutateInout(inout float acc, int n) {
+            for (int i = 0; i < n; ++i) {
+                acc = acc + float(i + 1) * 1.5;
+                acc = acc + (float(i) * 0.25) - (float(i) * 0.25);
+                if (acc > 1000.0) {
+                    return acc;
+                }
+            }
+            return acc * 2.0;
+        }
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            float x = float(id) * 1.5;
+            int n = int(id & 3u) + 1;
+            float a = outerLoop(x, n);
+            float b = outerLoop(x + 2.0, n);
+            float io = float(id);
+            float r1 = mutateInout(io, 3);
+            float r2 = mutateInout(io, 2);
+            out_vals[id] = a + b + io + r1 + r2;
+        }
+        "#,
+    );
+
+    let spv = vrooom_spirv::SpirvModule::from_words(&spv_words).unwrap();
+    let ep = spv
+        .find_entry_point(ExecutionModel::GLCompute, "main")
+        .unwrap();
+    let plan = plan_outlined_helpers(&spv, ep.func_id, false);
+    assert!(
+        plan.order.len() >= 2,
+        "expected innerLoop and outerLoop to be outlined, got {} helpers",
+        plan.order.len()
+    );
+
+    let compiled = compile_compute_shader(&spv_words, "main").expect("compile failed");
+    let mut out = vec![0.0f32; 16];
+    let mut desc = DescriptorTable::default();
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: (out.len() * 4) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 16,
+        local_linear_base: 0,
+        exec_mask: 0xFFFF,
+        workgroup_id: [0, 0, 0],
+        _pad0: 0,
+        num_workgroups: [1, 1, 1],
+        _pad1: 0,
+        local_size: [16, 1, 1],
+        _pad2: 0,
+        descriptors: &desc,
+        push_constants: core::ptr::null(),
+        push_constants_size: 0,
+        resume_phase: 0,
+        workgroup_mem: core::ptr::null_mut(),
+        workgroup_mem_size: 0,
+        spill_stride: 0,
+        spill_ptr: core::ptr::null_mut(),
+        sg_scratch_write: core::ptr::null_mut(),
+        sg_scratch_read: core::ptr::null(),
+    };
+    unsafe { (compiled.entry_fn)(&mut ctx) };
+
+    let inner_ref = |mut p: f32, n: i32| -> f32 {
+        let mut acc = 0.0f32;
+        for i in 0..n {
+            p += 0.5;
+            let t = p * 1.25 + (i as f32) * 0.25;
+            acc += t * 0.5;
+            if i == 1 && p > 4.0 {
+                return acc + 100.0;
+            }
+            acc += ((i & 3) as f32) * 0.125;
+        }
+        acc + p
+    };
+    let outer_ref = |x: f32, n: i32| -> f32 {
+        let mut s = 0.0f32;
+        for k in 0..2 {
+            s += inner_ref(x + k as f32, n);
+            s += inner_ref(x * 0.5 + k as f32, n);
+            if k == 0 && x > 10.0 {
+                return s + 500.0;
+            }
+        }
+        s
+    };
+    let inout_ref = |acc: &mut f32, n: i32| -> f32 {
+        for i in 0..n {
+            *acc += ((i + 1) as f32) * 1.5;
+            if *acc > 1000.0 {
+                return *acc;
+            }
+        }
+        *acc * 2.0
+    };
+
+    for id in 0..16u32 {
+        let x = (id as f32) * 1.5;
+        let n = (id & 3) as i32 + 1;
+        let a = outer_ref(x, n);
+        let b = outer_ref(x + 2.0, n);
+        let mut io = id as f32;
+        let r1 = inout_ref(&mut io, 3);
+        let r2 = inout_ref(&mut io, 2);
+        let exp = a + b + io + r1 + r2;
+        assert!(
+            (out[id as usize] - exp).abs() < 1e-3,
+            "lane {id}: got {}, expected {exp}",
+            out[id as usize]
+        );
+    }
+
+    // Hardened loop-fuel propagation: an infinite loop inside an outlined helper must burn
+    // the caller's loop_fuel_var and terminate cleanly instead of hanging.
+    #[cfg(feature = "hardened")]
+    {
+        let inf_spv = compile_glsl(
+            "comp",
+            r#"
+            #version 450
+            layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+            layout(set = 0, binding = 0) buffer Out { float out_vals[]; };
+
+            float spinForever(float x) {
+                float acc = x;
+                for (int i = 0; i >= 0; i = i) {
+                    acc = acc + 1.0;
+                    acc = acc + float(i & 1) * 0.5 + 0.25;
+                    acc = acc * 1.0 + 0.125 - 0.125;
+                    if (acc < -1.0) break;
+                }
+                return acc;
+            }
+
+            void main() {
+                uint id = gl_GlobalInvocationID.x;
+                float a = spinForever(float(id));
+                float b = spinForever(float(id) + 1.0);
+                out_vals[id] = a + b;
+            }
+            "#,
+        );
+        let compiled_inf = compile_compute_shader(&inf_spv, "main").expect("compile inf failed");
+        let mut inf_out = [0.0f32; 4];
+        let mut desc2 = DescriptorTable::default();
+        desc2.buffers[0][0] = DescriptorBufferBinding {
+            ptr: inf_out.as_mut_ptr() as *mut u8,
+            size: (inf_out.len() * 4) as u64,
+        };
+        let mut ctx2 = ComputeWaveContext {
+            wave_width: 4,
+            local_linear_base: 0,
+            exec_mask: 0xF,
+            workgroup_id: [0, 0, 0],
+            _pad0: 0,
+            num_workgroups: [1, 1, 1],
+            _pad1: 0,
+            local_size: [4, 1, 1],
+            _pad2: 0,
+            descriptors: &desc2,
+            push_constants: core::ptr::null(),
+            push_constants_size: 0,
+            resume_phase: 0,
+            workgroup_mem: core::ptr::null_mut(),
+            workgroup_mem_size: 0,
+            spill_stride: 0,
+            spill_ptr: core::ptr::null_mut(),
+            sg_scratch_write: core::ptr::null_mut(),
+            sg_scratch_read: core::ptr::null(),
+        };
+        unsafe { (compiled_inf.entry_fn)(&mut ctx2) };
+        assert!(
+            inf_out[0] > 0.0,
+            "hardened outlined infinite loop should exit after fuel"
+        );
+    }
+}
+
+#[test]
+fn local_stack_slot_dynamic_array_lane_isolation_and_oob() {
+    let spv_words = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer IdxBuf { int idxs[]; };
+        layout(set = 0, binding = 1) buffer OutBuf { vec4 out_vals[]; };
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            // 32-element scalar array + 8-element vec4 array (both exceed LocalStorage::Slot threshold).
+            float arr[32];
+            vec4 vecs[8];
+            for (int i = 0; i < 32; ++i) {
+                arr[i] = float(i) * 10.0 + float(id);
+            }
+            for (int i = 0; i < 8; ++i) {
+                vecs[i] = vec4(float(i), float(id), float(i * 2), 1.0);
+            }
+
+            // Divergent dynamic store (lanes 0 & 1 collide on index 5, lane 6 writes OOB +99, lane 7 writes OOB -2).
+            int w_idx = idxs[id];
+            arr[w_idx] = 1000.0 + float(id) * 7.0;
+            vecs[w_idx] = vec4(50.0 + float(id), 60.0, 70.0, 80.0);
+
+            // Divergent dynamic read (includes colliding index 5 and OOB indices).
+            int r_idx = idxs[id + 8u];
+            float r_val = arr[r_idx];
+            vec4 rv = vecs[r_idx];
+
+            // Verify an untouched element (slot 3) was never clobbered by OOB writes.
+            out_vals[id] = vec4(r_val, arr[3], rv.x, rv.y);
+        }
+        "#,
+    );
+
+    let compiled = compile_compute_shader(&spv_words, "main").expect("compile slot test failed");
+    // Lanes 0..7 write indices: [5, 5, 2, 12, 0, 31, 99(OOB), -2(OOB)]
+    // Lanes 0..7 read  indices: [5, 5, 2, 12, 0, 7,  99(OOB), -1(OOB)]
+    let mut idxs: [i32; 16] = [5, 5, 2, 12, 0, 31, 99, -2, 5, 5, 2, 12, 0, 7, 99, -1];
+    let mut out = [[0.0f32; 4]; 8];
+    let mut desc = DescriptorTable::default();
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: idxs.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&idxs) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        local_linear_base: 0,
+        exec_mask: 0xFF,
+        workgroup_id: [0, 0, 0],
+        _pad0: 0,
+        num_workgroups: [1, 1, 1],
+        _pad1: 0,
+        local_size: [8, 1, 1],
+        _pad2: 0,
+        descriptors: &desc,
+        push_constants: core::ptr::null(),
+        push_constants_size: 0,
+        resume_phase: 0,
+        workgroup_mem: core::ptr::null_mut(),
+        workgroup_mem_size: 0,
+        spill_stride: 0,
+        spill_ptr: core::ptr::null_mut(),
+        sg_scratch_write: core::ptr::null_mut(),
+        sg_scratch_read: core::ptr::null(),
+    };
+    unsafe { (compiled.entry_fn)(&mut ctx) };
+
+    // Lane 0 & 1 both wrote index 5, MUST stay isolated (1000 vs 1007; 50 vs 51)!
+    assert_eq!(out[0], [1000.0, 30.0, 50.0, 60.0]);
+    assert_eq!(out[1], [1007.0, 31.0, 51.0, 60.0]);
+    // Lane 2 wrote & read index 2.
+    assert_eq!(out[2], [1014.0, 32.0, 52.0, 60.0]);
+    // Lane 3 wrote & read index 12 (in-bounds for arr[32], OOB for vecs[8] -> 0.0!).
+    assert_eq!(out[3], [1021.0, 33.0, 0.0, 0.0]);
+    // Lane 4 wrote & read index 0.
+    assert_eq!(out[4], [1028.0, 34.0, 54.0, 60.0]);
+    // Lane 5 wrote index 31 (in-bounds arr, OOB vecs) and read index 7 (untouched!).
+    assert_eq!(out[5], [75.0, 35.0, 7.0, 5.0]);
+    // Lane 6 & 7: OOB writes did not corrupt slot 3; OOB reads returned 0.0.
+    assert_eq!(out[6], [0.0, 36.0, 0.0, 0.0]);
+    assert_eq!(out[7], [0.0, 37.0, 0.0, 0.0]);
+}

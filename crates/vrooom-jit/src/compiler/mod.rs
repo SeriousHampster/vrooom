@@ -1518,6 +1518,107 @@ fn compile_stage_internal(
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
     let mut ctx = jit_module.make_context();
+
+    // Plan and pre-compile pure multi-called helper functions once into the same `JITModule`
+    // using `CallConv::Tail` (up to 8 SIMD register args/returns on both x86-64 and AArch64).
+    let entry_has_barrier_coroutine = stage == CompileStage::Compute
+        && ((spv.has_control_barrier && count_barriers_in_func(&spv, func, 0) > 0)
+            || (subgroup_size > 4 && func_has_cross_strip_subgroup_ops(&spv, func, 0)));
+    let outlined_plan = Arc::new(plan_outlined_helpers(
+        &spv,
+        func_id_spv,
+        entry_has_barrier_coroutine,
+    ));
+    let mut outlined_func_ids: HashMap<u32, cranelift_module::FuncId> =
+        HashMap::with_capacity(outlined_plan.order.len());
+    let dump_asm = dump_asm_enabled();
+    for &hfid in &outlined_plan.order {
+        let Some(spec) = outlined_plan.specs.get(&hfid) else {
+            continue;
+        };
+        let Some(hfunc) = spv.functions.get(&hfid) else {
+            continue;
+        };
+        let mut hsig =
+            cranelift_codegen::ir::Signature::new(cranelift_codegen::isa::CallConv::Tail);
+        hsig.params.push(AbiParam::new(types::I32X4));
+        #[cfg(feature = "hardened")]
+        hsig.params.push(AbiParam::new(types::I32));
+        for (_, _, kind) in &spec.params {
+            let comps = match kind {
+                OutlinedParamKind::Value { comp_tys }
+                | OutlinedParamKind::FunctionPtrCopyIn { comp_tys, .. } => comp_tys,
+            };
+            for &ty in comps {
+                hsig.params.push(AbiParam::new(ty));
+            }
+        }
+        for &ty in &spec.ret_comp_tys {
+            hsig.returns.push(AbiParam::new(ty));
+        }
+        #[cfg(feature = "hardened")]
+        hsig.returns.push(AbiParam::new(types::I32));
+
+        let hname = format!("{export_name}_h{hfid}");
+        let h_clif_id = jit_module
+            .declare_function(&hname, Linkage::Local, &hsig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        ctx.func.signature = hsig;
+        if dump_asm {
+            ctx.set_disasm(true);
+        }
+        {
+            let mut fb_ctx = FunctionBuilderContext::new();
+            let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+            let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&prev_spv_id, &prev_clif_id) in &outlined_func_ids {
+                h_refs.insert(
+                    prev_spv_id,
+                    jit_module.declare_func_in_func(prev_clif_id, fb.func),
+                );
+            }
+            let target_cfg = jit_module.target_config();
+            let mut lowerer = WaveLowerer::new(
+                &spv,
+                hfunc,
+                stage,
+                FsVariant::General,
+                FsStaticInfo::default(),
+                local_size,
+                subgroup_size,
+                derivative_group_quads,
+                rounding_mode_rtz_16,
+                ptr_ty,
+                fb,
+                math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                true,
+            );
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
+            lowerer.emit_outlined_helper(spec)?;
+            if let Some(t0) = t_lower {
+                eprintln!(
+                    "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    lowerer.fb.func.layout.blocks().count(),
+                    lowerer.fb.func.dfg.num_values(),
+                );
+            }
+            lowerer.fb.finalize(target_cfg);
+        }
+        define_optimized_function(&mut jit_module, h_clif_id, &mut ctx, ptr_ty, &hname)?;
+        if dump_asm {
+            if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
+                eprintln!("=== VROOOM ASM: {hname} ===\n{vcode}");
+            }
+        }
+        jit_module.clear_context(&mut ctx);
+        outlined_func_ids.insert(hfid, h_clif_id);
+    }
+
     ctx.func.signature = sig.clone();
 
     let (
@@ -1542,6 +1643,10 @@ fn compile_stage_internal(
         let mut fb_ctx = FunctionBuilderContext::new();
         let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
         let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+        let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+        for (&spv_hid, &clif_hid) in &outlined_func_ids {
+            h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+        }
         let target_cfg = jit_module.target_config();
 
         let mut lowerer = WaveLowerer::new(
@@ -1557,6 +1662,9 @@ fn compile_stage_internal(
             ptr_ty,
             fb,
             math_refs,
+            outlined_plan.clone(),
+            h_refs,
+            false,
         );
         let prof = compile_profile_enabled();
         let t_lower = prof.then(std::time::Instant::now);
@@ -1634,7 +1742,6 @@ fn compile_stage_internal(
         stats
     };
 
-    let dump_asm = dump_asm_enabled();
     if dump_asm {
         ctx.set_disasm(true);
     }
@@ -1664,6 +1771,10 @@ fn compile_stage_internal(
             let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&spv_hid, &clif_hid) in &outlined_func_ids {
+                h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+            }
             let target_cfg = jit_module.target_config();
             let mut lowerer = WaveLowerer::new(
                 &spv,
@@ -1678,6 +1789,9 @@ fn compile_stage_internal(
                 ptr_ty,
                 fb,
                 math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                false,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -1736,6 +1850,10 @@ fn compile_stage_internal(
             let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
+            let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
+            for (&spv_hid, &clif_hid) in &outlined_func_ids {
+                h_refs.insert(spv_hid, jit_module.declare_func_in_func(clif_hid, fb.func));
+            }
             let target_cfg = jit_module.target_config();
             let mut lowerer = WaveLowerer::new(
                 &spv,
@@ -1750,6 +1868,9 @@ fn compile_stage_internal(
                 ptr_ty,
                 fb,
                 math_refs,
+                outlined_plan.clone(),
+                h_refs,
+                false,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);

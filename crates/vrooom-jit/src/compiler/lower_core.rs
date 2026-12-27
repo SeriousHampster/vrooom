@@ -71,10 +71,47 @@ pub(super) enum RayQueryStorage {
     Spill(u32),
 }
 
+/// Maximum cumulative `StackSlot` bytes per Cranelift function reserved for `LocalStorage::Slot`
+/// backing of large/dynamically-indexed `Function`/`Private` arrays (keeps thread stacks safe
+/// on Android's 512 KiB–1 MiB worker stacks).
+pub(super) const MAX_LOCAL_STACK_SLOT_BYTES: usize = 64 * 1024;
+
+#[derive(Clone)]
+pub(super) enum LocalStorage {
+    /// Traditional Cranelift SSA `Variable`s (1 per flattened component).
+    Vars(Vec<Variable>),
+    /// 16-byte-aligned Cranelift `StackSlot` storing `comp_tys.len()` SIMD4 (`F32X4`/`I32X4`)
+    /// components contiguously (`comp_i` at byte offset `i * 16`, lane `L` at `i * 16 + L * 4`).
+    Slot {
+        slot: StackSlot,
+        comp_tys: Vec<types::Type>,
+    },
+}
+
+impl LocalStorage {
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Vars(vs) => vs.len(),
+            Self::Slot { comp_tys, .. } => comp_tys.len(),
+        }
+    }
+
+    #[cfg(feature = "hardened")]
+    #[inline]
+    pub(super) fn same_allocation(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Vars(a), Self::Vars(b)) => !a.is_empty() && a.first() == b.first(),
+            (Self::Slot { slot: a, .. }, Self::Slot { slot: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum PtrVal {
     Local {
-        vars: Vec<Variable>,
+        storage: LocalStorage,
         comp_offset: usize,
         dyn_comp_offset: Option<Variable>,
         /// Per-lane OOB mask (`I32X4`, `-1` if any dynamic index was out of `[0, dim_len)`).
@@ -664,10 +701,15 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) exact_f16_ssa: HashSet<u32>,
     pub(super) ptrs: HashMap<u32, PtrVal>,
     pub(super) resources: HashMap<u32, ResourceVal>,
-    pub(super) local_vars: HashMap<u32, Vec<Variable>>,
+    pub(super) local_vars: HashMap<u32, LocalStorage>,
     pub(super) local_var_tys: HashMap<u32, u32>,
     pub(super) var_types: HashMap<u32, types::Type>,
     pub(super) local_ptr_bounds: HashMap<u32, (Vec<Variable>, Vec<Variable>)>,
+    pub(super) local_slot_bytes_used: usize,
+    pub(super) dyn_indexed_locals: HashSet<u32>,
+    pub(super) outlined_plan: Arc<OutlinedHelperPlan>,
+    pub(super) outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
+    pub(super) is_outlined_helper: bool,
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
     pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
@@ -931,6 +973,9 @@ impl<'a> WaveLowerer<'a> {
         ptr_ty: types::Type,
         mut fb: FunctionBuilder<'a>,
         math: MathHelperRefs,
+        outlined_plan: Arc<OutlinedHelperPlan>,
+        outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
+        is_outlined_helper: bool,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
         let subgroup_size = if stage == CompileStage::Compute {
@@ -938,12 +983,14 @@ impl<'a> WaveLowerer<'a> {
         } else {
             4
         };
-        let total_barriers_in_func = if stage == CompileStage::Compute && spv.has_control_barrier {
-            count_barriers_in_func(spv, func, 0)
-        } else {
-            0
-        };
-        let has_cross_strip_subgroup_ops = stage == CompileStage::Compute
+        let total_barriers_in_func =
+            if !is_outlined_helper && stage == CompileStage::Compute && spv.has_control_barrier {
+                count_barriers_in_func(spv, func, 0)
+            } else {
+                0
+            };
+        let has_cross_strip_subgroup_ops = !is_outlined_helper
+            && stage == CompileStage::Compute
             && subgroup_size > 4
             && func_has_cross_strip_subgroup_ops(spv, func, 0);
         let has_barrier_coroutine = total_barriers_in_func > 0 || has_cross_strip_subgroup_ops;
@@ -951,11 +998,12 @@ impl<'a> WaveLowerer<'a> {
         let alive_mask_var = fb.declare_var(types::I32X4);
         #[cfg(feature = "hardened")]
         let loop_fuel_var = fb.declare_var(types::I32);
-        let fs_live_mask_var =
-            (stage == CompileStage::Fragment).then(|| fb.declare_var(types::I32X4));
-        let fs_killed_mask_var =
-            (stage == CompileStage::Fragment).then(|| fb.declare_var(types::I32X4));
-        let yield_phase_var = (stage == CompileStage::Compute).then(|| fb.declare_var(types::I32));
+        let fs_live_mask_var = (!is_outlined_helper && stage == CompileStage::Fragment)
+            .then(|| fb.declare_var(types::I32X4));
+        let fs_killed_mask_var = (!is_outlined_helper && stage == CompileStage::Fragment)
+            .then(|| fb.declare_var(types::I32X4));
+        let yield_phase_var = (!is_outlined_helper && stage == CompileStage::Compute)
+            .then(|| fb.declare_var(types::I32));
 
         let mut spill_candidates = Vec::new();
         let spill_next_off = 0u32;
@@ -1177,6 +1225,11 @@ impl<'a> WaveLowerer<'a> {
             local_var_tys: HashMap::new(),
             var_types: HashMap::new(),
             local_ptr_bounds: HashMap::new(),
+            local_slot_bytes_used: 0,
+            dyn_indexed_locals: HashSet::new(),
+            outlined_plan,
+            outlined_func_refs,
+            is_outlined_helper,
             ray_query_vars: HashMap::new(),
             ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
@@ -1189,6 +1242,110 @@ impl<'a> WaveLowerer<'a> {
             hdr_var_recording: Vec::new(),
             in_loop_hdr_emit: false,
         }
+    }
+
+    /// Decide whether a `Function` or `Private` local variable should be backed by a 16-byte-aligned
+    /// Cranelift `StackSlot` (`LocalStorage::Slot`) rather than individual SSA `Variable`s, and
+    /// allocate its backing storage (without writing initializers for `Slot`; call `init_local_slot`
+    /// at the initialization point).
+    pub(super) fn declare_local_storage(
+        &mut self,
+        pointee_ty: u32,
+        comp_tys: &[types::Type],
+        is_dyn_indexed: bool,
+    ) -> LocalStorage {
+        let can_slot = !self.has_barrier_coroutine
+            && !self.type_contains_non_bda_ptr(pointee_ty)
+            && !comp_tys.is_empty()
+            && comp_tys
+                .iter()
+                .all(|&t| t == types::F32X4 || t == types::I32X4)
+            && (comp_tys.len() > 16 || (comp_tys.len() > 4 && is_dyn_indexed));
+        if can_slot {
+            let bytes = comp_tys.len().saturating_mul(16);
+            if self.local_slot_bytes_used.saturating_add(bytes) <= MAX_LOCAL_STACK_SLOT_BYTES {
+                self.local_slot_bytes_used += bytes;
+                let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    bytes as u32,
+                    4,
+                ));
+                return LocalStorage::Slot {
+                    slot,
+                    comp_tys: comp_tys.to_vec(),
+                };
+            }
+        }
+        let mut vars = Vec::with_capacity(comp_tys.len());
+        for &vty in comp_tys {
+            let z = self.zero_vec(vty);
+            let var = self.new_tracked_var(vty, z);
+            vars.push(var);
+        }
+        LocalStorage::Vars(vars)
+    }
+
+    #[inline]
+    pub(super) fn slot_load(&mut self, ty: types::Type, slot: StackSlot, offset: i32) -> Value {
+        let addr = self.fb.ins().stack_addr(self.ptr_ty, slot, offset);
+        self.fb.ins().load(ty, MemFlagsData::trusted(), addr, 0)
+    }
+
+    #[inline]
+    pub(super) fn slot_store(&mut self, val: Value, slot: StackSlot, offset: i32) {
+        let addr = self.fb.ins().stack_addr(self.ptr_ty, slot, offset);
+        self.fb.ins().store(MemFlagsData::trusted(), val, addr, 0);
+    }
+
+    /// Initialize (or zero-reset) a `LocalStorage::Slot` for a strip or helper invocation.
+    pub(super) fn init_local_slot(
+        &mut self,
+        slot: StackSlot,
+        comp_tys: &[types::Type],
+        init_opt: Option<u32>,
+    ) -> Result<(), CompileError> {
+        if let Some(init_id) = init_opt {
+            let init_comps = self.eval_val(init_id)?.as_components();
+            for (i, &val) in init_comps.iter().take(comp_tys.len()).enumerate() {
+                self.slot_store(val, slot, (i * 16) as i32);
+            }
+            for (i, &vty) in comp_tys.iter().enumerate().skip(init_comps.len()) {
+                let z = self.zero_vec(vty);
+                self.slot_store(z, slot, (i * 16) as i32);
+            }
+            return Ok(());
+        }
+        if comp_tys.len() <= 8 {
+            let z = self.zero_vec(types::I32X4);
+            for i in 0..comp_tys.len() {
+                self.slot_store(z, slot, (i * 16) as i32);
+            }
+        } else {
+            let bytes = (comp_tys.len() * 16) as i64;
+            let base = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+            let z_vec = self.zero_vec(types::I32X4);
+            let idx_var = self.fb.declare_var(self.ptr_ty);
+            let z_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+            self.fb.def_var(idx_var, z_ptr);
+            let loop_blk = self.fb.create_block();
+            let done_blk = self.fb.create_block();
+            self.fb.ins().jump(loop_blk, &[]);
+            self.fb.switch_to_block(loop_blk);
+            let cur = self.fb.use_var(idx_var);
+            let addr = self.fb.ins().iadd(base, cur);
+            self.fb.ins().store(MemFlagsData::trusted(), z_vec, addr, 0);
+            let next = self.fb.ins().iadd_imm_u(cur, 16);
+            self.fb.def_var(idx_var, next);
+            let keep = self
+                .fb
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, next, bytes);
+            self.fb.ins().brif(keep, loop_blk, &[], done_blk, &[]);
+            self.fb.seal_block(loop_blk);
+            self.fb.seal_block(done_blk);
+            self.fb.switch_to_block(done_blk);
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -2681,7 +2838,7 @@ impl<'a> WaveLowerer<'a> {
                 );
             }
             PtrVal::Local {
-                vars,
+                storage,
                 comp_offset,
                 dyn_comp_offset,
                 dyn_oob,
@@ -2709,7 +2866,7 @@ impl<'a> WaveLowerer<'a> {
                 self.ptrs.insert(
                     res_id,
                     PtrVal::Local {
-                        vars,
+                        storage,
                         comp_offset,
                         dyn_comp_offset: d,
                         dyn_oob: oob,

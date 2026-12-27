@@ -45,7 +45,7 @@ impl<'a> WaveLowerer<'a> {
         {
             if res_sc != StorageClass::PhysicalStorageBuffer {
                 if let PtrVal::Local {
-                    vars,
+                    storage: LocalStorage::Vars(vars),
                     comp_offset,
                     dyn_comp_offset,
                     dyn_oob,
@@ -201,7 +201,7 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<SimdVal, CompileError> {
         let val = match ptr {
             PtrVal::Local {
-                vars,
+                storage,
                 comp_offset,
                 dyn_comp_offset,
                 dyn_oob,
@@ -228,100 +228,280 @@ impl<'a> WaveLowerer<'a> {
                     return Ok(SimdVal::Vector(Vec::new()));
                 }
                 let comp_count = comp_tys.len();
-                if let Some(dyn_var) = dyn_comp_offset {
-                    let dyn_v = self.fb.use_var(dyn_var);
-                    let zeros: Vec<Value> = comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
-                    let mut out = zeros.clone();
-                    let step = if dyn_stride > 0 {
-                        dyn_stride
-                    } else {
-                        comp_count
-                    };
-                    let avail_max = vars.len().saturating_sub(comp_offset + comp_count);
-                    let max_k = if dyn_stride > 0 {
-                        dyn_max_offset.min(avail_max)
-                    } else {
-                        avail_max
-                    };
-                    let mut k = 0usize;
-                    while k <= max_k && comp_offset + k + comp_count <= vars.len() {
-                        let cand: Vec<Value> = vars[comp_offset + k..comp_offset + k + comp_count]
-                            .iter()
-                            .map(|&v| self.fb.use_var(v))
-                            .collect();
-                        let types_match = cand
-                            .iter()
-                            .zip(comp_tys.iter())
-                            .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
-                        if types_match {
-                            let k_v = self.splat_i32(k as i32);
-                            let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
-                            out = self.masked_select_slice(eq, &cand, &out);
-                        }
-                        k += step;
-                    }
-                    if let Some(oob_var) = dyn_oob {
-                        let oob_m = self.fb.use_var(oob_var);
-                        let in_b = self.fb.ins().bnot(oob_m);
-                        out = self.masked_select_slice(in_b, &out, &zeros);
-                    }
-                    if out.len() == 1 {
-                        SimdVal::Scalar(out[0])
-                    } else {
-                        SimdVal::Vector(out)
-                    }
-                } else if comp_count == 1 {
-                    let vty = comp_tys[0];
-                    let mut v = if comp_offset < vars.len() {
-                        let cand = self.fb.use_var(vars[comp_offset]);
-                        let ct = self.fb.func.dfg.value_type(cand);
-                        if ct == vty {
-                            cand
-                        } else if dyn_oob.is_some() {
-                            self.zero_vec(vty)
-                        } else {
-                            return Err(CompileError::Unsupported(format!(
-                                "local OpLoad type mismatch at component 0 (off={comp_offset}): var={ct} vs res={vty}"
-                            )));
-                        }
-                    } else {
-                        self.zero_vec(vty)
-                    };
-                    if let Some(oob_var) = dyn_oob {
-                        let oob_m = self.fb.use_var(oob_var);
-                        let in_b = self.fb.ins().bnot(oob_m);
-                        let z = self.zero_vec(vty);
-                        v = self.masked_select(in_b, v, z);
-                    }
-                    SimdVal::Scalar(v)
-                } else {
-                    let mut out = Vec::with_capacity(comp_count);
-                    for (i, &ety) in comp_tys.iter().enumerate() {
-                        let val = if comp_offset + i < vars.len() {
-                            let cand = self.fb.use_var(vars[comp_offset + i]);
-                            let ct = self.fb.func.dfg.value_type(cand);
-                            if ct == ety {
-                                cand
-                            } else if dyn_oob.is_some() {
-                                self.zero_vec(ety)
+                match storage {
+                    LocalStorage::Vars(vars) => {
+                        if let Some(dyn_var) = dyn_comp_offset {
+                            let dyn_v = self.fb.use_var(dyn_var);
+                            let zeros: Vec<Value> =
+                                comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                            let mut out = zeros.clone();
+                            let step = if dyn_stride > 0 {
+                                dyn_stride
                             } else {
-                                return Err(CompileError::Unsupported(format!(
-                                    "local OpLoad type mismatch at component {i} (off={comp_offset}): var={ct} vs res={ety}"
-                                )));
+                                comp_count
+                            };
+                            let avail_max = vars.len().saturating_sub(comp_offset + comp_count);
+                            let max_k = if dyn_stride > 0 {
+                                dyn_max_offset.min(avail_max)
+                            } else {
+                                avail_max
+                            };
+                            let mut k = 0usize;
+                            while k <= max_k && comp_offset + k + comp_count <= vars.len() {
+                                let cand: Vec<Value> = vars
+                                    [comp_offset + k..comp_offset + k + comp_count]
+                                    .iter()
+                                    .map(|&v| self.fb.use_var(v))
+                                    .collect();
+                                let types_match = cand
+                                    .iter()
+                                    .zip(comp_tys.iter())
+                                    .all(|(&cv, &et)| self.fb.func.dfg.value_type(cv) == et);
+                                if types_match {
+                                    let k_v = self.splat_i32(k as i32);
+                                    let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                                    out = self.masked_select_slice(eq, &cand, &out);
+                                }
+                                k += step;
                             }
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                out = self.masked_select_slice(in_b, &out, &zeros);
+                            }
+                            if out.len() == 1 {
+                                SimdVal::Scalar(out[0])
+                            } else {
+                                SimdVal::Vector(out)
+                            }
+                        } else if comp_count == 1 {
+                            let vty = comp_tys[0];
+                            let mut v = if comp_offset < vars.len() {
+                                let cand = self.fb.use_var(vars[comp_offset]);
+                                let ct = self.fb.func.dfg.value_type(cand);
+                                if ct == vty {
+                                    cand
+                                } else if dyn_oob.is_some() {
+                                    self.zero_vec(vty)
+                                } else {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local OpLoad type mismatch at component 0 (off={comp_offset}): var={ct} vs res={vty}"
+                                    )));
+                                }
+                            } else {
+                                self.zero_vec(vty)
+                            };
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                let z = self.zero_vec(vty);
+                                v = self.masked_select(in_b, v, z);
+                            }
+                            SimdVal::Scalar(v)
                         } else {
-                            self.zero_vec(ety)
-                        };
-                        out.push(val);
+                            let mut out = Vec::with_capacity(comp_count);
+                            for (i, &ety) in comp_tys.iter().enumerate() {
+                                let val = if comp_offset + i < vars.len() {
+                                    let cand = self.fb.use_var(vars[comp_offset + i]);
+                                    let ct = self.fb.func.dfg.value_type(cand);
+                                    if ct == ety {
+                                        cand
+                                    } else if dyn_oob.is_some() {
+                                        self.zero_vec(ety)
+                                    } else {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local OpLoad type mismatch at component {i} (off={comp_offset}): var={ct} vs res={ety}"
+                                        )));
+                                    }
+                                } else {
+                                    self.zero_vec(ety)
+                                };
+                                out.push(val);
+                            }
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                let zeros: Vec<Value> =
+                                    comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                                out = self.masked_select_slice(in_b, &out, &zeros);
+                            }
+                            SimdVal::Vector(out)
+                        }
                     }
-                    if let Some(oob_var) = dyn_oob {
-                        let oob_m = self.fb.use_var(oob_var);
-                        let in_b = self.fb.ins().bnot(oob_m);
-                        let zeros: Vec<Value> =
-                            comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
-                        out = self.masked_select_slice(in_b, &out, &zeros);
+                    LocalStorage::Slot {
+                        slot,
+                        comp_tys: slot_comp_tys,
+                    } => {
+                        let total_comps = slot_comp_tys.len();
+                        if let Some(dyn_var) = dyn_comp_offset {
+                            let zeros: Vec<Value> =
+                                comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                            if comp_offset.saturating_add(comp_count) > total_comps {
+                                return Ok(if zeros.len() == 1 {
+                                    SimdVal::Scalar(zeros[0])
+                                } else {
+                                    SimdVal::Vector(zeros)
+                                });
+                            }
+                            let step = if dyn_stride > 0 {
+                                dyn_stride
+                            } else {
+                                comp_count
+                            };
+                            let avail_max = total_comps - (comp_offset + comp_count);
+                            let max_k = if dyn_stride > 0 {
+                                dyn_max_offset.min(avail_max)
+                            } else {
+                                avail_max
+                            };
+                            let all_simd4 = comp_tys
+                                .iter()
+                                .all(|&t| t == types::F32X4 || t == types::I32X4);
+                            let mut all_aligned_match = all_simd4;
+                            if all_aligned_match {
+                                let mut k = 0usize;
+                                while k <= max_k && comp_offset + k + comp_count <= total_comps {
+                                    if slot_comp_tys[comp_offset + k..comp_offset + k + comp_count]
+                                        != comp_tys[..]
+                                    {
+                                        all_aligned_match = false;
+                                        break;
+                                    }
+                                    k += step;
+                                }
+                            }
+                            let dyn_v = self.fb.use_var(dyn_var);
+                            let mut out = if all_aligned_match {
+                                // O(1) branchless per-lane indexed load from the 16-byte-aligned StackSlot.
+                                let base_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+                                let zero_i32 = self.fb.ins().iconst(types::I32, 0);
+                                let mut lane_ptrs = [base_ptr; 4];
+                                let mut lane_in_range = [zero_i32; 4];
+                                for lane in 0..4usize {
+                                    let idx_l = self.fb.ins().extractlane(dyn_v, lane as u8);
+                                    let in_r = self.fb.ins().icmp_imm_u(
+                                        IntCC::UnsignedLessThanOrEqual,
+                                        idx_l,
+                                        max_k as i64,
+                                    );
+                                    let safe_idx = self.fb.ins().select(in_r, idx_l, zero_i32);
+                                    let safe_p = if self.ptr_ty == types::I64 {
+                                        self.fb.ins().uextend(types::I64, safe_idx)
+                                    } else {
+                                        safe_idx
+                                    };
+                                    let off_l = self.fb.ins().ishl_imm_u(safe_p, 4);
+                                    lane_ptrs[lane] = self.fb.ins().iadd(base_ptr, off_l);
+                                    lane_in_range[lane] = in_r;
+                                }
+                                let mf = MemFlagsData::trusted();
+                                let mut acc = Vec::with_capacity(comp_count);
+                                for (ci, &ety) in comp_tys.iter().enumerate() {
+                                    let (s_ty, z_s) = if ety == types::F32X4 {
+                                        (types::F32, self.fb.ins().f32const(0.0))
+                                    } else {
+                                        (types::I32, zero_i32)
+                                    };
+                                    let mut vec = self.zero_vec(ety);
+                                    for lane in 0..4usize {
+                                        let disp = ((comp_offset + ci) * 16 + lane * 4) as i32;
+                                        let lv =
+                                            self.fb.ins().load(s_ty, mf, lane_ptrs[lane], disp);
+                                        let sv = self.fb.ins().select(lane_in_range[lane], lv, z_s);
+                                        vec = self.fb.ins().insertlane(vec, sv, lane as u8);
+                                    }
+                                    acc.push(vec);
+                                }
+                                acc
+                            } else {
+                                // Fallback for mixed-type bitcasted pointers on a StackSlot.
+                                let mut acc = zeros.clone();
+                                let mut k = 0usize;
+                                while k <= max_k && comp_offset + k + comp_count <= total_comps {
+                                    if slot_comp_tys[comp_offset + k..comp_offset + k + comp_count]
+                                        == comp_tys[..]
+                                    {
+                                        let cand: Vec<Value> = comp_tys
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &ety)| {
+                                                self.slot_load(
+                                                    ety,
+                                                    slot,
+                                                    ((comp_offset + k + i) * 16) as i32,
+                                                )
+                                            })
+                                            .collect();
+                                        let k_v = self.splat_i32(k as i32);
+                                        let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                                        acc = self.masked_select_slice(eq, &cand, &acc);
+                                    }
+                                    k += step;
+                                }
+                                acc
+                            };
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                out = self.masked_select_slice(in_b, &out, &zeros);
+                            }
+                            if out.len() == 1 {
+                                SimdVal::Scalar(out[0])
+                            } else {
+                                SimdVal::Vector(out)
+                            }
+                        } else if comp_count == 1 {
+                            let vty = comp_tys[0];
+                            let mut v = if comp_offset < total_comps {
+                                let ct = slot_comp_tys[comp_offset];
+                                if ct == vty {
+                                    self.slot_load(vty, slot, (comp_offset * 16) as i32)
+                                } else if dyn_oob.is_some() {
+                                    self.zero_vec(vty)
+                                } else {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local OpLoad type mismatch at component 0 (off={comp_offset}): slot={ct} vs res={vty}"
+                                    )));
+                                }
+                            } else {
+                                self.zero_vec(vty)
+                            };
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                let z = self.zero_vec(vty);
+                                v = self.masked_select(in_b, v, z);
+                            }
+                            SimdVal::Scalar(v)
+                        } else {
+                            let mut out = Vec::with_capacity(comp_count);
+                            for (i, &ety) in comp_tys.iter().enumerate() {
+                                let val = if comp_offset + i < total_comps {
+                                    let ct = slot_comp_tys[comp_offset + i];
+                                    if ct == ety {
+                                        self.slot_load(ety, slot, ((comp_offset + i) * 16) as i32)
+                                    } else if dyn_oob.is_some() {
+                                        self.zero_vec(ety)
+                                    } else {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local OpLoad type mismatch at component {i} (off={comp_offset}): slot={ct} vs res={ety}"
+                                        )));
+                                    }
+                                } else {
+                                    self.zero_vec(ety)
+                                };
+                                out.push(val);
+                            }
+                            if let Some(oob_var) = dyn_oob {
+                                let oob_m = self.fb.use_var(oob_var);
+                                let in_b = self.fb.ins().bnot(oob_m);
+                                let zeros: Vec<Value> =
+                                    comp_tys.iter().map(|&t| self.zero_vec(t)).collect();
+                                out = self.masked_select_slice(in_b, &out, &zeros);
+                            }
+                            SimdVal::Vector(out)
+                        }
                     }
-                    SimdVal::Vector(out)
                 }
             }
             PtrVal::StageBlock {
@@ -2928,7 +3108,7 @@ impl<'a> WaveLowerer<'a> {
                 // matching-storage-class `Function`/`Private` variables (or aggregate elements
                 // thereof), preserving bounds, never into memory buffers or integer variables.
                 if let PtrVal::Local {
-                    vars,
+                    storage: LocalStorage::Vars(vars),
                     comp_offset,
                     dyn_comp_offset,
                     dyn_oob,
@@ -3184,7 +3364,7 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<(), CompileError> {
         match ptr {
             PtrVal::Local {
-                vars,
+                storage,
                 comp_offset,
                 dyn_comp_offset,
                 dyn_oob,
@@ -3224,73 +3404,225 @@ impl<'a> WaveLowerer<'a> {
                     let in_b = self.fb.ins().bnot(oob_m);
                     mask = self.fb.ins().band(mask, in_b);
                 }
-                if let Some(dyn_var) = dyn_comp_offset {
-                    let dyn_v = self.fb.use_var(dyn_var);
-                    let len = comps.len().max(1);
-                    let step = if dyn_stride > 0 { dyn_stride } else { len };
-                    let avail_max = vars.len().saturating_sub(comp_offset + len);
-                    let max_k = if dyn_stride > 0 {
-                        dyn_max_offset.min(avail_max)
-                    } else {
-                        avail_max
-                    };
-                    let mut k = 0usize;
-                    while k <= max_k && comp_offset + k + len <= vars.len() {
-                        let old_vals: Vec<Value> = vars[comp_offset + k..comp_offset + k + len]
-                            .iter()
-                            .map(|&v| self.fb.use_var(v))
-                            .collect();
-                        let types_match = old_vals.iter().zip(comps.iter()).all(|(&ov, &cv)| {
-                            self.fb.func.dfg.value_type(ov) == self.fb.func.dfg.value_type(cv)
-                        });
-                        if types_match {
-                            let k_v = self.splat_i32(k as i32);
-                            let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
-                            let lane_m = self.fb.ins().band(mask, eq);
-                            let blended = self.masked_select_slice(lane_m, comps, &old_vals);
-                            for (i, &bv) in blended.iter().enumerate() {
-                                self.fb.def_var(vars[comp_offset + k + i], bv);
+                match storage {
+                    LocalStorage::Vars(vars) => {
+                        if let Some(dyn_var) = dyn_comp_offset {
+                            let dyn_v = self.fb.use_var(dyn_var);
+                            let len = comps.len().max(1);
+                            let step = if dyn_stride > 0 { dyn_stride } else { len };
+                            let avail_max = vars.len().saturating_sub(comp_offset + len);
+                            let max_k = if dyn_stride > 0 {
+                                dyn_max_offset.min(avail_max)
+                            } else {
+                                avail_max
+                            };
+                            let mut k = 0usize;
+                            while k <= max_k && comp_offset + k + len <= vars.len() {
+                                let old_vals: Vec<Value> = vars
+                                    [comp_offset + k..comp_offset + k + len]
+                                    .iter()
+                                    .map(|&v| self.fb.use_var(v))
+                                    .collect();
+                                let types_match =
+                                    old_vals.iter().zip(comps.iter()).all(|(&ov, &cv)| {
+                                        self.fb.func.dfg.value_type(ov)
+                                            == self.fb.func.dfg.value_type(cv)
+                                    });
+                                if types_match {
+                                    let k_v = self.splat_i32(k as i32);
+                                    let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                                    let lane_m = self.fb.ins().band(mask, eq);
+                                    let blended =
+                                        self.masked_select_slice(lane_m, comps, &old_vals);
+                                    for (i, &bv) in blended.iter().enumerate() {
+                                        self.fb.def_var(vars[comp_offset + k + i], bv);
+                                    }
+                                }
+                                k += step;
+                            }
+                        } else {
+                            let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
+                            if self.is_uncond_local_lane() && dyn_oob.is_none() {
+                                // Fast unconditional path: validate against declared variable type
+                                // without calling `fb.use_var` (which would walk every enclosing merge
+                                // block in `SSABuilder` and materialize O(V*B) dead alias Values!).
+                                for (ci, &cv) in comps[..avail].iter().enumerate() {
+                                    let var = vars[comp_offset + ci];
+                                    let ct = self.fb.func.dfg.value_type(cv);
+                                    if let Some(&ot) = self.var_types.get(&var.as_u32()) {
+                                        if ct != ot {
+                                            return Err(CompileError::Unsupported(format!(
+                                                "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                                            )));
+                                        }
+                                    }
+                                    self.fb.def_var(var, cv);
+                                }
+                            } else {
+                                let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
+                                    .iter()
+                                    .map(|&v| self.fb.use_var(v))
+                                    .collect();
+                                for (ci, (&cv, &ov)) in
+                                    comps[..avail].iter().zip(old_vals.iter()).enumerate()
+                                {
+                                    let ct = self.fb.func.dfg.value_type(cv);
+                                    let ot = self.fb.func.dfg.value_type(ov);
+                                    if ct != ot {
+                                        return Err(CompileError::Unsupported(format!(
+                                            "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                                        )));
+                                    }
+                                }
+                                let blended =
+                                    self.masked_select_slice(mask, &comps[..avail], &old_vals);
+                                for (i, &bv) in blended.iter().enumerate() {
+                                    self.fb.def_var(vars[comp_offset + i], bv);
+                                }
                             }
                         }
-                        k += step;
                     }
-                } else {
-                    let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
-                    if self.is_uncond_local_lane() && dyn_oob.is_none() {
-                        // Fast unconditional path: validate against declared variable type
-                        // without calling `fb.use_var` (which would walk every enclosing merge
-                        // block in `SSABuilder` and materialize O(V*B) dead alias Values!).
-                        for (ci, &cv) in comps[..avail].iter().enumerate() {
-                            let var = vars[comp_offset + ci];
-                            let ct = self.fb.func.dfg.value_type(cv);
-                            if let Some(&ot) = self.var_types.get(&var.as_u32()) {
+                    LocalStorage::Slot {
+                        slot,
+                        comp_tys: slot_comp_tys,
+                    } => {
+                        let total_comps = slot_comp_tys.len();
+                        if let Some(dyn_var) = dyn_comp_offset {
+                            let len = comps.len();
+                            if comp_offset.saturating_add(len) > total_comps {
+                                return Ok(());
+                            }
+                            let step = if dyn_stride > 0 { dyn_stride } else { len };
+                            let avail_max = total_comps - (comp_offset + len);
+                            let max_k = if dyn_stride > 0 {
+                                dyn_max_offset.min(avail_max)
+                            } else {
+                                avail_max
+                            };
+                            let val_tys: Vec<types::Type> = comps
+                                .iter()
+                                .map(|&cv| self.fb.func.dfg.value_type(cv))
+                                .collect();
+                            let mut all_aligned_match = val_tys
+                                .iter()
+                                .all(|&t| t == types::F32X4 || t == types::I32X4);
+                            if all_aligned_match {
+                                let mut k = 0usize;
+                                while k <= max_k && comp_offset + k + len <= total_comps {
+                                    if slot_comp_tys[comp_offset + k..comp_offset + k + len]
+                                        != val_tys[..]
+                                    {
+                                        all_aligned_match = false;
+                                        break;
+                                    }
+                                    k += step;
+                                }
+                            }
+                            let dyn_v = self.fb.use_var(dyn_var);
+                            if all_aligned_match {
+                                // O(1) branchless thread-private per-lane read-modify-write.
+                                // Each lane `L` touches strictly byte offset `... + L * 4`, so
+                                // lanes never interfere even when dynamic indices collide.
+                                let base_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
+                                let zero_i32 = self.fb.ins().iconst(types::I32, 0);
+                                let mut lane_ptrs = [base_ptr; 4];
+                                let mut lane_do_write = [zero_i32; 4];
+                                for lane in 0..4usize {
+                                    let idx_l = self.fb.ins().extractlane(dyn_v, lane as u8);
+                                    let in_r = self.fb.ins().icmp_imm_u(
+                                        IntCC::UnsignedLessThanOrEqual,
+                                        idx_l,
+                                        max_k as i64,
+                                    );
+                                    let m_l = self.fb.ins().extractlane(mask, lane as u8);
+                                    let active_l =
+                                        self.fb.ins().icmp_imm_u(IntCC::NotEqual, m_l, 0);
+                                    lane_do_write[lane] = self.fb.ins().band(active_l, in_r);
+                                    let safe_idx = self.fb.ins().select(in_r, idx_l, zero_i32);
+                                    let safe_p = if self.ptr_ty == types::I64 {
+                                        self.fb.ins().uextend(types::I64, safe_idx)
+                                    } else {
+                                        safe_idx
+                                    };
+                                    let off_l = self.fb.ins().ishl_imm_u(safe_p, 4);
+                                    lane_ptrs[lane] = self.fb.ins().iadd(base_ptr, off_l);
+                                }
+                                let mf = MemFlagsData::trusted();
+                                for (ci, (&cv, &cty)) in
+                                    comps.iter().zip(val_tys.iter()).enumerate()
+                                {
+                                    let s_ty = if cty == types::F32X4 {
+                                        types::F32
+                                    } else {
+                                        types::I32
+                                    };
+                                    for lane in 0..4usize {
+                                        let disp = ((comp_offset + ci) * 16 + lane * 4) as i32;
+                                        let old_s =
+                                            self.fb.ins().load(s_ty, mf, lane_ptrs[lane], disp);
+                                        let new_s = self.fb.ins().extractlane(cv, lane as u8);
+                                        let out_s =
+                                            self.fb.ins().select(lane_do_write[lane], new_s, old_s);
+                                        self.fb.ins().store(mf, out_s, lane_ptrs[lane], disp);
+                                    }
+                                }
+                            } else {
+                                let mut k = 0usize;
+                                while k <= max_k && comp_offset + k + len <= total_comps {
+                                    if slot_comp_tys[comp_offset + k..comp_offset + k + len]
+                                        == val_tys[..]
+                                    {
+                                        let old_vals: Vec<Value> = val_tys
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, &vt)| {
+                                                self.slot_load(
+                                                    vt,
+                                                    slot,
+                                                    ((comp_offset + k + i) * 16) as i32,
+                                                )
+                                            })
+                                            .collect();
+                                        let k_v = self.splat_i32(k as i32);
+                                        let eq = self.fb.ins().icmp(IntCC::Equal, dyn_v, k_v);
+                                        let lane_m = self.fb.ins().band(mask, eq);
+                                        let blended =
+                                            self.masked_select_slice(lane_m, comps, &old_vals);
+                                        for (i, &bv) in blended.iter().enumerate() {
+                                            self.slot_store(
+                                                bv,
+                                                slot,
+                                                ((comp_offset + k + i) * 16) as i32,
+                                            );
+                                        }
+                                    }
+                                    k += step;
+                                }
+                            }
+                        } else {
+                            let avail = total_comps.saturating_sub(comp_offset).min(comps.len());
+                            for (ci, &cv) in comps[..avail].iter().enumerate() {
+                                let ct = self.fb.func.dfg.value_type(cv);
+                                let ot = slot_comp_tys[comp_offset + ci];
                                 if ct != ot {
                                     return Err(CompileError::Unsupported(format!(
-                                        "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                                        "local OpStore type mismatch at component {ci} (off={comp_offset}): slot={ot} vs val={ct}"
                                     )));
                                 }
                             }
-                            self.fb.def_var(var, cv);
-                        }
-                    } else {
-                        let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
-                            .iter()
-                            .map(|&v| self.fb.use_var(v))
-                            .collect();
-                        for (ci, (&cv, &ov)) in
-                            comps[..avail].iter().zip(old_vals.iter()).enumerate()
-                        {
-                            let ct = self.fb.func.dfg.value_type(cv);
-                            let ot = self.fb.func.dfg.value_type(ov);
-                            if ct != ot {
-                                return Err(CompileError::Unsupported(format!(
-                                    "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
-                                )));
+                            if self.is_uncond_local_lane() && dyn_oob.is_none() {
+                                for (ci, &cv) in comps[..avail].iter().enumerate() {
+                                    self.slot_store(cv, slot, ((comp_offset + ci) * 16) as i32);
+                                }
+                            } else {
+                                for (ci, &cv) in comps[..avail].iter().enumerate() {
+                                    let off = ((comp_offset + ci) * 16) as i32;
+                                    let old =
+                                        self.slot_load(slot_comp_tys[comp_offset + ci], slot, off);
+                                    let blended = self.masked_select(mask, cv, old);
+                                    self.slot_store(blended, slot, off);
+                                }
                             }
-                        }
-                        let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
-                        for (i, &bv) in blended.iter().enumerate() {
-                            self.fb.def_var(vars[comp_offset + i], bv);
                         }
                     }
                 }

@@ -1679,6 +1679,96 @@ impl<'a> WaveLowerer<'a> {
             )));
         }
 
+        // Fast path: direct `CallConv::Tail` call to a pre-compiled outlined pure helper.
+        if let (Some(spec), Some(&func_ref)) = (
+            self.outlined_plan.specs.get(&callee_id).cloned(),
+            self.outlined_func_refs.get(&callee_id),
+        ) {
+            let can_use_outlined = (!spec.has_written_ptr_param
+                || self.outlined_plan.dead_copy_in_calls.contains(&rid))
+                && (ret_ty == spec.ret_ty
+                    || self.type_component_types(ret_ty) == spec.ret_comp_tys);
+            if can_use_outlined {
+                if self.call_depth + spec.max_subdepth >= 16 {
+                    return Err(CompileError::Unsupported(
+                        "OpFunctionCall inlining depth exceeded 16 (recursion not allowed in SPIR-V)"
+                            .into(),
+                    ));
+                }
+                let mut call_args: Vec<Value> = Vec::with_capacity(arg_ids.len() * 4 + 2);
+                call_args.push(self.fb.use_var(self.exec_mask_var));
+                #[cfg(feature = "hardened")]
+                call_args.push(self.fb.use_var(self.loop_fuel_var));
+
+                let mut args_ok = true;
+                for ((param_ty, param_id, kind), &arg_id) in spec.params.iter().zip(arg_ids.iter())
+                {
+                    match kind {
+                        OutlinedParamKind::Value { comp_tys } => {
+                            let comps = self.eval_val(arg_id)?.as_components();
+                            if comps.len() != comp_tys.len()
+                                || comps
+                                    .iter()
+                                    .zip(comp_tys.iter())
+                                    .any(|(&v, &et)| self.fb.func.dfg.value_type(v) != et)
+                            {
+                                args_ok = false;
+                                break;
+                            }
+                            call_args.extend_from_slice(&comps);
+                        }
+                        OutlinedParamKind::FunctionPtrCopyIn {
+                            pointee_ty,
+                            comp_tys,
+                            ..
+                        } => {
+                            self.verify_ptr_storage_class(*param_ty, arg_id, "OpFunctionCall")?;
+                            let p = self.resolve_ptr(arg_id)?;
+                            if *pointee_ty != 0 && Self::ptr_pointee_ty(&p) != *pointee_ty {
+                                return Err(CompileError::Unsupported(format!(
+                                    "OpFunctionCall pointer pointee mismatch for param %{param_id}: expected %{pointee_ty}, got %{}",
+                                    Self::ptr_pointee_ty(&p)
+                                )));
+                            }
+                            let comps = self.load_from_ptr(p, *pointee_ty)?.as_components();
+                            if comps.len() != comp_tys.len()
+                                || comps
+                                    .iter()
+                                    .zip(comp_tys.iter())
+                                    .any(|(&v, &et)| self.fb.func.dfg.value_type(v) != et)
+                            {
+                                args_ok = false;
+                                break;
+                            }
+                            call_args.extend_from_slice(&comps);
+                        }
+                    }
+                }
+                if args_ok {
+                    let call_inst = self.fb.ins().call(func_ref, &call_args);
+                    let results: Vec<Value> = self.fb.inst_results(call_inst).to_vec();
+                    #[cfg(feature = "hardened")]
+                    let ret_slice = {
+                        if let Some(&fuel_out) = results.last() {
+                            self.fb.def_var(self.loop_fuel_var, fuel_out);
+                        }
+                        &results[..results.len().saturating_sub(1)]
+                    };
+                    #[cfg(not(feature = "hardened"))]
+                    let ret_slice = &results[..];
+                    if !spec.ret_comp_tys.is_empty() {
+                        let rv = if ret_slice.len() == 1 {
+                            SimdVal::Scalar(ret_slice[0])
+                        } else {
+                            SimdVal::Vector(ret_slice.to_vec())
+                        };
+                        self.define_ssa(rid, ret_ty, rv);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
         // 1. Evaluate / resolve all arguments in the caller's scope before mutating tables.
         let mut bound_ptrs: Vec<(u32, u32, PtrVal)> = Vec::new();
         let mut bound_res: Vec<(u32, ResourceVal)> = Vec::new();
@@ -1835,6 +1925,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
         }
+        let callee_dyn_locals = collect_dyn_indexed_locals(self.spv, callee, false);
         for lv in &callee.local_vars {
             if let Some(rq_count) = self.ray_query_elem_count(lv.pointee_ty) {
                 let storage = self.alloc_ray_query_storage(rq_count)?;
@@ -1847,8 +1938,8 @@ impl<'a> WaveLowerer<'a> {
             }
             let has_non_bda_ptr_lv = self.type_contains_non_bda_ptr(lv.pointee_ty);
             let comp_tys = self.type_component_types(lv.pointee_ty);
-            let mut vars = Vec::with_capacity(comp_tys.len());
-            if has_non_bda_ptr_lv {
+            let storage = if has_non_bda_ptr_lv {
+                let mut vars = Vec::with_capacity(comp_tys.len());
                 let z64 = self.fb.ins().iconst(types::I64, 0);
                 if matches!(
                     self.spv.types.get(&lv.pointee_ty),
@@ -1892,18 +1983,26 @@ impl<'a> WaveLowerer<'a> {
                         .collect();
                     self.local_ptr_bounds.insert(lv.id, (bv, ev));
                 }
-            } else if let Some(init_id) = lv.initializer {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&vty, &val) in comp_tys.iter().zip(init_comps.iter()) {
-                    vars.push(self.new_tracked_var(vty, val));
-                }
+                LocalStorage::Vars(vars)
             } else {
-                for &vty in &comp_tys {
-                    let z = self.zero_vec(vty);
-                    vars.push(self.new_tracked_var(vty, z));
+                let is_dyn = callee_dyn_locals.contains(&lv.id);
+                let storage = self.declare_local_storage(lv.pointee_ty, &comp_tys, is_dyn);
+                match &storage {
+                    LocalStorage::Slot { slot, comp_tys } => {
+                        self.init_local_slot(*slot, comp_tys, lv.initializer)?;
+                    }
+                    LocalStorage::Vars(vars) => {
+                        if let Some(init_id) = lv.initializer {
+                            let init_comps = self.eval_val(init_id)?.as_components();
+                            for (&var, &val) in vars.iter().zip(init_comps.iter()) {
+                                self.fb.def_var(var, val);
+                            }
+                        }
+                    }
                 }
-            }
-            self.local_vars.insert(lv.id, vars);
+                storage
+            };
+            self.local_vars.insert(lv.id, storage);
             self.local_var_tys.insert(lv.id, lv.pointee_ty);
         }
 

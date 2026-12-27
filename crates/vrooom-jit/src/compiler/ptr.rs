@@ -41,7 +41,7 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
             });
         }
-        if let Some(vars) = self.local_vars.get(&id).cloned() {
+        if let Some(storage) = self.local_vars.get(&id).cloned() {
             let pointee_ty = self
                 .local_var_tys
                 .get(&id)
@@ -49,7 +49,7 @@ impl<'a> WaveLowerer<'a> {
                 .or_else(|| self.spv.global_vars.get(&id).map(|gv| gv.pointee_ty))
                 .unwrap_or(0);
             return Ok(PtrVal::Local {
-                vars,
+                storage,
                 comp_offset: 0,
                 dyn_comp_offset: None,
                 dyn_oob: None,
@@ -58,6 +58,11 @@ impl<'a> WaveLowerer<'a> {
                 pointee_ty,
                 ptr_bounds: self.local_ptr_bounds.get(&id).cloned(),
             });
+        }
+        if self.is_outlined_helper {
+            return Err(CompileError::Unsupported(format!(
+                "outlined pure helper cannot resolve non-local pointer %{id}"
+            )));
         }
         if let Some(gv) = self.spv.global_vars.get(&id) {
             let arr_len = match self.spv.types.get(&gv.pointee_ty) {
@@ -918,7 +923,7 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn clone_ptr_fresh(&mut self, ptr: PtrVal) -> PtrVal {
         match ptr {
             PtrVal::Local {
-                vars,
+                storage,
                 comp_offset,
                 dyn_comp_offset,
                 dyn_oob,
@@ -936,7 +941,7 @@ impl<'a> WaveLowerer<'a> {
                     self.new_opt_tracked_var(types::I32X4, val)
                 });
                 PtrVal::Local {
-                    vars,
+                    storage,
                     comp_offset,
                     dyn_comp_offset: d,
                     dyn_oob: oob,

@@ -1515,8 +1515,8 @@ impl<'a> WaveLowerer<'a> {
         }
 
         let exec = self.fb.use_var(self.exec_mask_var);
-        let eff_mask = if self.stage == CompileStage::Fragment {
-            let live = self.fb.use_var(self.fs_live_mask_var);
+        let eff_mask = if let Some(flv) = self.fs_live_mask_var {
+            let live = self.fb.use_var(flv);
             self.fb.ins().band(exec, live)
         } else {
             exec

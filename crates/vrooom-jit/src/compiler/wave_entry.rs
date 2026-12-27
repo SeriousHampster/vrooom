@@ -235,7 +235,9 @@ impl<'a> WaveLowerer<'a> {
                     offset_of!(ComputeWaveContext, sg_scratch_read) as i32,
                 );
                 let z_yield = self.fb.ins().iconst(types::I32, 0);
-                self.fb.def_var(self.yield_phase_var, z_yield);
+                if let Some(ypv) = self.yield_phase_var {
+                    self.fb.def_var(ypv, z_yield);
+                }
                 (ww, em, llb)
             }
             CompileStage::Vertex => {
@@ -1114,9 +1116,13 @@ impl<'a> WaveLowerer<'a> {
             self.strip_byte_off = self.fb.ins().ishl_imm_u(strip_u64, 4);
             self.fb.def_var(self.exec_mask_var, all_ones_v);
             self.fb.def_var(self.alive_mask_var, all_ones_v);
-            self.fb.def_var(self.fs_live_mask_var, all_ones_v);
-            let zero_km = self.splat_i32(0);
-            self.fb.def_var(self.fs_killed_mask_var, zero_km);
+            if let Some(flv) = self.fs_live_mask_var {
+                self.fb.def_var(flv, all_ones_v);
+            }
+            if let Some(fkv) = self.fs_killed_mask_var {
+                let zero_km = self.splat_i32(0);
+                self.fb.def_var(fkv, zero_km);
+            }
             (strip, zero_i32, strip_u64)
         } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, fs_rem_var_opt) {
             let any_quads = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
@@ -1135,9 +1141,13 @@ impl<'a> WaveLowerer<'a> {
             if is_fast_persp {
                 self.fb.def_var(self.exec_mask_var, all_ones_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
-                let zero_km = self.splat_i32(0);
-                self.fb.def_var(self.fs_killed_mask_var, zero_km);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
+                if let Some(fkv) = self.fs_killed_mask_var {
+                    let zero_km = self.splat_i32(0);
+                    self.fb.def_var(fkv, zero_km);
+                }
                 (strip, zero_i32, strip_u64)
             } else {
                 let shift_amt = self.fb.ins().ishl_imm_u(strip, 2); // strip * 4
@@ -1151,19 +1161,25 @@ impl<'a> WaveLowerer<'a> {
                 let strip_mask = self.fb.ins().icmp(IntCC::Equal, masked_bits, bit_lanes_v);
                 self.fb.def_var(self.exec_mask_var, strip_mask);
                 self.fb.def_var(self.alive_mask_var, strip_mask);
-                if self.fs_static.needs_live_mask {
-                    let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
-                    let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
-                    let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
-                    let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
-                    let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
-                    let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
-                    self.fb.def_var(self.fs_live_mask_var, live_strip_mask);
-                } else {
-                    self.fb.def_var(self.fs_live_mask_var, strip_mask);
+                if let Some(flv) = self.fs_live_mask_var {
+                    if self.fs_static.needs_live_mask {
+                        let live_shifted =
+                            self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
+                        let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
+                        let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
+                        let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
+                        let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
+                        let live_strip_mask =
+                            self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
+                        self.fb.def_var(flv, live_strip_mask);
+                    } else {
+                        self.fb.def_var(flv, strip_mask);
+                    }
                 }
-                let zero_km = self.splat_i32(0);
-                self.fb.def_var(self.fs_killed_mask_var, zero_km);
+                if let Some(fkv) = self.fs_killed_mask_var {
+                    let zero_km = self.splat_i32(0);
+                    self.fb.def_var(fkv, zero_km);
+                }
                 (strip, shift_amt, shift_i64)
             }
         } else {
@@ -1197,19 +1213,23 @@ impl<'a> WaveLowerer<'a> {
             let strip_mask = self.fb.ins().icmp(IntCC::Equal, masked_bits, bit_lanes_v);
             self.fb.def_var(self.exec_mask_var, strip_mask);
             self.fb.def_var(self.alive_mask_var, strip_mask);
-            if self.stage == CompileStage::Fragment && self.fs_static.needs_live_mask {
-                let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
-                let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
-                let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
-                let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
-                let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
-                let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
-                self.fb.def_var(self.fs_live_mask_var, live_strip_mask);
-            } else {
-                self.fb.def_var(self.fs_live_mask_var, strip_mask);
+            if let Some(flv) = self.fs_live_mask_var {
+                if self.fs_static.needs_live_mask {
+                    let live_shifted = self.fb.ins().ushr(self.fs_initial_live_mask_u64, shift_i64);
+                    let live_nibble = self.fb.ins().band_imm_u(live_shifted, 0xF);
+                    let lnib_i32 = self.fb.ins().ireduce(types::I32, live_nibble);
+                    let lnib_v = self.fb.ins().splat(types::I32X4, lnib_i32);
+                    let lmasked = self.fb.ins().band(lnib_v, bit_lanes_v);
+                    let live_strip_mask = self.fb.ins().icmp(IntCC::Equal, lmasked, bit_lanes_v);
+                    self.fb.def_var(flv, live_strip_mask);
+                } else {
+                    self.fb.def_var(flv, strip_mask);
+                }
             }
-            let zero_km = self.splat_i32(0);
-            self.fb.def_var(self.fs_killed_mask_var, zero_km);
+            if let Some(fkv) = self.fs_killed_mask_var {
+                let zero_km = self.splat_i32(0);
+                self.fb.def_var(fkv, zero_km);
+            }
             (strip, shift_amt, shift_i64)
         };
 
@@ -1597,6 +1617,7 @@ impl<'a> WaveLowerer<'a> {
             let dispatch_blk = self.fb.create_block();
             let normal_entry_blk = self.fb.create_block();
             self.fb.ins().jump(dispatch_blk, &[]);
+            self.fb.seal_block(dispatch_blk);
             self.fb.switch_to_block(normal_entry_blk);
             Some((strip_init_blk, dispatch_blk, normal_entry_blk))
         } else {
@@ -1784,6 +1805,10 @@ impl<'a> WaveLowerer<'a> {
 
         let body_done_blk = self.fb.create_block();
         self.main_early_exit_blk = Some(body_done_blk);
+        self.ssa_plan = self.get_or_build_ssa_plan(self.func);
+        self.cur_func_has_barriers = self.has_barrier_coroutine;
+        self.live_cf_stack.clear();
+        self.live_bar_epoch = 0;
         if let Some(first_blk) = self.func.blocks.first() {
             let start_label = first_blk.label_id;
             self.emit_region(start_label, None, None, None)?;
@@ -1795,7 +1820,7 @@ impl<'a> WaveLowerer<'a> {
 
         // If fragment shader used discard/OpKill, clear discarded lane bits in ctx.live_mask.
         if self.stage == CompileStage::Fragment && self.uses_discard {
-            let surv = self.fb.use_var(self.fs_live_mask_var);
+            let surv = self.fb.use_var(self.fs_live_mask_var.unwrap());
             let mut surv_nib = self.fb.ins().iconst(types::I64, 0);
             for lane in 0..4u8 {
                 let lv = self.fb.ins().extractlane(surv, lane);
@@ -2061,7 +2086,9 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let p_const = self.fb.ins().iconst(types::I32, phase_id as i64);
                 self.fb.ins().store(mf, p_const, frame_ptr, sp_off as i32);
-                self.fb.def_var(self.yield_phase_var, p_const);
+                if let Some(ypv) = self.yield_phase_var {
+                    self.fb.def_var(ypv, p_const);
+                }
                 self.fb.ins().jump(strip_next, &[]);
 
                 let restore_blk = self.fb.create_block();
@@ -2178,8 +2205,8 @@ impl<'a> WaveLowerer<'a> {
 
         self.fb.switch_to_block(exit_blk);
         self.maybe_seal(exit_blk);
-        if self.stage == CompileStage::Compute {
-            let ret = self.fb.use_var(self.yield_phase_var);
+        if let Some(ypv) = self.yield_phase_var {
+            let ret = self.fb.use_var(ypv);
             self.fb.ins().return_(&[ret]);
         } else {
             self.fb.ins().return_(&[]);
@@ -3019,7 +3046,9 @@ impl<'a> WaveLowerer<'a> {
                 self.strip_byte_off = self.fb.ins().ishl_imm_u(su64, 4);
                 self.fb.def_var(self.exec_mask_var, all_ones_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             } else if let (Some(qm), Some(rem_var)) = (fs_active_qmask_opt, rem_var_opt) {
                 let any = self.fb.ins().icmp_imm_u(IntCC::NotEqual, qm, 0);
@@ -3046,7 +3075,9 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.def_var(self.exec_mask_var, exec_v);
                 }
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             } else {
                 let run_check = if lvl == 0 {
@@ -3086,7 +3117,9 @@ impl<'a> WaveLowerer<'a> {
                 let exec_v = self.fb.ins().icmp(IntCC::Equal, masked, bit_lanes_v);
                 self.fb.def_var(self.exec_mask_var, exec_v);
                 self.fb.def_var(self.alive_mask_var, all_ones_v);
-                self.fb.def_var(self.fs_live_mask_var, all_ones_v);
+                if let Some(flv) = self.fs_live_mask_var {
+                    self.fb.def_var(flv, all_ones_v);
+                }
                 s
             };
 

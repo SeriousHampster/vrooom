@@ -72,6 +72,7 @@ impl<'a> WaveLowerer<'a> {
                 binding,
                 dyn_binding,
                 is_readonly_ubo,
+                const_offset,
                 byte_offset,
                 ..
             } => {
@@ -81,12 +82,17 @@ impl<'a> WaveLowerer<'a> {
                     ));
                 }
                 if let Some(dv) = dyn_binding {
-                    let raw =
-                        self.resolve_dyn_buffer_lane_addrs(set, dv, byte_offset, atomic_bytes);
+                    let raw = self.resolve_dyn_buffer_lane_addrs(
+                        set,
+                        dv,
+                        const_offset,
+                        byte_offset,
+                        atomic_bytes,
+                    );
                     AtomicTarget::DynChecked(raw)
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-                    let bo = self.fb.use_var(byte_offset);
+                    let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     AtomicTarget::Bounded {
                         base_ptr,
                         size_u64,
@@ -94,14 +100,18 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
             }
-            PtrVal::Workgroup { byte_offset, .. } => {
+            PtrVal::Workgroup {
+                const_offset,
+                byte_offset,
+                ..
+            } => {
                 if self.stage != CompileStage::Compute {
                     return Err(CompileError::Unsupported(format!(
                         "StorageClass::Workgroup atomic is not valid in {:?} stage",
                         self.stage
                     )));
                 }
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 AtomicTarget::Bounded {
                     base_ptr: self.workgroup_mem_ptr,
                     size_u64: self.workgroup_mem_size_u64,
@@ -153,8 +163,8 @@ impl<'a> WaveLowerer<'a> {
         };
 
         let exec = self.fb.use_var(self.exec_mask_var);
-        let eff_mask = if self.stage == CompileStage::Fragment {
-            let live = self.fb.use_var(self.fs_live_mask_var);
+        let eff_mask = if let Some(flv) = self.fs_live_mask_var {
+            let live = self.fb.use_var(flv);
             self.fb.ins().band(exec, live)
         } else {
             exec

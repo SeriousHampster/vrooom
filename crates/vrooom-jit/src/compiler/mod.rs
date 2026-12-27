@@ -90,8 +90,9 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleError, ModuleReloc};
 
 use crate::jit_arena::{
-    cached_native_isa, dump_asm_enabled, dump_clif_enabled, hash_shader_content,
-    hash_shader_content_with_subgroup_size, JitArenaPool, JitCodeLease, JitLeaseReceiver,
+    cached_native_isa, compile_profile_enabled, dump_asm_enabled, dump_clif_enabled,
+    hash_shader_content, hash_shader_content_with_subgroup_size, JitArenaPool, JitCodeLease,
+    JitLeaseReceiver,
 };
 
 use vrooom_rast::{
@@ -864,8 +865,18 @@ fn demote_loop_hoisted_vconsts(
 ) -> Result<(), CompileError> {
     const MIN_HOISTED_VCONSTS: usize = 5;
 
+    let prof = compile_profile_enabled();
+    let t_opt = prof.then(std::time::Instant::now);
     ctx.optimize(jit_module.isa(), &mut Default::default())
         .map_err(|e| CompileError::Cranelift(format!("optimize failed: {e:?}")))?;
+    if let Some(t0) = t_opt {
+        eprintln!(
+            "[vrooom-prof]   optimize(speed): {:.2} ms | blocks={} vals={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            ctx.func.layout.blocks().count(),
+            ctx.func.dfg.num_values(),
+        );
+    }
 
     let Some(entry_blk) = ctx.func.layout.entry_block() else {
         return Ok(());
@@ -1324,17 +1335,37 @@ fn define_optimized_function(
     ptr_ty: types::Type,
     label: &str,
 ) -> Result<(), CompileError> {
+    let prof = compile_profile_enabled();
+    let t_demote = prof.then(std::time::Instant::now);
     demote_loop_hoisted_vconsts(jit_module, ctx, ptr_ty)?;
+    if let Some(t0) = t_demote {
+        eprintln!(
+            "[vrooom-prof]   demote+opt total ({label}): {:.2} ms",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if dump_clif_enabled() {
         eprintln!("=== VROOOM CLIF: {label} ===\n{}", ctx.func.display());
     }
     let emit_isa = build_native_isa("none")?;
     let mut ctrl_plane = Default::default();
+    let t_cmp = prof.then(std::time::Instant::now);
     let alignment = ctx
         .compile(emit_isa.as_ref(), &mut ctrl_plane)
         .map_err(|e| CompileError::Cranelift(format!("compile({label}) failed: {e:?}")))?
         .buffer
         .alignment as u64;
+    if let Some(t0) = t_cmp {
+        let code_len = ctx
+            .compiled_code()
+            .map(|c| c.code_buffer().len())
+            .unwrap_or(0);
+        eprintln!(
+            "[vrooom-prof]   compile(isel+ra2+emit) ({label}): {:.2} ms | code={} B",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            code_len
+        );
+    }
     let compiled = ctx.compiled_code().unwrap();
     let align = alignment
         .max(emit_isa.function_alignment().minimum as u64)
@@ -1527,7 +1558,29 @@ fn compile_stage_internal(
             fb,
             math_refs,
         );
+        let prof = compile_profile_enabled();
+        let t_lower = prof.then(std::time::Instant::now);
         lowerer.emit_wave_function()?;
+        if let Some(t0) = t_lower {
+            let direct_cnt: usize = lowerer
+                .func_ssa_plans
+                .values()
+                .map(|p| p.direct_ok_ids.len())
+                .sum();
+            let esc_cnt: usize = lowerer
+                .func_ssa_plans
+                .values()
+                .map(|p| p.loop_hdr_escaping_ids.len())
+                .sum();
+            eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
+        }
         let spill_bytes = if lowerer.has_barrier_coroutine {
             ((lowerer.spill_next_off as usize) + 15) & !15
         } else {
@@ -1626,7 +1679,29 @@ fn compile_stage_internal(
                 fb,
                 math_refs,
             );
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
             lowerer.emit_wave_function()?;
+            if let Some(t0) = t_lower {
+                let direct_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.direct_ok_ids.len())
+                    .sum();
+                let esc_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .sum();
+                eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
+            }
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
@@ -1676,7 +1751,29 @@ fn compile_stage_internal(
                 fb,
                 math_refs,
             );
+            let prof = compile_profile_enabled();
+            let t_lower = prof.then(std::time::Instant::now);
             lowerer.emit_wave_function()?;
+            if let Some(t0) = t_lower {
+                let direct_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.direct_ok_ids.len())
+                    .sum();
+                let esc_cnt: usize = lowerer
+                    .func_ssa_plans
+                    .values()
+                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .sum();
+                eprintln!(
+                "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                lowerer.fb.func.layout.blocks().count(),
+                lowerer.fb.func.dfg.num_values(),
+                direct_cnt,
+                esc_cnt,
+            );
+            }
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }

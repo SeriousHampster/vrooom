@@ -3652,7 +3652,24 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
     pulled.sort_unstable_by_key(|&(slot, _, _)| slot);
     info.pulled_input_slots = pulled;
 
-    info.can_compile_fast_variant = !info.uses_frag_coord
+    // Large ALU-bound fragment shaders gain negligible benefit from specialized
+    // affine/perspective no-depth variants while paying 3x compile time, peak RSS,
+    // and executable slab footprint. Keep 3-variant specialization for small/medium
+    // rasterized shaders (<= 800 reachable SPIR-V instructions).
+    const MAX_FAST_VARIANT_INSTS: usize = 800;
+    let reachable_insts: usize = reachable_funcs
+        .iter()
+        .map(|fid| {
+            spv.functions[fid]
+                .blocks
+                .iter()
+                .map(|b| b.instructions.len())
+                .sum::<usize>()
+        })
+        .sum();
+
+    info.can_compile_fast_variant = reachable_insts <= MAX_FAST_VARIANT_INSTS
+        && !info.uses_frag_coord
         && !info.uses_point_coord
         && !info.uses_subpass_data
         && !info.uses_dynamic_fs_input
@@ -3837,4 +3854,827 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         }
     }
     info
+}
+
+/// Per-function SSA lowering plan computed in O(N) before Cranelift IR emission.
+///
+/// `direct_ok_ids` is a **fail-closed allowlist**: any SPIR-V result ID NOT in
+/// `direct_ok_ids` falls back to Cranelift `Variable`s via `SSABuilder`.
+/// `loop_hdr_escaping_ids` tracks the exact subset of loop-header definitions
+/// read outside their enclosing loop (the only defs needing `pre_init_blk`
+/// zero-initialization and `in_loop_hdr_emit` lane-blending).
+#[derive(Default)]
+pub(super) struct FuncSsaPlan {
+    pub(super) direct_ok_ids: HashSet<u32>,
+    pub(super) loop_hdr_escaping_ids: HashSet<u32>,
+}
+
+/// Classify every SPIR-V SSA definition in `func` as either direct-`Value`-eligible
+/// (strictly dominating every use in VROOOM's predicated SIMD4 Cranelift CFG) or
+/// requiring a Cranelift `Variable`, and identify loop-header defs escaping their loop.
+pub(super) fn classify_func_ssa(
+    spv: &SpirvModule,
+    func: &SpirvFunction,
+    has_barrier_coroutine: bool,
+    has_cross_strip_subgroup_ops: bool,
+) -> FuncSsaPlan {
+    if func.blocks.is_empty() {
+        return FuncSsaPlan::default();
+    }
+
+    let func_has_barriers = has_barrier_coroutine
+        && (count_barriers_in_func(spv, func, 0) > 0
+            || (has_cross_strip_subgroup_ops && func_has_cross_strip_subgroup_ops(spv, func, 0)));
+
+    let blocks_by_label: HashMap<u32, &SpirvBlock> =
+        func.blocks.iter().map(|b| (b.label_id, b)).collect();
+
+    let mut all_def_ids: HashSet<u32> = HashSet::new();
+    let mut phi_ids: HashSet<u32> = HashSet::new();
+    let mut all_loop_hdr_defs: HashSet<u32> = HashSet::new();
+    for &(_, pid) in &func.params {
+        all_def_ids.insert(pid);
+    }
+    for blk in &func.blocks {
+        let is_lh = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
+        for inst in &blk.instructions {
+            if let Some(rid) = inst.result_id {
+                all_def_ids.insert(rid);
+                if inst.op == Op::Phi {
+                    phi_ids.insert(rid);
+                } else if is_lh {
+                    all_loop_hdr_defs.insert(rid);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DefSite {
+        path: Vec<(u32, u32)>,
+        seq: u32,
+        bar_epoch: u32,
+        in_loop_hdr: Option<u32>,
+    }
+
+    #[derive(Copy, Clone)]
+    struct WalkLoopCtx {
+        header_label: u32,
+        merge_label: u32,
+        continue_label: u32,
+    }
+
+    struct WalkSwitchCtx {
+        merge_label: u32,
+        targets: HashSet<u32>,
+    }
+
+    struct SsaClassifier<'m> {
+        spv: &'m SpirvModule,
+        blocks_by_label: HashMap<u32, &'m SpirvBlock>,
+        all_def_ids: HashSet<u32>,
+        phi_ids: HashSet<u32>,
+        func_has_barriers: bool,
+        has_cross_strip_subgroup_ops: bool,
+        callee_has_barriers_cache: HashMap<u32, bool>,
+
+        path: Vec<(u32, u32)>,
+        loop_stack: Vec<u32>,
+        bar_epoch: u32,
+        seq: u32,
+        region_depth: u32,
+        emitted_blocks: u32,
+        active: HashSet<u32>,
+        visit_count: HashMap<u32, u32>,
+        visited_phi_edges: HashSet<(u32, u32)>,
+        id_slots: Vec<usize>,
+
+        def_site: HashMap<u32, DefSite>,
+        disqualified: HashSet<u32>,
+        used_before_def: HashSet<u32>,
+        loop_hdr_escaping: HashSet<u32>,
+        aborted: bool,
+    }
+
+    impl<'m> SsaClassifier<'m> {
+        fn callee_has_barriers(&mut self, callee_id: u32) -> bool {
+            if !self.func_has_barriers {
+                return false;
+            }
+            if let Some(&cached) = self.callee_has_barriers_cache.get(&callee_id) {
+                return cached;
+            }
+            let has = self.spv.functions.get(&callee_id).is_some_and(|callee| {
+                count_barriers_in_func(self.spv, callee, 0) > 0
+                    || (self.has_cross_strip_subgroup_ops
+                        && func_has_cross_strip_subgroup_ops(self.spv, callee, 0))
+            });
+            self.callee_has_barriers_cache.insert(callee_id, has);
+            has
+        }
+
+        fn inst_splits_barrier_epoch(&mut self, inst: &SpirvInst) -> bool {
+            if !self.func_has_barriers {
+                return false;
+            }
+            if inst.op == Op::ControlBarrier
+                && is_workgroup_control_barrier(self.spv, &inst.operands)
+            {
+                return true;
+            }
+            if self.has_cross_strip_subgroup_ops && is_cross_strip_subgroup_inst(self.spv, inst) {
+                return true;
+            }
+            if inst.op == Op::FunctionCall && inst.operands.len() >= 3 {
+                return self.callee_has_barriers(inst.operands[2]);
+            }
+            false
+        }
+
+        fn record_use(&mut self, id: u32) {
+            if !self.all_def_ids.contains(&id) || self.phi_ids.contains(&id) {
+                return;
+            }
+            if let Some(ds) = self.def_site.get(&id) {
+                let epoch_ok = !self.func_has_barriers || ds.bar_epoch == self.bar_epoch;
+                let path_ok =
+                    ds.path.len() <= self.path.len() && self.path[..ds.path.len()] == ds.path[..];
+                let seq_ok = ds.path.len() < self.path.len() || ds.seq < self.seq;
+                if !(epoch_ok && path_ok && seq_ok) {
+                    self.disqualified.insert(id);
+                }
+                if let Some(hdr_lbl) = ds.in_loop_hdr {
+                    if !self.loop_stack.contains(&hdr_lbl) {
+                        self.loop_hdr_escaping.insert(id);
+                        self.disqualified.insert(id);
+                    }
+                }
+            } else {
+                self.disqualified.insert(id);
+                self.used_before_def.insert(id);
+            }
+        }
+
+        fn record_inst_uses(&mut self, inst: &SpirvInst) {
+            self.seq = self.seq.saturating_add(1);
+            if spirv_inst_id_operand_indices(inst, &mut self.id_slots) {
+                let n = self.id_slots.len();
+                for i in 0..n {
+                    let slot = self.id_slots[i];
+                    self.record_use(inst.operands[slot]);
+                }
+            } else {
+                let start =
+                    usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+                for &op in &inst.operands[start..] {
+                    self.record_use(op);
+                }
+            }
+        }
+
+        fn record_inst_def(&mut self, inst: &SpirvInst, in_loop_hdr: Option<u32>) {
+            let Some(rid) = inst.result_id else {
+                return;
+            };
+            if self.phi_ids.contains(&rid) {
+                return;
+            }
+            self.seq = self.seq.saturating_add(1);
+            if self.used_before_def.contains(&rid) {
+                self.disqualified.insert(rid);
+                if in_loop_hdr.is_some() {
+                    self.loop_hdr_escaping.insert(rid);
+                }
+            }
+            if self.def_site.contains_key(&rid) {
+                self.disqualified.insert(rid);
+                if in_loop_hdr.is_some() {
+                    self.loop_hdr_escaping.insert(rid);
+                }
+            } else {
+                self.def_site.insert(
+                    rid,
+                    DefSite {
+                        path: self.path.clone(),
+                        seq: self.seq,
+                        bar_epoch: self.bar_epoch,
+                        in_loop_hdr,
+                    },
+                );
+            }
+        }
+
+        fn record_target_phi_uses(&mut self, from_label: u32, target_label: u32) {
+            self.visited_phi_edges.insert((from_label, target_label));
+            let Some(&target_blk) = self.blocks_by_label.get(&target_label) else {
+                return;
+            };
+            self.seq = self.seq.saturating_add(1);
+            for inst in &target_blk.instructions {
+                if inst.op != Op::Phi {
+                    break;
+                }
+                let mut i = 2;
+                while i + 1 < inst.operands.len() {
+                    let val_id = inst.operands[i];
+                    let pred_lbl = inst.operands[i + 1];
+                    if pred_lbl == from_label {
+                        self.record_use(val_id);
+                    }
+                    i += 2;
+                }
+            }
+        }
+
+        fn find_switch_fallthrough(
+            &self,
+            start: u32,
+            merge_block: u32,
+            target_set: &HashSet<u32>,
+        ) -> Option<u32> {
+            let mut cur = start;
+            for _ in 0..256 {
+                let &blk = self.blocks_by_label.get(&cur)?;
+                match blk.merge {
+                    Some(MergeInfo::Selection { merge_block: m })
+                    | Some(MergeInfo::Loop { merge_block: m, .. }) => {
+                        if m == merge_block {
+                            return None;
+                        }
+                        if m != start && target_set.contains(&m) {
+                            return Some(m);
+                        }
+                        cur = m;
+                    }
+                    None => match &blk.terminator {
+                        BlockTerminator::Branch(t) => {
+                            if *t == merge_block {
+                                return None;
+                            }
+                            if *t != start && target_set.contains(t) {
+                                return Some(*t);
+                            }
+                            cur = *t;
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+            None
+        }
+
+        fn walk_branch_arm(
+            &mut self,
+            arm_block: u32,
+            stop_target: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+        ) {
+            if let Some(sc) = switch_ctx {
+                if arm_block == sc.merge_label || sc.targets.contains(&arm_block) {
+                    return;
+                }
+            }
+            if let Some(lc) = loop_ctx {
+                if arm_block == lc.continue_label || arm_block == lc.merge_label {
+                    return;
+                }
+            }
+            if Some(arm_block) == stop_target {
+                return;
+            }
+            self.walk_region(arm_block, stop_target, loop_ctx, switch_ctx);
+        }
+
+        fn walk_loop_branch(
+            &mut self,
+            from_label: u32,
+            cond_id: u32,
+            true_block: u32,
+            false_block: u32,
+            lc: WalkLoopCtx,
+        ) {
+            self.seq = self.seq.saturating_add(1);
+            self.record_use(cond_id);
+            let stay_blk = if false_block == lc.merge_label {
+                true_block
+            } else if true_block == lc.merge_label {
+                false_block
+            } else {
+                self.aborted = true;
+                return;
+            };
+            self.record_target_phi_uses(from_label, lc.merge_label);
+            if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                self.bar_epoch = self.bar_epoch.saturating_add(1);
+            }
+            self.path.push((from_label, 1));
+            self.record_target_phi_uses(from_label, stay_blk);
+            if stay_blk != lc.continue_label && stay_blk != lc.header_label {
+                self.walk_region(stay_blk, Some(lc.merge_label), Some(lc), None);
+            }
+            self.path.pop();
+        }
+
+        fn walk_region(
+            &mut self,
+            start_label: u32,
+            stop_label: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+        ) {
+            const MAX_REGION_DEPTH: u32 = 128;
+            if self.aborted || self.region_depth >= MAX_REGION_DEPTH {
+                self.aborted = true;
+                return;
+            }
+            self.region_depth += 1;
+            let mut entered: Vec<u32> = Vec::new();
+            self.walk_region_inner(start_label, stop_label, loop_ctx, switch_ctx, &mut entered);
+            for lbl in entered {
+                self.active.remove(&lbl);
+            }
+            self.region_depth -= 1;
+        }
+
+        fn walk_region_inner(
+            &mut self,
+            start_label: u32,
+            stop_label: Option<u32>,
+            loop_ctx: Option<WalkLoopCtx>,
+            switch_ctx: Option<&WalkSwitchCtx>,
+            entered: &mut Vec<u32>,
+        ) {
+            let mut cur_label = start_label;
+            loop {
+                if self.aborted || Some(cur_label) == stop_label {
+                    return;
+                }
+                const MAX_EMITTED_BLOCKS: u32 = 16_384;
+                self.emitted_blocks = self.emitted_blocks.saturating_add(1);
+                if self.emitted_blocks > MAX_EMITTED_BLOCKS || !self.active.insert(cur_label) {
+                    self.aborted = true;
+                    return;
+                }
+                entered.push(cur_label);
+                *self.visit_count.entry(cur_label).or_insert(0) += 1;
+                let Some(&blk) = self.blocks_by_label.get(&cur_label) else {
+                    self.aborted = true;
+                    return;
+                };
+
+                let is_loop_hdr = matches!(blk.merge, Some(MergeInfo::Loop { .. }));
+                if !is_loop_hdr {
+                    for inst in &blk.instructions {
+                        if inst.op == Op::Phi {
+                            continue;
+                        }
+                        self.record_inst_uses(inst);
+                        if self.inst_splits_barrier_epoch(inst) {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.record_inst_def(inst, None);
+                    }
+                }
+
+                match (blk.merge, &blk.terminator) {
+                    (
+                        Some(MergeInfo::Selection { merge_block }),
+                        BlockTerminator::BranchConditional {
+                            cond_id,
+                            true_block,
+                            false_block,
+                        },
+                    ) => {
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*cond_id);
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.path.push((cur_label, 1));
+                        self.record_target_phi_uses(cur_label, *true_block);
+                        self.walk_branch_arm(*true_block, Some(merge_block), loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        self.path.push((cur_label, 2));
+                        self.record_target_phi_uses(cur_label, *false_block);
+                        self.walk_branch_arm(*false_block, Some(merge_block), loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (
+                        Some(MergeInfo::Selection { merge_block }),
+                        BlockTerminator::Switch {
+                            selector_id,
+                            default_block,
+                            targets,
+                        },
+                    ) => {
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*selector_id);
+                        let mut unique_order: Vec<u32> = Vec::new();
+                        let mut seen: HashSet<u32> = HashSet::new();
+                        for &(_, tgt) in targets {
+                            if tgt != merge_block && seen.insert(tgt) {
+                                unique_order.push(tgt);
+                            }
+                        }
+                        if *default_block != merge_block && seen.insert(*default_block) {
+                            unique_order.push(*default_block);
+                        }
+                        if targets.iter().any(|&(_, t)| t == merge_block)
+                            || *default_block == merge_block
+                        {
+                            self.record_target_phi_uses(cur_label, merge_block);
+                        }
+                        let target_set: HashSet<u32> = unique_order.iter().copied().collect();
+                        let mut indeg: HashMap<u32, usize> =
+                            unique_order.iter().map(|&t| (t, 0usize)).collect();
+                        let mut fall_edge: HashMap<u32, u32> = HashMap::new();
+                        for &t in &unique_order {
+                            if let Some(next_t) =
+                                self.find_switch_fallthrough(t, merge_block, &target_set)
+                            {
+                                fall_edge.insert(t, next_t);
+                                if let Some(d) = indeg.get_mut(&next_t) {
+                                    *d += 1;
+                                }
+                            }
+                        }
+                        let mut ordered: Vec<u32> = Vec::with_capacity(unique_order.len());
+                        let mut emitted_set: HashSet<u32> = HashSet::new();
+                        while ordered.len() < unique_order.len() {
+                            let pick = unique_order
+                                .iter()
+                                .copied()
+                                .find(|t| !emitted_set.contains(t) && indeg[t] == 0)
+                                .or_else(|| {
+                                    unique_order
+                                        .iter()
+                                        .copied()
+                                        .find(|t| !emitted_set.contains(t))
+                                });
+                            let Some(t) = pick else {
+                                break;
+                            };
+                            ordered.push(t);
+                            emitted_set.insert(t);
+                            if let Some(&next_t) = fall_edge.get(&t) {
+                                if let Some(d) = indeg.get_mut(&next_t) {
+                                    *d = d.saturating_sub(1);
+                                }
+                            }
+                        }
+                        let inner_sw = WalkSwitchCtx {
+                            merge_label: merge_block,
+                            targets: target_set,
+                        };
+                        for (idx, &tgt) in ordered.iter().enumerate() {
+                            if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                self.bar_epoch = self.bar_epoch.saturating_add(1);
+                            }
+                            self.path.push((cur_label, (idx as u32) + 1));
+                            self.record_target_phi_uses(cur_label, tgt);
+                            self.walk_region(tgt, Some(merge_block), loop_ctx, Some(&inner_sw));
+                            self.path.pop();
+                        }
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (
+                        Some(MergeInfo::Loop {
+                            merge_block,
+                            continue_block,
+                        }),
+                        term,
+                    ) => {
+                        if self.func_has_barriers {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        let entry_epoch = self.bar_epoch;
+                        let inner_lc = WalkLoopCtx {
+                            header_label: cur_label,
+                            merge_label: merge_block,
+                            continue_label: continue_block,
+                        };
+                        self.loop_stack.push(cur_label);
+                        self.path.push((cur_label, 0));
+                        for inst in &blk.instructions {
+                            if inst.op == Op::Phi {
+                                continue;
+                            }
+                            self.record_inst_uses(inst);
+                            if self.inst_splits_barrier_epoch(inst) {
+                                self.bar_epoch = self.bar_epoch.saturating_add(1);
+                            }
+                            self.record_inst_def(inst, Some(cur_label));
+                        }
+                        match term {
+                            BlockTerminator::Branch(target) => {
+                                self.record_target_phi_uses(cur_label, *target);
+                                if *target != continue_block && *target != merge_block {
+                                    self.path.push((cur_label, 1));
+                                    self.walk_region(
+                                        *target,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                }
+                            }
+                            BlockTerminator::BranchConditional {
+                                cond_id,
+                                true_block,
+                                false_block,
+                            } => {
+                                if *true_block == merge_block || *false_block == merge_block {
+                                    self.walk_loop_branch(
+                                        cur_label,
+                                        *cond_id,
+                                        *true_block,
+                                        *false_block,
+                                        inner_lc,
+                                    );
+                                } else if *true_block == *false_block {
+                                    self.seq = self.seq.saturating_add(1);
+                                    self.record_use(*cond_id);
+                                    self.record_target_phi_uses(cur_label, *true_block);
+                                    self.path.push((cur_label, 1));
+                                    self.walk_branch_arm(
+                                        *true_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                } else {
+                                    self.seq = self.seq.saturating_add(1);
+                                    self.record_use(*cond_id);
+                                    if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                        self.bar_epoch = self.bar_epoch.saturating_add(1);
+                                    }
+                                    self.path.push((cur_label, 1));
+                                    self.record_target_phi_uses(cur_label, *true_block);
+                                    self.walk_branch_arm(
+                                        *true_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+
+                                    self.path.push((cur_label, 2));
+                                    self.record_target_phi_uses(cur_label, *false_block);
+                                    self.walk_branch_arm(
+                                        *false_block,
+                                        Some(merge_block),
+                                        Some(inner_lc),
+                                        None,
+                                    );
+                                    self.path.pop();
+                                }
+                            }
+                            _ => {
+                                self.aborted = true;
+                            }
+                        }
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        if continue_block != cur_label {
+                            self.path.push((cur_label, 3));
+                            self.walk_region(continue_block, Some(cur_label), Some(inner_lc), None);
+                            self.path.pop();
+                        }
+                        self.path.pop();
+                        self.loop_stack.pop();
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        cur_label = merge_block;
+                    }
+                    (None, BlockTerminator::Branch(target)) => {
+                        self.record_target_phi_uses(cur_label, *target);
+                        if let Some(sc) = switch_ctx {
+                            if *target == sc.merge_label || sc.targets.contains(target) {
+                                return;
+                            }
+                        }
+                        if let Some(lc) = loop_ctx {
+                            if *target == lc.continue_label || *target == lc.merge_label {
+                                return;
+                            }
+                        }
+                        if Some(*target) == stop_label {
+                            return;
+                        }
+                        cur_label = *target;
+                    }
+                    (
+                        None,
+                        BlockTerminator::BranchConditional {
+                            cond_id,
+                            true_block,
+                            false_block,
+                        },
+                    ) => {
+                        if let Some(lc) = loop_ctx {
+                            if *true_block == lc.merge_label || *false_block == lc.merge_label {
+                                self.walk_loop_branch(
+                                    cur_label,
+                                    *cond_id,
+                                    *true_block,
+                                    *false_block,
+                                    lc,
+                                );
+                                return;
+                            }
+                            if *true_block == lc.continue_label || *false_block == lc.continue_label
+                            {
+                                self.seq = self.seq.saturating_add(1);
+                                self.record_use(*cond_id);
+                                self.record_target_phi_uses(cur_label, lc.continue_label);
+                                let body_blk = if *true_block == lc.continue_label {
+                                    *false_block
+                                } else {
+                                    *true_block
+                                };
+                                if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                                    self.bar_epoch = self.bar_epoch.saturating_add(1);
+                                }
+                                self.path.push((cur_label, 1));
+                                self.record_target_phi_uses(cur_label, body_blk);
+                                self.walk_branch_arm(body_blk, stop_label, loop_ctx, switch_ctx);
+                                self.path.pop();
+                                return;
+                            }
+                        }
+                        let entry_epoch = self.bar_epoch;
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*cond_id);
+                        if self.func_has_barriers && self.has_cross_strip_subgroup_ops {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        self.path.push((cur_label, 1));
+                        self.record_target_phi_uses(cur_label, *true_block);
+                        self.walk_branch_arm(*true_block, stop_label, loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        self.path.push((cur_label, 2));
+                        self.record_target_phi_uses(cur_label, *false_block);
+                        self.walk_branch_arm(*false_block, stop_label, loop_ctx, switch_ctx);
+                        self.path.pop();
+
+                        if self.func_has_barriers && self.bar_epoch > entry_epoch {
+                            self.bar_epoch = self.bar_epoch.saturating_add(1);
+                        }
+                        return;
+                    }
+                    (_, BlockTerminator::ReturnValue(val_id)) => {
+                        self.seq = self.seq.saturating_add(1);
+                        self.record_use(*val_id);
+                        return;
+                    }
+                    (
+                        _,
+                        BlockTerminator::Return
+                        | BlockTerminator::Kill
+                        | BlockTerminator::Unreachable,
+                    ) => {
+                        return;
+                    }
+                    _ => {
+                        self.aborted = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cls = SsaClassifier {
+        spv,
+        blocks_by_label,
+        all_def_ids: all_def_ids.clone(),
+        phi_ids: phi_ids.clone(),
+        func_has_barriers,
+        has_cross_strip_subgroup_ops,
+        callee_has_barriers_cache: HashMap::new(),
+        path: Vec::new(),
+        loop_stack: Vec::new(),
+        bar_epoch: 0,
+        seq: 0,
+        region_depth: 0,
+        emitted_blocks: 0,
+        active: HashSet::new(),
+        visit_count: HashMap::new(),
+        visited_phi_edges: HashSet::new(),
+        id_slots: Vec::new(),
+        def_site: HashMap::new(),
+        disqualified: phi_ids,
+        used_before_def: HashSet::new(),
+        loop_hdr_escaping: HashSet::new(),
+        aborted: false,
+    };
+
+    for &(_, pid) in &func.params {
+        cls.def_site.insert(
+            pid,
+            DefSite {
+                path: Vec::new(),
+                seq: 0,
+                bar_epoch: 0,
+                in_loop_hdr: None,
+            },
+        );
+    }
+
+    let start_label = func.blocks[0].label_id;
+    cls.walk_region(start_label, None, None, None);
+
+    if cls.aborted {
+        return FuncSsaPlan {
+            direct_ok_ids: HashSet::new(),
+            loop_hdr_escaping_ids: all_loop_hdr_defs,
+        };
+    }
+
+    // Fail-closed post-walk audit: any block visited != 1 time or any unvisited OpPhi edge
+    // disqualifies all affected IDs (and conservatively marks loop-header defs as escaping).
+    for blk in &func.blocks {
+        let visits = cls.visit_count.get(&blk.label_id).copied().unwrap_or(0);
+        if visits != 1 {
+            for inst in &blk.instructions {
+                if let Some(rid) = inst.result_id {
+                    cls.disqualified.insert(rid);
+                    if all_loop_hdr_defs.contains(&rid) {
+                        cls.loop_hdr_escaping.insert(rid);
+                    }
+                }
+                let start =
+                    usize::from(inst.result_type.is_some()) + usize::from(inst.result_id.is_some());
+                for &op in &inst.operands[start..] {
+                    if all_def_ids.contains(&op) {
+                        cls.disqualified.insert(op);
+                        if all_loop_hdr_defs.contains(&op) {
+                            cls.loop_hdr_escaping.insert(op);
+                        }
+                    }
+                }
+            }
+            match blk.terminator {
+                BlockTerminator::BranchConditional { cond_id: id, .. }
+                | BlockTerminator::Switch {
+                    selector_id: id, ..
+                }
+                | BlockTerminator::ReturnValue(id)
+                    if all_def_ids.contains(&id) =>
+                {
+                    cls.disqualified.insert(id);
+                    if all_loop_hdr_defs.contains(&id) {
+                        cls.loop_hdr_escaping.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for inst in &blk.instructions {
+            if inst.op != Op::Phi {
+                break;
+            }
+            let mut i = 2;
+            while i + 1 < inst.operands.len() {
+                let val_id = inst.operands[i];
+                let pred_lbl = inst.operands[i + 1];
+                if !cls.visited_phi_edges.contains(&(pred_lbl, blk.label_id))
+                    && all_def_ids.contains(&val_id)
+                {
+                    cls.disqualified.insert(val_id);
+                    if all_loop_hdr_defs.contains(&val_id) {
+                        cls.loop_hdr_escaping.insert(val_id);
+                    }
+                }
+                i += 2;
+            }
+        }
+    }
+
+    let direct_ok_ids: HashSet<u32> = all_def_ids
+        .into_iter()
+        .filter(|id| cls.def_site.contains_key(id) && !cls.disqualified.contains(id))
+        .collect();
+
+    FuncSsaPlan {
+        direct_ok_ids,
+        loop_hdr_escaping_ids: cls.loop_hdr_escaping,
+    }
 }

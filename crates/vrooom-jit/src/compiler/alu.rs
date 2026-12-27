@@ -2877,14 +2877,19 @@ impl<'a> WaveLowerer<'a> {
                 self.uses_discard = true;
                 let em = self.fb.use_var(self.exec_mask_var);
                 let not_em = self.fb.ins().bnot(em);
-                let live = self.fb.use_var(self.fs_live_mask_var);
-                let new_live = self.fb.ins().band(live, not_em);
-                self.fb.def_var(self.fs_live_mask_var, new_live);
+                if let Some(flv) = self.fs_live_mask_var {
+                    let live = self.fb.use_var(flv);
+                    let new_live = self.fb.ins().band(live, not_em);
+                    self.fb.def_var(flv, new_live);
+                }
                 Ok(())
             }
             Op::IsHelperInvocationEXT => {
                 let (rt, rid) = self.inst_result_pair(inst)?;
-                let live = self.fb.use_var(self.fs_live_mask_var);
+                let live = self
+                    .fs_live_mask_var
+                    .map(|flv| self.fb.use_var(flv))
+                    .unwrap_or_else(|| self.splat_i32(-1));
                 let is_helper = self.fb.ins().bnot(live);
                 self.define_ssa(rid, rt, SimdVal::Scalar(is_helper));
                 Ok(())
@@ -4792,6 +4797,7 @@ impl<'a> WaveLowerer<'a> {
                     let resume_blk = self.fb.create_block();
                     self.fb.ins().jump(save_blk, &[]);
                     self.barriers.push((phase_id, save_blk, resume_blk));
+                    self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
                     self.fb.switch_to_block(resume_blk);
                     self.fb.ins().fence();
                 } else if self.has_cross_strip_subgroup_ops

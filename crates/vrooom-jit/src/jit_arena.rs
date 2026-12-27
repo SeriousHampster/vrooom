@@ -384,6 +384,12 @@ pub fn dump_asm_enabled() -> bool {
 }
 
 #[inline]
+pub fn compile_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VROOOM_COMPILE_PROFILE").ok().as_deref() == Some("1"))
+}
+
+#[inline]
 pub fn fast_f16_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VROOOM_FAST_F16").ok().as_deref() == Some("1"))
@@ -427,6 +433,11 @@ pub fn cached_native_isa(opt_level: &str) -> Result<OwnedTargetIsa, CompileError
             .map_err(|e| e.to_string())?;
         flag_builder
             .set("probestack_strategy", "inline")
+            .map_err(|e| e.to_string())?;
+        // VROOOM never unwinds across JIT shader frames (all runtime helpers are `extern "C"`),
+        // so disabling unwind metadata cuts compile work and rodata footprint on x86-64/AArch64.
+        flag_builder
+            .set("unwind_info", "false")
             .map_err(|e| e.to_string())?;
         if !verify_ir_enabled() {
             flag_builder

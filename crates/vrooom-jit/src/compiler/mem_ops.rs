@@ -1252,7 +1252,10 @@ impl<'a> WaveLowerer<'a> {
                         }
                     }
                     BuiltIn::HelperInvocation => {
-                        let live = self.fb.use_var(self.fs_live_mask_var);
+                        let live = self
+                            .fs_live_mask_var
+                            .map(|flv| self.fb.use_var(flv))
+                            .unwrap_or_else(|| self.splat_i32(-1));
                         vec![self.fb.ins().bnot(live)]
                     }
                     BuiltIn::SampleId => vec![self.fs_sample_id_v],
@@ -1436,7 +1439,7 @@ impl<'a> WaveLowerer<'a> {
                         return Ok(val);
                     }
                 }
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 self.emit_load_from_mem(base_ptr, size_u64, bo, res_ty, matrix_stride, row_major)
             }
             PtrVal::PushConstant {
@@ -1465,7 +1468,7 @@ impl<'a> WaveLowerer<'a> {
                         return Ok(val);
                     }
                 }
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 self.emit_load_from_mem(
                     self.push_const_ptr,
                     size_u64,
@@ -1476,6 +1479,7 @@ impl<'a> WaveLowerer<'a> {
                 )
             }
             PtrVal::Workgroup {
+                const_offset,
                 byte_offset,
                 matrix_stride,
                 row_major,
@@ -1487,7 +1491,7 @@ impl<'a> WaveLowerer<'a> {
                         self.stage
                     )));
                 }
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 self.emit_load_from_mem(
                     self.workgroup_mem_ptr,
                     self.workgroup_mem_size_u64,
@@ -3097,8 +3101,8 @@ impl<'a> WaveLowerer<'a> {
         let (src, src_lo, src_hi) = range(&src_ptr)?;
 
         let exec = self.fb.use_var(self.exec_mask_var);
-        let mask = if self.stage == CompileStage::Fragment {
-            let live = self.fb.use_var(self.fs_live_mask_var);
+        let mask = if let Some(flv) = self.fs_live_mask_var {
+            let live = self.fb.use_var(flv);
             self.fb.ins().band(exec, live)
         } else {
             exec
@@ -3252,24 +3256,38 @@ impl<'a> WaveLowerer<'a> {
                     }
                 } else {
                     let avail = vars.len().saturating_sub(comp_offset).min(comps.len());
-                    let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
-                        .iter()
-                        .map(|&v| self.fb.use_var(v))
-                        .collect();
-                    for (ci, (&cv, &ov)) in comps[..avail].iter().zip(old_vals.iter()).enumerate() {
-                        let ct = self.fb.func.dfg.value_type(cv);
-                        let ot = self.fb.func.dfg.value_type(ov);
-                        if ct != ot {
-                            return Err(CompileError::Unsupported(format!(
-                                "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
-                            )));
-                        }
-                    }
                     if self.is_uncond_local_lane() && dyn_oob.is_none() {
-                        for (i, &cv) in comps[..avail].iter().enumerate() {
-                            self.fb.def_var(vars[comp_offset + i], cv);
+                        // Fast unconditional path: validate against declared variable type
+                        // without calling `fb.use_var` (which would walk every enclosing merge
+                        // block in `SSABuilder` and materialize O(V*B) dead alias Values!).
+                        for (ci, &cv) in comps[..avail].iter().enumerate() {
+                            let var = vars[comp_offset + ci];
+                            let ct = self.fb.func.dfg.value_type(cv);
+                            if let Some(&ot) = self.var_types.get(&var.as_u32()) {
+                                if ct != ot {
+                                    return Err(CompileError::Unsupported(format!(
+                                        "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                                    )));
+                                }
+                            }
+                            self.fb.def_var(var, cv);
                         }
                     } else {
+                        let old_vals: Vec<Value> = vars[comp_offset..comp_offset + avail]
+                            .iter()
+                            .map(|&v| self.fb.use_var(v))
+                            .collect();
+                        for (ci, (&cv, &ov)) in
+                            comps[..avail].iter().zip(old_vals.iter()).enumerate()
+                        {
+                            let ct = self.fb.func.dfg.value_type(cv);
+                            let ot = self.fb.func.dfg.value_type(ov);
+                            if ct != ot {
+                                return Err(CompileError::Unsupported(format!(
+                                    "local OpStore type mismatch at component {ci} (off={comp_offset}): var={ot} vs val={ct}"
+                                )));
+                            }
+                        }
                         let blended = self.masked_select_slice(mask, &comps[..avail], &old_vals);
                         for (i, &bv) in blended.iter().enumerate() {
                             self.fb.def_var(vars[comp_offset + i], bv);
@@ -4329,13 +4347,13 @@ impl<'a> WaveLowerer<'a> {
                 set,
                 binding,
                 dyn_binding,
+                const_offset,
                 byte_offset,
                 pointee_ty,
                 matrix_stride,
                 row_major,
                 is_readonly_ubo,
                 is_desc_array,
-                ..
             } => {
                 if is_desc_array {
                     return Err(CompileError::Unsupported(
@@ -4368,7 +4386,7 @@ impl<'a> WaveLowerer<'a> {
                     )?;
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
-                    let bo = self.fb.use_var(byte_offset);
+                    let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     let mut cursor = 0usize;
                     self.emit_store_typed_mem(
                         base_ptr,
@@ -4384,6 +4402,7 @@ impl<'a> WaveLowerer<'a> {
                 }
             }
             PtrVal::Workgroup {
+                const_offset,
                 byte_offset,
                 pointee_ty,
                 matrix_stride,
@@ -4396,7 +4415,7 @@ impl<'a> WaveLowerer<'a> {
                     )));
                 }
                 self.verify_store_comps_match(pointee_ty, comps, "Workgroup")?;
-                let bo = self.fb.use_var(byte_offset);
+                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                 let mut cursor = 0usize;
                 self.emit_store_typed_mem(
                     self.workgroup_mem_ptr,

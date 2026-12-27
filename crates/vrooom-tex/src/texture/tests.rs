@@ -1627,26 +1627,22 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
             quad_fast::vrooom_sample_wave_fallback(&mut req_ref);
         }
         for l in 0..8 {
-            // `±Inf - floor(±Inf)` and `NaN` produce NaN bilinear weights in both paths;
-            // finite huge coords (`±2^30`, lanes 2 & 3) and all nearest lanes must be finite & equal!
-            let is_nonfinite_bilinear = linear && matches!(l, 0 | 1 | 4 | 5);
+            // All 8 lanes (including ±Inf, NaN, and ±2^30) must produce finite, matching texels.
             for c in 0..4 {
                 let a = req_fast.data[c][l];
                 let ac = req_cached.data[c][l];
                 let b = req_ref.data[c][l];
-                if is_nonfinite_bilinear {
-                    assert_eq!(a.is_nan(), b.is_nan(), "NaN mismatch linear={linear} lane={l} ch={c}: {a} vs {b}");
-                    assert_eq!(ac.is_nan(), b.is_nan(), "cached NaN mismatch linear={linear} lane={l} ch={c}: {ac} vs {b}");
-                } else {
-                    assert!(
-                        (a - b).abs() < 1e-4,
-                        "large/inf coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
-                    );
-                    assert!(
-                        (ac - b).abs() < 1e-4,
-                        "cached large/inf coord mismatch linear={linear} lane={l} ch={c}: cached={ac} ref={b}"
-                    );
-                }
+                assert!(!a.is_nan(), "fast sampler produced NaN linear={linear} lane={l} ch={c}");
+                assert!(!ac.is_nan(), "cached sampler produced NaN linear={linear} lane={l} ch={c}");
+                assert!(!b.is_nan(), "scalar ref produced NaN linear={linear} lane={l} ch={c}");
+                assert!(
+                    (a - b).abs() < 1e-4,
+                    "large/inf/nan coord mismatch linear={linear} lane={l} ch={c}: fast={a} ref={b}"
+                );
+                assert!(
+                    (ac - b).abs() < 1e-4,
+                    "cached large/inf/nan coord mismatch linear={linear} lane={l} ch={c}: cached={ac} ref={b}"
+                );
             }
         }
     }

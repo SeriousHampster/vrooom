@@ -37,21 +37,27 @@ hash_file() {
     fi
 }
 
-count=0
+parse_count=0
+jit_count=0
+failed_glsl=0
 add_spv() {
     local src="$1"
     local hash sz dst_parse dst_jit
-    hash="$(hash_file "${src}")"
     sz="$(wc -c < "${src}")"
+    if [[ "${sz}" -eq 0 ]]; then
+        return 0
+    fi
+    hash="$(hash_file "${src}")"
     dst_parse="${CORPUS_PARSE}/${hash}.spv"
     dst_jit="${CORPUS_JIT}/${hash}.spv"
     [[ -e "${dst_parse}" ]] || cp "${src}" "${dst_parse}"
+    parse_count=$((parse_count + 1))
     # Keep JIT fuzz seeds <= 16 KiB so ASan+verifier startup completes in seconds
     # and libFuzzer spends its budget mutating shaders rather than replaying uber-shaders.
     if [[ "${sz}" -le 16384 ]]; then
         [[ -e "${dst_jit}" ]] || cp "${src}" "${dst_jit}"
+        jit_count=$((jit_count + 1))
     fi
-    count=$((count + 1))
 }
 
 # 1. Compile in-tree GLSL test shaders if glslangValidator is available.
@@ -63,9 +69,13 @@ if command -v glslangValidator >/dev/null 2>&1; then
         out="${tmpdir}/$(basename "${glsl}").spv"
         if glslangValidator -V --target-env vulkan1.3 "${glsl}" -o "${out}" >/dev/null 2>&1; then
             add_spv "${out}"
+        else
+            failed_glsl=$((failed_glsl + 1))
         fi
     done
     shopt -u nullglob
+else
+    echo "WARNING: glslangValidator not found in PATH; skipping in-tree GLSL shader compilation." >&2
 fi
 
 # 2. Copy prebuilt .spv seeds from in-tree tests/ and any caller-supplied directories.
@@ -76,4 +86,8 @@ for dir in "${ROOT}/tests/shaders" "$@"; do
     done < <(find "${dir}" -maxdepth 4 -type f -name '*.spv' -print0)
 done
 
-echo "Seeded ${count} SPIR-V files into fuzz/corpus/{fuzz_spirv_parse_validate,fuzz_jit_compile}"
+if [[ "${parse_count}" -eq 0 ]]; then
+    echo "WARNING: no SPIR-V seeds were produced (install glslangValidator or pass an extra .spv directory)." >&2
+fi
+
+echo "Seeded ${parse_count} parse seeds, ${jit_count} JIT seeds (<=16 KiB), ${failed_glsl} GLSL compile failures into fuzz/corpus/"

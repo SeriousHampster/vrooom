@@ -894,10 +894,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_q(m)
             } else {
-                let m0 = (lod as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                if m0 == m1 {
                     sample_q(m0)
                 } else {
                     let c0 = sample_q(m0);
@@ -949,10 +947,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                     let m = nearest_mip_from_lod(lod, max_mip_idx);
                     sample_one(m, layers[lane], u[lane], v[lane], use_linear)
                 } else {
-                    let m0 = (lod.max(0.0) as u32).min(max_mip_idx);
-                    let m1 = (m0 + 1).min(max_mip_idx);
-                    let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                    if m0 == m1 || frac <= 1e-5 {
+                    let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                    if m0 == m1 {
                         sample_one(m0, layers[lane], u[lane], v[lane], use_linear)
                     } else {
                         let c0 = sample_one(m0, layers[lane], u[lane], v[lane], use_linear);
@@ -1076,10 +1072,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             let m = nearest_mip_from_lod(lod, max_mip_idx);
             sample_cq(m)
         } else {
-            let m0 = (lod as u32).min(max_mip_idx);
-            let m1 = (m0 + 1).min(max_mip_idx);
-            let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-            if m0 == m1 || frac <= 1e-5 {
+            let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+            if m0 == m1 {
                 sample_cq(m0)
             } else {
                 let c0 = sample_cq(m0);
@@ -1334,10 +1328,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_mip_uv(m, lu, lv)
             } else {
-                let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                if m0 == m1 {
                     sample_mip_uv(m0, lu, lv)
                 } else {
                     lerp4(sample_mip_uv(m0, lu, lv), sample_mip_uv(m1, lu, lv), frac)

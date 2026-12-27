@@ -1929,4 +1929,127 @@ mod tests {
 
         shader_refs.lock().unwrap().clear();
     }
+
+    #[test]
+    fn cranelift_sampler_nonfinite_linear_matches_scalar() {
+        let cache = SamplerHelperCache::new();
+        let shader_refs = Mutex::new(HashMap::new());
+        // Use R8G8_UNORM so `SamplerHelperCache` compiles via Cranelift `build_cranelift_sampler_kernel`
+        // (not the pre-monomorphized RGBA8 Rust fast path).
+        let mut tex = [0x40u8, 0x80, 0x20, 0xC0, 0xA0, 0x10, 0xE0, 0x60]; // 2x2 R8G8_UNORM
+        let site = SampleSiteDesc {
+            img_set: 0,
+            img_binding: 0,
+            samp_set: 0,
+            samp_binding: 0,
+            is_explicit_lod: false,
+            is_dref: false,
+            is_arrayed: false,
+            has_bias: false,
+            has_offset: false,
+            has_grad: false,
+            has_min_lod: false,
+            dim_kind: 0,
+        };
+        let test_uvs: &[([f32; 4], [f32; 4])] = &[
+            (
+                [
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NAN,
+                    f32::from_bits(0x7FA0_0001),
+                ],
+                [
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    0.5,
+                    f32::from_bits(0x7FA0_0001),
+                ],
+            ),
+            ([1.0e9, -1.0e9, 0.25, 0.75], [-1.0e9, 1.0e9, 0.75, 0.25]),
+        ];
+        for &addr in &[
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        ] {
+            let mut desc = Box::new(DescriptorTable::default());
+            desc.images[0][0] = DescriptorImageBinding {
+                ptr: tex.as_mut_ptr(),
+                size: tex.len() as u64,
+                width: 2,
+                height: 2,
+                depth: 1,
+                format: VK_FORMAT_R8G8_UNORM,
+                bpp: 2,
+                mip_count: 1,
+                layer_count: 1,
+                view_type: 1,
+                mip_strides: {
+                    let mut s = [0u32; 16];
+                    s[0] = 4;
+                    s
+                },
+                ..Default::default()
+            };
+            desc.samplers[0][0] = DescriptorSamplerBinding {
+                mag_filter: VK_FILTER_LINEAR,
+                min_filter: VK_FILTER_LINEAR,
+                address_u: addr,
+                address_v: addr,
+                border_color: 2, // FLOAT_OPAQUE_BLACK
+                ..Default::default()
+            };
+            let key = SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
+            assert!(can_jit_specialize_inline(&key));
+            let helper = cache.get_or_compile_for_shader(key, &shader_refs);
+            assert!(
+                helper.is_jit_specialized,
+                "expected Cranelift-compiled sampler kernel for R8G8_UNORM addr={addr}"
+            );
+            for &(u4, v4) in test_uvs {
+                let mut out_jit = [-1.0f32; 16];
+                let mut out_ref = [-1.0f32; 16];
+                let zero4 = [0.0f32; 4];
+                unsafe {
+                    (helper.entry_fn)(
+                        &*desc,
+                        0,
+                        0,
+                        u4.as_ptr(),
+                        v4.as_ptr(),
+                        zero4.as_ptr(),
+                        0,
+                        out_jit.as_mut_ptr(),
+                    );
+                    vrooom_tex::texture::vrooom_sample_2d_quad(
+                        &*desc,
+                        0,
+                        0,
+                        u4.as_ptr(),
+                        v4.as_ptr(),
+                        zero4.as_ptr(),
+                        vrooom_tex::texture::SAMPLE_FLAG_CONST_OFFSET,
+                        out_ref.as_mut_ptr(),
+                    );
+                }
+                for i in 0..16 {
+                    assert!(
+                        !out_jit[i].is_nan(),
+                        "Cranelift sampler produced NaN addr={addr} i={i}"
+                    );
+                    assert!(
+                        !out_ref[i].is_nan(),
+                        "Scalar sampler produced NaN addr={addr} i={i}"
+                    );
+                    assert!(
+                        (out_jit[i] - out_ref[i]).abs() < 1e-4,
+                        "Cranelift vs scalar mismatch addr={addr} i={i}: jit={} ref={}",
+                        out_jit[i],
+                        out_ref[i]
+                    );
+                }
+            }
+        }
+        shader_refs.lock().unwrap().clear();
+    }
 }

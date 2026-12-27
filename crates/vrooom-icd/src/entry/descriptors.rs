@@ -1058,32 +1058,72 @@ impl VrooomDriver {
                     }
                 }
             }) else {
-                // Roll back any sets allocated earlier in this call per Vulkan spec.
+                // Roll back any sets allocated earlier in this call per Vulkan spec,
+                // using fixed stack chunks so OOM rollback performs zero heap allocations.
                 #[cfg(feature = "hardened")]
                 {
-                    let mut detached_slots = Vec::new();
-                    if let Some(ref mut pool) = pool_opt {
-                        for prev in pool.allocated_sets.drain(prev_pool_len..) {
-                            if sets.detach(prev.slot(), prev.generation()) {
-                                detached_slots.push(prev.slot());
-                            }
+                    let mut chunk = [0u32; 64];
+                    let mut chunk_len = 0usize;
+                    let flush_chunk = |slots: &mut [u32; 64], len: &mut usize| {
+                        if *len == 0 {
+                            return;
                         }
-                    } else {
-                        for prev in fallback_handles {
-                            if sets.detach(prev.slot(), prev.generation()) {
-                                detached_slots.push(prev.slot());
-                            }
-                        }
-                    }
-                    drop(sets);
-                    drop(pools);
-                    drop(layouts);
-                    if !detached_slots.is_empty() {
                         dev.cp_shared.wait_cp_idle();
                         dev.pools.drain_hardened_host_readers();
-                        let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                        for slot in detached_slots {
-                            sets.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
+                        let mut sets_g = dev.pools.desc_sets.lock().unpoisoned();
+                        for &slot in &slots[..*len] {
+                            sets_g.finish_detached_recycle(slot, DescriptorSetSlot::reset_for_reuse);
+                        }
+                        *len = 0;
+                    };
+                    if let Some(ref mut pool) = pool_opt {
+                        let mut cursor = pool.allocated_sets.len();
+                        drop(sets);
+                        drop(pools);
+                        drop(layouts);
+                        while cursor > prev_pool_len {
+                            {
+                                let mut pools_g = dev.pools.desc_pools.lock().unpoisoned();
+                                let mut sets_g = dev.pools.desc_sets.lock().unpoisoned();
+                                if let Some(pool_g) =
+                                    pools_g.get_mut(pool_h.slot(), pool_h.generation())
+                                {
+                                    while pool_g.allocated_sets.len() > prev_pool_len
+                                        && chunk_len < chunk.len()
+                                    {
+                                        if let Some(prev) = pool_g.allocated_sets.pop() {
+                                            if sets_g.detach(prev.slot(), prev.generation()) {
+                                                chunk[chunk_len] = prev.slot();
+                                                chunk_len += 1;
+                                            }
+                                        }
+                                    }
+                                    cursor = pool_g.allocated_sets.len();
+                                } else {
+                                    break;
+                                }
+                            }
+                            flush_chunk(&mut chunk, &mut chunk_len);
+                        }
+                    } else {
+                        let mut idx = 0usize;
+                        let total = fallback_handles.len();
+                        drop(sets);
+                        drop(pools);
+                        drop(layouts);
+                        while idx < total {
+                            {
+                                let mut sets_g = dev.pools.desc_sets.lock().unpoisoned();
+                                while idx < total && chunk_len < chunk.len() {
+                                    let prev = fallback_handles[idx];
+                                    idx += 1;
+                                    if sets_g.detach(prev.slot(), prev.generation()) {
+                                        chunk[chunk_len] = prev.slot();
+                                        chunk_len += 1;
+                                    }
+                                }
+                            }
+                            flush_chunk(&mut chunk, &mut chunk_len);
                         }
                     }
                 }
@@ -2386,6 +2426,7 @@ mod descriptor_layout_support_tests {
             header: DispatchableHeader::new(),
             instance: core::ptr::null_mut(),
             wave_width: WaveWidth::from_env(),
+            device_type: sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
         };
         let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
         let mut mp: sys::VkPhysicalDeviceMaintenance3Properties = unsafe { core::mem::zeroed() };

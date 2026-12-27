@@ -110,6 +110,11 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo check --workspace --all-targets --all-features
 
+      - name: Check fuzz targets (compile-check)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --manifest-path fuzz/Cargo.toml
+
       - name: Run Rust debug unit tests (fast crates, checks alignment/overflow asserts)
         run: cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 

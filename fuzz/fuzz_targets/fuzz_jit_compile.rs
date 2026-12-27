@@ -20,11 +20,21 @@ use std::sync::Once;
 use libfuzzer_sys::{fuzz_mutator, fuzz_target, fuzzer_mutate};
 use vrooom_jit::compiler::{
     compile_compute_shader_with_subgroup_size, compile_fragment_shader_with_spec,
-    compile_geometry_shader_with_spec, compile_vertex_shader_with_spec,
+    compile_geometry_shader_with_spec, compile_vertex_shader_with_spec, CompileError,
 };
 use vrooom_spirv::{ExecutionModel, SpirvModule, SPIRV_MAGIC};
 
 static INIT_ENV: Once = Once::new();
+
+/// Surface Cranelift IR verifier failures as fuzzer crashes instead of silently
+/// swallowing them when `VROOOM_VERIFY_IR=1` is enabled.
+fn check_compile_res<T>(res: Result<T, CompileError>) {
+    if let Err(CompileError::Cranelift(msg)) = res {
+        if msg.contains("Verifier") {
+            panic!("Cranelift IR verifier failure: {msg}");
+        }
+    }
+}
 
 // Word-aligned mutator that preserves the 5-word SPIR-V header magic when mutating raw `.spv`
 // inputs so libFuzzer spends its budget deep inside SPIR-V lowering and Cranelift IR verification.
@@ -46,6 +56,9 @@ fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
 });
 
 fuzz_target!(|data: &[u8]| {
+    // SAFETY/PRECONDITION: libFuzzer invokes `LLVMFuzzerTestOneInput` on a single main
+    // thread prior to worker forks; `Once::call_once` sets `VROOOM_VERIFY_IR` once
+    // before any JIT compilation or worker threads are spawned.
     INIT_ENV.call_once(|| {
         std::env::set_var("VROOOM_VERIFY_IR", "1");
     });
@@ -87,18 +100,18 @@ fuzz_target!(|data: &[u8]| {
     for ep in module.entry_points.iter().take(2) {
         match ep.model {
             ExecutionModel::GLCompute => {
-                let _ = compile_compute_shader_with_subgroup_size(
+                check_compile_res(compile_compute_shader_with_subgroup_size(
                     &words, &ep.name, &spec, &[], sg_size,
-                );
+                ));
             }
             ExecutionModel::Vertex => {
-                let _ = compile_vertex_shader_with_spec(&words, &ep.name, &spec);
+                check_compile_res(compile_vertex_shader_with_spec(&words, &ep.name, &spec));
             }
             ExecutionModel::Geometry => {
-                let _ = compile_geometry_shader_with_spec(&words, &ep.name, &spec);
+                check_compile_res(compile_geometry_shader_with_spec(&words, &ep.name, &spec));
             }
             ExecutionModel::Fragment => {
-                let _ = compile_fragment_shader_with_spec(&words, &ep.name, &spec);
+                check_compile_res(compile_fragment_shader_with_spec(&words, &ep.name, &spec));
             }
             _ => {}
         }
@@ -107,7 +120,9 @@ fuzz_target!(|data: &[u8]| {
     if let Some(ep) = module.entry_points.first() {
         if ep.model != ExecutionModel::GLCompute {
             // Probe cross-stage isolation (expected to fail cleanly, never panic or miscompile).
-            let _ = compile_compute_shader_with_subgroup_size(&words, &ep.name, &spec, &[], 4);
+            check_compile_res(compile_compute_shader_with_subgroup_size(
+                &words, &ep.name, &spec, &[], 4,
+            ));
         }
     }
 });

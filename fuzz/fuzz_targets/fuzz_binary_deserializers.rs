@@ -50,7 +50,16 @@ fuzz_target!(|data: &[u8]| {
 
     // 3. VK_KHR_acceleration_structure deserialization, compaction/serialization queries, and
     //    AABB header flag finalization with properly registered host-backed scratch buffers.
-    let dst_len = ((data[0] as usize) * 64).clamp(1, 32 * 1024);
+    //    Derive `dst_len` from a trailing byte outside the fixed 32-byte UUID header so
+    //    inputs passing `is_version_compatible` exercise sub-header, truncated, and large sizes.
+    let tail = data[data.len() - 1] as usize;
+    let dst_len = if tail < 64 {
+        tail + 1
+    } else if tail < 192 {
+        (tail - 63) * 64
+    } else {
+        ((tail - 191) * 512).min(32 * 1024)
+    };
     let mut dst_buf = vec![0u8; dst_len];
     let dst_size = dst_buf.len() as u64;
 

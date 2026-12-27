@@ -30,9 +30,12 @@ struct TexDecodeInput {
     ycbcr_v: f32,
     ycbcr_linear: bool,
     ycbcr_chroma_linear: bool,
+    ycbcr_force_explicit: bool,
+    ycbcr_x_chroma_midpoint: bool,
+    ycbcr_y_chroma_midpoint: bool,
     ycbcr_model: u8,
     ycbcr_range: u8,
-    ycbcr_data: [u8; 64],
+    ycbcr_data: [u8; 96],
 }
 
 const BC_FORMATS: &[u32] = &[
@@ -68,13 +71,14 @@ const ETC2_FORMATS: &[u32] = &[
 ];
 
 const YCBCR_FORMATS: &[u32] = &[
-    1000156000, // G8B8G8R8_422_UNORM
-    1000156001, // B8G8R8G8_422_UNORM
-    1000156002, // G8_B8_R8_3PLANE_420_UNORM
-    1000156003, // G8_B8R8_2PLANE_420_UNORM
-    1000156004, // G8_B8_R8_3PLANE_422_UNORM
-    1000156005, // G8_B8R8_2PLANE_422_UNORM
-    1000156006, // G8_B8_R8_3PLANE_444_UNORM
+    ycbcr::VK_FORMAT_G8B8G8R8_422_UNORM,
+    ycbcr::VK_FORMAT_B8G8R8G8_422_UNORM,
+    ycbcr::VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
+    ycbcr::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+    ycbcr::VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM,
+    ycbcr::VK_FORMAT_G8_B8R8_2PLANE_422_UNORM,
+    ycbcr::VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM,
+    ycbcr::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, // P010
 ];
 
 fuzz_target!(|input: TexDecodeInput| {
@@ -123,8 +127,9 @@ fuzz_target!(|input: TexDecodeInput| {
             }
         }
         _ => {
-            // YCbCr 422 packed, 2-plane NV12, 3-plane I420/I422/I444.
+            // YCbCr 422 packed, 2-plane NV12/P010, 3-plane I420/I422/I444.
             let fmt = YCBCR_FORMATS[(input.fmt_idx as usize) % YCBCR_FORMATS.len()];
+            let is_p010 = fmt == ycbcr::VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
             let mut img = DescriptorImageBinding::default();
             let mut buf = input.ycbcr_data;
             let planes = ycbcr::ycbcr_plane_count(fmt);
@@ -138,8 +143,15 @@ fuzz_target!(|input: TexDecodeInput| {
             img.mip_count = 1;
             img.layer_count = 1;
             img.format = fmt;
-            img.bpp = if planes == 1 { 4 } else { 1 };
-            img.mip_strides[0] = if planes == 1 { 8 } else { 4 };
+            img.bpp = if planes == 1 {
+                4
+            } else if is_p010 {
+                2
+            } else {
+                1
+            };
+            img.mip_strides[0] = if planes == 1 || is_p010 { 8 } else { 4 };
+            img.layer_stride = if planes == 1 || is_p010 { 32 } else { 16 };
             img.layout_kind = if planes == 1 {
                 vrooom_tex::abi::IMG_LAYOUT_YCBCR_PACKED422
             } else {
@@ -147,13 +159,27 @@ fuzz_target!(|input: TexDecodeInput| {
             };
             img.chroma_flags = (planes << 2) | u8::from(dx > 1) | (u8::from(dy > 1) << 1);
             // `plane_pixel_strides` is indexed [Plane 0 (Y), Plane 1 (Cb/UV), Plane 2 (Cr), 0].
-            img.plane_pixel_strides[0] = if planes == 1 { 4 } else { 1 };
+            img.plane_pixel_strides[0] = if planes == 1 {
+                4
+            } else if is_p010 {
+                2
+            } else {
+                1
+            };
             if planes >= 2 {
-                img.plane_ptrs[0] = unsafe { base.add(16) };
-                img.plane_sizes[0] = 24;
-                img.plane_strides[0] = 4;
-                img.plane_pixel_strides[1] = if planes == 2 { 2 } else { 1 };
-                img.plane_layer_strides[0] = 16;
+                if is_p010 {
+                    img.plane_ptrs[0] = unsafe { base.add(32) };
+                    img.plane_sizes[0] = 64;
+                    img.plane_strides[0] = 8;
+                    img.plane_pixel_strides[1] = 4;
+                    img.plane_layer_strides[0] = 16;
+                } else {
+                    img.plane_ptrs[0] = unsafe { base.add(16) };
+                    img.plane_sizes[0] = 24;
+                    img.plane_strides[0] = 4;
+                    img.plane_pixel_strides[1] = if planes == 2 { 2 } else { 1 };
+                    img.plane_layer_strides[0] = 16;
+                }
             }
             if planes >= 3 {
                 img.plane_ptrs[1] = unsafe { base.add(40) };
@@ -172,6 +198,9 @@ fuzz_target!(|input: TexDecodeInput| {
             samp.ycbcr_model = input.ycbcr_model % 5;
             samp.ycbcr_range = input.ycbcr_range % 2;
             samp.ycbcr_chroma_filter = if input.ycbcr_chroma_linear { 1 } else { 0 };
+            samp.ycbcr_force_explicit = u8::from(input.ycbcr_force_explicit);
+            samp.ycbcr_x_chroma_offset = u8::from(input.ycbcr_x_chroma_midpoint);
+            samp.ycbcr_y_chroma_offset = u8::from(input.ycbcr_y_chroma_midpoint);
 
             unsafe {
                 let c = ycbcr::sample_ycbcr_2d(

@@ -139,10 +139,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
                 let m = nearest_mip_from_lod(d, max_mip_idx);
                 sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, m, 0, u, v, use_lin)
             } else {
-                let m0 = (fast_floor_i32(d).max(0) as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (d - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(d, max_mip_idx);
+                if m0 == m1 {
                     sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, m0, 0, u, v, use_lin)
                 } else {
                     let c0 = sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, m0, 0, u, v, use_lin);
@@ -235,10 +233,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
                 img, samp, m, 0, u, v, ax_u, ax_v, aniso_n, use_lin,
             )
         } else {
-            let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-            let m1 = (m0 + 1).min(max_mip_idx);
-            let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-            if m0 == m1 || frac <= 1e-5 {
+            let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+            if m0 == m1 {
                 sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                     img, samp, m0, 0, u, v, ax_u, ax_v, aniso_n, use_lin,
                 )
@@ -1132,14 +1128,8 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
             let m = nearest_mip_from_lod(lod, max_mip_idx);
             (m, m, 0.0, use_lin)
         } else {
-            let lo = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-            let hi = (lo + 1).min(max_mip_idx);
-            let fr = (lod - lo as f32).clamp(0.0, 1.0);
-            if lo == hi || fr <= 1e-5 {
-                (lo, lo, 0.0, use_lin)
-            } else {
-                (lo, hi, fr, use_lin)
-            }
+            let (lo, hi, fr) = trilinear_mip_pair(lod, max_mip_idx);
+            (lo, hi, fr, use_lin)
         }
     };
 
@@ -1493,10 +1483,8 @@ pub(super) unsafe fn sample_lane_rgba8_aniso_fast<const BGRA: bool, const SRGB: 
             img, samp, m, layer, u, v, axis_u, axis_v, aniso_n, use_linear,
         )
     } else {
-        let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-        let m1 = (m0 + 1).min(max_mip_idx);
-        let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-        if m0 == m1 || frac <= 1e-5 {
+        let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+        if m0 == m1 {
             sample_mip_rgba8_aniso_loop::<BGRA, SRGB>(
                 img, samp, m0, layer, u, v, axis_u, axis_v, aniso_n, use_linear,
             )
@@ -1661,10 +1649,8 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
                         img, samp, m, 0, &u, &v, ax_u, ax_v, n, use_linear,
                     )
                 } else {
-                    let m0 = (fast_floor_i32(lod).max(0) as u32).min(max_mip_idx);
-                    let m1 = (m0 + 1).min(max_mip_idx);
-                    let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                    if m0 == m1 || frac <= 1e-5 {
+                    let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                    if m0 == m1 {
                         sample_quad_rgba8_aniso_level_soa::<BGRA, SRGB>(
                             img, samp, m0, 0, &u, &v, ax_u, ax_v, n, use_linear,
                         )
@@ -2015,10 +2001,8 @@ unsafe fn sample_wave_compressed_impl(
                 let m = nearest_mip_from_lod(lod, max_mip_idx);
                 sample_quad(img, samp, m, &u, &v, use_linear)
             } else {
-                let m0 = (lod as u32).min(max_mip_idx);
-                let m1 = (m0 + 1).min(max_mip_idx);
-                let frac = (lod - m0 as f32).clamp(0.0, 1.0);
-                if m0 == m1 || frac <= 1e-5 {
+                let (m0, m1, frac) = trilinear_mip_pair(lod, max_mip_idx);
+                if m0 == m1 {
                     sample_quad(img, samp, m0, &u, &v, use_linear)
                 } else {
                     let c0 = sample_quad(img, samp, m0, &u, &v, use_linear);

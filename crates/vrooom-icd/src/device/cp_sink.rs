@@ -552,6 +552,7 @@ impl CpState {
         self.active_fb = None;
         self.gfx_state_dirty = true;
         self.last_gfx_state_slot = None;
+        self.vs_scratch.clear_desc_refs();
     }
 }
 

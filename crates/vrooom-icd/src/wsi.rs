@@ -796,6 +796,12 @@ impl SwapchainState {
         t.last_present_time_ns = actual_present;
     }
 
+    pub fn mark_destroyed(&self) {
+        let mut g = self.timing.lock().unpoisoned();
+        g.destroyed = true;
+        self.present_cv.notify_all();
+    }
+
     pub fn wait_for_present(&self, present_id: u64, timeout_ns: u64) -> sys::VkResult {
         if present_id == 0 {
             return sys::VK_SUCCESS;

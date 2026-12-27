@@ -27,9 +27,9 @@ fuzz_target!(|data: &[u8]| {
     // Interpret either raw `.spv` bytes (if magic matches at offset 0) or derive a small
     // specialization-override table from a short prefix before the SPIR-V stream.
     let mut spec_overrides = HashMap::new();
-    let spv_bytes = if data.len() >= 20
-        && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == vrooom_spirv::SPIRV_MAGIC
-    {
+    let is_raw_spv = data.len() >= 20
+        && u32::from_le_bytes([data[0], data[1], data[2], data[3]]) == vrooom_spirv::SPIRV_MAGIC;
+    let spv_bytes = if is_raw_spv {
         data
     } else {
         let n_spec = (data[0] as usize) & 0x3;
@@ -67,6 +67,26 @@ fuzz_target!(|data: &[u8]| {
     let mut words = Vec::with_capacity(n_words);
     for chunk in spv_bytes.chunks_exact(4) {
         words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+
+    // Even when fuzzing raw `.spv` seeds (magic at offset 0), derive optional specialization
+    // overrides from header word 2 (generator magic) and any trailing unaligned bytes so
+    // seeded corpora still exercise `OpSpecConstant*` evaluation paths.
+    if is_raw_spv {
+        let tag = words[2];
+        if (tag & 1) != 0 {
+            spec_overrides.insert((tag >> 1) & 0xF, ((tag >> 5) & 0xFF) as u64);
+        }
+        let rem = &spv_bytes[n_words * 4..];
+        if !rem.is_empty() {
+            let spec_id = (rem[0] & 0x3F) as u32;
+            let val = match rem.len() {
+                1 => rem[0] as u64,
+                2 => u16::from_le_bytes([rem[0], rem[1]]) as u64,
+                _ => u32::from_le_bytes([rem[0], rem[1], rem[2], rem[0]]) as u64,
+            };
+            spec_overrides.insert(spec_id, val);
+        }
     }
 
     if let Ok(module) = SpirvModule::from_words_with_spec(&words, &spec_overrides) {

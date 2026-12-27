@@ -556,6 +556,8 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) fs_q_v: Value,
     pub(super) fs_persp_i_v: Value,
     pub(super) fs_persp_j_v: Value,
+    pub(super) fs_bary_inited: bool,
+    pub(super) fs_persp_inited: bool,
     pub(super) fs_frag_z_v: Value,
     pub(super) fs_live_mask_var: Variable,
     /// Lanes permanently terminated by `OpKill` / `OpTerminateInvocation` (distinct from helper
@@ -1027,6 +1029,8 @@ impl<'a> WaveLowerer<'a> {
             fs_q_v: dummy,
             fs_persp_i_v: dummy,
             fs_persp_j_v: dummy,
+            fs_bary_inited: false,
+            fs_persp_inited: false,
             fs_frag_z_v: dummy,
             fs_live_mask_var,
             fs_killed_mask_var,
@@ -3158,25 +3162,29 @@ impl<'a> WaveLowerer<'a> {
                 _ => Ok(SimdVal::Scalar(self.splat_i32(*bits as i32))),
             },
             SpirvConst::Composite { ty_id, constituents } => {
-                let mut out = Vec::with_capacity(constituents.len());
-                let elem_tys: Option<Vec<u32>> = match self.spv.types.get(ty_id) {
-                    Some(SpirvType::Vector { elem_ty, count }) => {
-                        Some(vec![*elem_ty; *count as usize])
+                let declared_len = match self.spv.types.get(ty_id) {
+                    Some(SpirvType::Vector { count, .. }) => Some(*count as usize),
+                    Some(SpirvType::Matrix { col_count, .. }) => Some(*col_count as usize),
+                    Some(SpirvType::Array { len_const_id, .. }) => {
+                        self.const_u32(*len_const_id).map(|n| n as usize)
                     }
-                    Some(SpirvType::Matrix { col_ty, col_count }) => {
-                        Some(vec![*col_ty; *col_count as usize])
-                    }
-                    Some(SpirvType::Array { elem_ty, .. }) => {
-                        Some(vec![*elem_ty; constituents.len()])
-                    }
-                    Some(SpirvType::Struct { member_tys, .. }) => Some(member_tys.clone()),
+                    Some(SpirvType::Struct { member_tys, .. }) => Some(member_tys.len()),
                     _ => None,
                 };
-                for (i, &cid) in constituents.iter().enumerate() {
+                let limit = declared_len.map_or(constituents.len(), |n| constituents.len().min(n));
+                let mut out = Vec::with_capacity(limit);
+                for (i, &cid) in constituents[..limit].iter().enumerate() {
                     if cid == 0 {
                         // Null/undef constituent (e.g. from OpSpecConstantOp CompositeInsert
-                        // into OpConstantNull / OpUndef).
-                        if let Some(slot_ty) = elem_tys.as_ref().and_then(|ts| ts.get(i).copied()) {
+                        // into OpConstantNull / OpUndef). Resolve slot type on demand.
+                        let slot_ty = match self.spv.types.get(ty_id) {
+                            Some(SpirvType::Vector { elem_ty, .. })
+                            | Some(SpirvType::Array { elem_ty, .. }) => Some(*elem_ty),
+                            Some(SpirvType::Matrix { col_ty, .. }) => Some(*col_ty),
+                            Some(SpirvType::Struct { member_tys, .. }) => member_tys.get(i).copied(),
+                            _ => None,
+                        };
+                        if let Some(slot_ty) = slot_ty {
                             for vty in self.type_component_types(slot_ty) {
                                 out.push(self.zero_vec(vty));
                             }

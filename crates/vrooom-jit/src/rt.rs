@@ -1414,14 +1414,28 @@ unsafe fn collect_tlas_blas_handles(as_ptr: *const u8, max_bytes: u64, hdr: &AsH
 /// Read serialized byte size of a built AS (including 56-byte Vulkan header + TLAS handle list),
 /// bounded to `src_size` bytes of valid AS storage.
 pub unsafe fn query_serialization_size_bounded(as_ptr: *const u8, src_size: u64) -> u64 {
-    if as_ptr.is_null() || (src_size as usize) < size_of::<AsHeader>() {
+    let hdr_sz = size_of::<AsHeader>() as u64;
+    if as_ptr.is_null() || src_size < hdr_sz {
         return AS_SERIALIZED_HEADER_BYTES as u64;
     }
+    #[cfg(feature = "hardened")]
+    let src_size = {
+        let Some(reg_sz) = crate::runtime::validate_as_ptr(as_ptr as u64) else {
+            return AS_SERIALIZED_HEADER_BYTES as u64;
+        };
+        let eff = src_size.min(reg_sz);
+        if eff < hdr_sz {
+            return AS_SERIALIZED_HEADER_BYTES as u64;
+        }
+        eff
+    };
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
-    let body = hdr
-        .used_bytes
-        .max(size_of::<AsHeader>() as u64)
-        .min(src_size);
+    if hdr.version != AS_FORMAT_VERSION
+        || (hdr.magic != AS_MAGIC_BLAS && hdr.magic != AS_MAGIC_TLAS)
+    {
+        return AS_SERIALIZED_HEADER_BYTES as u64;
+    }
+    let body = hdr.used_bytes.max(hdr_sz).min(src_size);
     let blas_handles = collect_tlas_blas_handles(as_ptr, src_size, &hdr).len() as u64;
     (AS_SERIALIZED_HEADER_BYTES as u64)
         .saturating_add(blas_handles.saturating_mul(8))
@@ -1434,10 +1448,25 @@ pub unsafe fn query_serialization_size(as_ptr: *const u8) -> u64 {
 
 /// Number of bottom-level AS pointers referenced by a TLAS (`0` for a BLAS).
 pub unsafe fn query_serialization_blas_pointers_bounded(as_ptr: *const u8, src_size: u64) -> u64 {
-    if as_ptr.is_null() || (src_size as usize) < size_of::<AsHeader>() {
+    let hdr_sz = size_of::<AsHeader>() as u64;
+    if as_ptr.is_null() || src_size < hdr_sz {
         return 0;
     }
+    #[cfg(feature = "hardened")]
+    let src_size = {
+        let Some(reg_sz) = crate::runtime::validate_as_ptr(as_ptr as u64) else {
+            return 0;
+        };
+        let eff = src_size.min(reg_sz);
+        if eff < hdr_sz {
+            return 0;
+        }
+        eff
+    };
     let hdr = core::ptr::read_unaligned(as_ptr as *const AsHeader);
+    if hdr.version != AS_FORMAT_VERSION {
+        return 0;
+    }
     collect_tlas_blas_handles(as_ptr, src_size, &hdr).len() as u64
 }
 
@@ -1447,14 +1476,26 @@ pub unsafe fn query_serialization_blas_pointers(as_ptr: *const u8) -> u64 {
 
 /// Copy (`CLONE` or `COMPACT`) an acceleration structure with explicit source & dest bounds.
 pub unsafe fn copy_as_bounded(src_ptr: *const u8, src_size: u64, dst_ptr: *mut u8, dst_size: u64) {
+    let hdr_sz = size_of::<AsHeader>() as u64;
     if src_ptr.is_null()
         || dst_ptr.is_null()
         || src_ptr == dst_ptr
-        || (src_size as usize) < size_of::<AsHeader>()
-        || (dst_size as usize) < size_of::<AsHeader>()
+        || src_size < hdr_sz
+        || dst_size < hdr_sz
     {
         return;
     }
+    #[cfg(feature = "hardened")]
+    let dst_size = {
+        let Some(reg_sz) = crate::runtime::validate_as_ptr(dst_ptr as u64) else {
+            return;
+        };
+        let eff = dst_size.min(reg_sz);
+        if eff < hdr_sz {
+            return;
+        }
+        eff
+    };
     let bytes = query_compacted_size_bounded(src_ptr, src_size).min(dst_size) as usize;
     if bytes > 0 {
         core::ptr::copy(src_ptr, dst_ptr, bytes);
@@ -1473,18 +1514,27 @@ pub unsafe fn serialize_as_bounded(
     dst_ptr: *mut u8,
     dst_max_bytes: u64,
 ) {
+    let hdr_sz = size_of::<AsHeader>() as u64;
     if src_ptr.is_null()
         || dst_ptr.is_null()
-        || (src_size as usize) < size_of::<AsHeader>()
-        || (dst_max_bytes as usize) < AS_SERIALIZED_HEADER_BYTES
+        || src_size < hdr_sz
+        || dst_max_bytes < AS_SERIALIZED_HEADER_BYTES as u64
     {
         return;
     }
+    #[cfg(feature = "hardened")]
+    let src_size = {
+        let Some(reg_sz) = crate::runtime::validate_as_ptr(src_ptr as u64) else {
+            return;
+        };
+        let eff = src_size.min(reg_sz);
+        if eff < hdr_sz {
+            return;
+        }
+        eff
+    };
     let hdr = core::ptr::read_unaligned(src_ptr as *const AsHeader);
-    let body_size = hdr
-        .used_bytes
-        .max(size_of::<AsHeader>() as u64)
-        .min(src_size);
+    let body_size = hdr.used_bytes.max(hdr_sz).min(src_size);
     let blas_handles = collect_tlas_blas_handles(src_ptr, src_size, &hdr);
     let blas_count = blas_handles.len() as u64;
     let Some(total_size) = (AS_SERIALIZED_HEADER_BYTES as u64)
@@ -1494,6 +1544,16 @@ pub unsafe fn serialize_as_bounded(
         return;
     };
     if total_size > dst_max_bytes {
+        return;
+    }
+    // Reject overlapping source and destination spans before writing the serialized header
+    // (per Vulkan `VK_KHR_acceleration_structure` §38.7.2, source and destination memory must
+    // not overlap; prevents header clobbering and `copy_nonoverlapping` UB).
+    let src_addr = src_ptr as usize;
+    let dst_addr = dst_ptr as usize;
+    if src_addr < dst_addr.saturating_add(total_size as usize)
+        && dst_addr < src_addr.saturating_add(body_size as usize)
+    {
         return;
     }
 
@@ -3451,6 +3511,7 @@ mod tests {
             primitive_count: 1,
             primitive_offset: 0,
         }];
+        crate::runtime::register_as_range(tlas_buf.as_ptr() as u64, tlas_sz);
         unsafe {
             build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
             finalize_as_aabb_flag(tlas_buf.as_mut_ptr(), tlas_sz);
@@ -3647,6 +3708,7 @@ mod tests {
             primitive_count: 1,
             primitive_offset: 0,
         }];
+        crate::runtime::register_as_range(tlas_buf.as_ptr() as u64, tlas_sz);
         unsafe {
             build_tlas(tlas_buf.as_mut_ptr(), tlas_sz, 0, &tgeoms);
             let tlas_hdr = core::ptr::read_unaligned(tlas_buf.as_ptr() as *const AsHeader);
@@ -3739,6 +3801,7 @@ mod tests {
             finalize_as_aabb_flag(tiny.as_mut_ptr(), tiny.len() as u64);
             assert!(tiny.iter().all(|&b| b == 0xA5));
         }
+        crate::runtime::unregister_as_range(tlas_buf.as_ptr() as u64);
     }
 
     #[cfg(feature = "hardened")]
@@ -3924,12 +3987,91 @@ mod tests {
         };
         let ptr = (&hdr as *const AsHeader) as *const u8;
         let hdr_sz = size_of::<AsHeader>() as u64;
+        // Unregistered pointer under hardened must fail closed (0 / header-only).
+        #[cfg(feature = "hardened")]
+        unsafe {
+            assert_eq!(query_compacted_size_bounded(ptr, 1024), 0);
+            assert_eq!(
+                query_serialization_size_bounded(ptr, 1024),
+                AS_SERIALIZED_HEADER_BYTES as u64
+            );
+            assert_eq!(query_serialization_blas_pointers_bounded(ptr, 1024), 0);
+            let mut dst = [0xCCu8; 256];
+            copy_as_bounded(ptr, 1024, dst.as_mut_ptr(), 256);
+            assert!(dst.iter().all(|&b| b == 0xCC));
+        }
         crate::runtime::register_as_range(ptr as u64, 1024);
         unsafe {
             assert_eq!(query_compacted_size_bounded(ptr, 1024), 512);
             assert_eq!(query_compacted_size_bounded(ptr, hdr_sz), hdr_sz);
             assert_eq!(query_compacted_size_bounded(ptr, hdr_sz - 1), 0);
+            assert_eq!(query_compacted_size_bounded(ptr, u64::MAX), 512);
         }
         crate::runtime::unregister_as_range(ptr as u64);
+
+        // `used_bytes < hdr_sz` clamps up to `hdr_sz`; `reg_sz < max_bytes` clamps down to `reg_sz`.
+        let small_used = AsHeader {
+            magic: AS_MAGIC_BLAS,
+            version: AS_FORMAT_VERSION,
+            used_bytes: 4,
+            ..AsHeader::default()
+        };
+        let sp = (&small_used as *const AsHeader) as *const u8;
+        crate::runtime::register_as_range(sp as u64, hdr_sz);
+        unsafe {
+            assert_eq!(query_compacted_size_bounded(sp, 4096), hdr_sz);
+        }
+        crate::runtime::unregister_as_range(sp as u64);
+
+        #[cfg(feature = "hardened")]
+        {
+            // Independently verify `reg_sz < max_bytes` clamps down to `reg_sz` (when `used_bytes > reg_sz`).
+            let reg_clamp = hdr_sz + 16;
+            crate::runtime::register_as_range(ptr as u64, reg_clamp);
+            unsafe {
+                assert_eq!(query_compacted_size_bounded(ptr, 4096), reg_clamp);
+            }
+            crate::runtime::unregister_as_range(ptr as u64);
+        }
+
+        // Overlapping `src_ptr`/`dst_ptr` in `serialize_as_bounded` must be a safe no-op.
+        let mut overlap_buf = vec![0x33u8; 512];
+        unsafe {
+            core::ptr::write_unaligned(overlap_buf.as_mut_ptr() as *mut AsHeader, hdr);
+        }
+        let snap = overlap_buf.clone();
+        crate::runtime::register_as_range(overlap_buf.as_ptr() as u64, 512);
+        unsafe {
+            serialize_as_bounded(
+                overlap_buf.as_ptr(),
+                512,
+                overlap_buf.as_mut_ptr(),
+                512,
+            );
+        }
+        crate::runtime::unregister_as_range(overlap_buf.as_ptr() as u64);
+        assert_eq!(
+            overlap_buf, snap,
+            "overlapping serialize_as_bounded must not clobber source header"
+        );
+
+        // Unregistered dst_ptr in copy_as_bounded must be rejected under hardened.
+        #[cfg(feature = "hardened")]
+        {
+            let src = vec![0u8; 256];
+            let mut dst = vec![0x5Au8; 256];
+            unsafe {
+                core::ptr::write_unaligned(src.as_ptr() as *mut AsHeader, hdr);
+            }
+            crate::runtime::register_as_range(src.as_ptr() as u64, 256);
+            unsafe {
+                copy_as_bounded(src.as_ptr(), 256, dst.as_mut_ptr(), 256);
+            }
+            crate::runtime::unregister_as_range(src.as_ptr() as u64);
+            assert!(
+                dst.iter().all(|&b| b == 0x5A),
+                "unregistered copy_as_bounded dst must not be written"
+            );
+        }
     }
 }

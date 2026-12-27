@@ -123,6 +123,8 @@ impl<'a> WaveLowerer<'a> {
         self.fs_q_v = zero_f32x4;
         self.fs_persp_i_v = zero_f32x4;
         self.fs_persp_j_v = zero_f32x4;
+        self.fs_bary_inited = false;
+        self.fs_persp_inited = false;
         self.fs_frag_z_v = zero_f32x4;
 
         // Load stage-specific uniform wave prologue (amortized across W = 4 / 16 / 64 lanes!).
@@ -1300,6 +1302,11 @@ impl<'a> WaveLowerer<'a> {
             }
             CompileStage::Geometry => {}
             CompileStage::Fragment => {
+                // Reset barycentric init flags at the start of the main strip loop so any
+                // SSA values defined inside an earlier wave-tex prepass loop can never leak
+                // across non-dominating loop bodies.
+                self.fs_bary_inited = false;
+                self.fs_persp_inited = false;
                 let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
                 if self.wave_tex_skip_main_bary || self.fs_preeval_done {
                     // Wave-tex prepass level 0 (or native-SIMD wave pre-evaluator) already computed
@@ -1315,6 +1322,7 @@ impl<'a> WaveLowerer<'a> {
                         let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
                         self.fs_persp_i_v = self.fb.ins().load(types::F32X4, mf, pi_addr, 0);
                         self.fs_persp_j_v = self.fb.ins().load(types::F32X4, mf, pj_addr, 0);
+                        self.fs_persp_inited = true;
                     }
                     if !is_fast_nodepth {
                         let d_compute_blk = self.fb.create_block();
@@ -1405,10 +1413,12 @@ impl<'a> WaveLowerer<'a> {
                     let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
                     self.fs_b1_v = b1;
                     self.fs_b2_v = b2;
+                    self.fs_bary_inited = true;
 
                     if is_fast_fs {
                         self.fs_persp_i_v = b1;
                         self.fs_persp_j_v = b2;
+                        self.fs_persp_inited = true;
                     } else {
                         // Perspective-correct barycentrics (I, J): skip vdivps completely for affine tris!
                         if self.fs_static.uses_smooth_varyings || self.fs_static.uses_frag_coord {
@@ -1491,6 +1501,7 @@ impl<'a> WaveLowerer<'a> {
                             let params = self.fb.block_params(bary_join);
                             self.fs_persp_i_v = params[0];
                             self.fs_persp_j_v = params[1];
+                            self.fs_persp_inited = true;
                             if self.fs_static.uses_frag_coord {
                                 self.fs_q_v = params[2];
                             }
@@ -2189,9 +2200,11 @@ impl<'a> WaveLowerer<'a> {
             let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
             self.fs_b1_v = b1;
             self.fs_b2_v = b2;
+            self.fs_bary_inited = true;
             if is_fast_fs {
                 self.fs_persp_i_v = b1;
                 self.fs_persp_j_v = b2;
+                self.fs_persp_inited = true;
             } else {
                 if self.fs_static.uses_smooth_varyings || self.fs_static.uses_frag_coord {
                     let affine_blk = self.fb.create_block();
@@ -2244,6 +2257,7 @@ impl<'a> WaveLowerer<'a> {
                     let params = self.fb.block_params(bary_join);
                     self.fs_persp_i_v = params[0];
                     self.fs_persp_j_v = params[1];
+                    self.fs_persp_inited = true;
                     if self.fs_static.uses_frag_coord {
                         self.fs_q_v = params[2];
                     }
@@ -2994,6 +3008,8 @@ impl<'a> WaveLowerer<'a> {
                 s
             };
 
+            self.fs_bary_inited = false;
+            self.fs_persp_inited = false;
             if self.fs_preeval_done {
                 if let (Some(pi_slot), Some(pj_slot)) =
                     (self.wave_tex_saved_pi_slot, self.wave_tex_saved_pj_slot)
@@ -3005,6 +3021,7 @@ impl<'a> WaveLowerer<'a> {
                     let pj_addr = self.fb.ins().iadd(pj_base, self.strip_byte_off);
                     self.fs_persp_i_v = self.fb.ins().load(types::F32X4, mf, pi_addr, 0);
                     self.fs_persp_j_v = self.fb.ins().load(types::F32X4, mf, pj_addr, 0);
+                    self.fs_persp_inited = true;
                 }
             } else {
                 self.emit_fs_prepass_quad_coords(strip, is_fast_fs);
@@ -3129,6 +3146,8 @@ impl<'a> WaveLowerer<'a> {
                 self.maybe_seal(done_blk);
             }
         }
+        self.fs_bary_inited = false;
+        self.fs_persp_inited = false;
         Ok(())
     }
 }

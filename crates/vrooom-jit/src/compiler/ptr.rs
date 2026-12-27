@@ -3327,17 +3327,15 @@ impl<'a> WaveLowerer<'a> {
                 if flat {
                     p0_v
                 } else {
-                    let (w1, w2) = if no_perspective {
-                        (self.fs_b1_v, self.fs_b2_v)
+                    let (w1, w2, bary_ready) = if no_perspective {
+                        (self.fs_b1_v, self.fs_b2_v, self.fs_bary_inited)
                     } else {
-                        (self.fs_persp_i_v, self.fs_persp_j_v)
+                        (self.fs_persp_i_v, self.fs_persp_j_v, self.fs_persp_inited)
                     };
-                    // Defensive guard: if SIMD pre-eval skipped initializing `fs_persp_i_v`
-                    // (e.g. an out-of-bounds constant AccessChain into an FS input), avoid
-                    // feeding the dummy I64 placeholder into `fma` (which would ICE Cranelift).
-                    if self.fb.func.dfg.value_type(w1) != types::F32X4
-                        || self.fb.func.dfg.value_type(w2) != types::F32X4
-                    {
+                    // Defensive guard: if SIMD pre-eval skipped initializing barycentrics
+                    // (e.g. an out-of-bounds constant AccessChain into an FS input), return
+                    // the flat vertex-0 value directly rather than interpolating with zeros.
+                    if !bary_ready {
                         p0_v
                     } else {
                         let p10 = self

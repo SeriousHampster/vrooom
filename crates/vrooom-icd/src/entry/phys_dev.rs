@@ -43,14 +43,25 @@ pub(crate) unsafe fn zero_out_struct<'a, T>(node: *mut sys::VkBaseOutStructure) 
 /// Parse `VROOOM_DEVICE_TYPE` testing override into a `VkPhysicalDeviceType`.
 /// Defaults to `VK_PHYSICAL_DEVICE_TYPE_CPU` for unset or unrecognized values.
 pub(crate) fn parse_physical_device_type(raw: &str) -> sys::VkPhysicalDeviceType {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "cpu" => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
         "integrated" | "integrated_gpu" | "igpu" | "gpu" => {
             sys::VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
         }
         "discrete" | "discrete_gpu" | "dgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
         "virtual" | "virtual_gpu" | "vgpu" => sys::VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU,
         "other" => sys::VK_PHYSICAL_DEVICE_TYPE_OTHER,
-        _ => sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
+        _ => {
+            static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+            WARN_ONCE.call_once(|| {
+                eprintln!(
+                    "[vrooom] unrecognized VROOOM_DEVICE_TYPE={raw:?}; defaulting to CPU \
+                     (valid: cpu, integrated, discrete, virtual, other)"
+                );
+            });
+            sys::VK_PHYSICAL_DEVICE_TYPE_CPU
+        }
     }
 }
 
@@ -72,7 +83,7 @@ pub(crate) fn fill_physical_device_properties(
     props.driverVersion = VROOOM_DRIVER_VERSION;
     props.vendorID = VROOOM_VENDOR_ID;
     props.deviceID = VROOOM_DEVICE_ID;
-    props.deviceType = configured_physical_device_type();
+    props.deviceType = pd.device_type;
     write_vk_string(
         &mut props.deviceName,
         &format!(
@@ -1709,6 +1720,7 @@ impl VrooomDriver {
             header: DispatchableHeader::new(),
             instance: core::ptr::null_mut(),
             wave_width: WaveWidth::from_env(),
+            device_type: configured_physical_device_type(),
         });
         let mut inst = Box::new(VrooomInstance {
             header: DispatchableHeader::new(),

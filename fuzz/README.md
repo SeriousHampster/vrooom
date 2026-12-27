@@ -9,6 +9,8 @@ SIMD-vs-scalar differential invariants.
 ```bash
 rustup toolchain install nightly --component miri,rust-src,llvm-tools-preview
 cargo install cargo-fuzz
+# Optional (needed by scripts/fuzz_seed_corpus.sh to compile in-tree GLSL shaders):
+# sudo apt-get install -y glslang-tools
 ```
 
 ## Targets

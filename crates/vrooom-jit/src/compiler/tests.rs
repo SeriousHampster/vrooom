@@ -7520,4 +7520,120 @@ fn jit_workgroup_many_small_vars_and_vec_alignment() {
             compile_geometry_shader(&gs_bad_pos, "main").is_err(),
             "non-array Input BuiltIn::Position in Geometry shader must be rejected"
         );
+
+        // 7. OpEmitStreamVertex / OpEndStreamPrimitive outside Geometry shader must be rejected.
+        for stream_op in [Op::EmitStreamVertex, Op::EndStreamPrimitive] {
+            let mut cs_stream = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+            cs_stream.extend(spv_inst(Op::Capability, &[1]));
+            cs_stream.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+            cs_stream.extend(spv_inst(
+                Op::EntryPoint,
+                &[ExecutionModel::GLCompute as u32, 10, 0x6e69_616d, 0],
+            ));
+            cs_stream.extend(spv_inst(Op::TypeVoid, &[1]));
+            cs_stream.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+            cs_stream.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+            cs_stream.extend(spv_inst(Op::Constant, &[3, 4, 0]));
+            cs_stream.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+            cs_stream.extend(spv_inst(Op::Label, &[11]));
+            cs_stream.extend(spv_inst(stream_op, &[4]));
+            cs_stream.extend(spv_inst(Op::Return, &[]));
+            cs_stream.extend(spv_inst(Op::FunctionEnd, &[]));
+            assert!(
+                compile_compute_shader(&cs_stream, "main").is_err(),
+                "{stream_op:?} in Compute shader must be rejected"
+            );
+        }
+
+        // 8. Workgroup atomic outside Compute (Fragment shader) must be rejected.
+        let mut fs_wg_atom = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0];
+        fs_wg_atom.extend(spv_inst(Op::Capability, &[1]));
+        fs_wg_atom.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fs_wg_atom.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Fragment as u32, 10, 0x6e69_616d, 0],
+        ));
+        fs_wg_atom.extend(spv_inst(Op::TypeVoid, &[1]));
+        fs_wg_atom.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fs_wg_atom.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        fs_wg_atom.extend(spv_inst(Op::TypePointer, &[4, StorageClass::Workgroup as u32, 3]));
+        fs_wg_atom.extend(spv_inst(Op::Variable, &[4, 5, StorageClass::Workgroup as u32]));
+        fs_wg_atom.extend(spv_inst(Op::Constant, &[3, 6, 1]));
+        fs_wg_atom.extend(spv_inst(Op::Constant, &[3, 7, 0]));
+        fs_wg_atom.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        fs_wg_atom.extend(spv_inst(Op::Label, &[11]));
+        fs_wg_atom.extend(spv_inst(Op::AtomicIAdd, &[3, 12, 5, 6, 7, 6]));
+        fs_wg_atom.extend(spv_inst(Op::Return, &[]));
+        fs_wg_atom.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_fragment_shader(&fs_wg_atom, "main").is_err(),
+            "Workgroup atomic in Fragment shader must be rejected"
+        );
+
+        // 9. Store to Input StageBlock (non-Output) and disallowed StageBlock member BuiltIn must be rejected.
+        let mut vs_in_blk = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 40, 0];
+        vs_in_blk.extend(spv_inst(Op::Capability, &[1]));
+        vs_in_blk.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        vs_in_blk.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Vertex as u32, 10, 0x6e69_616d, 0, 7],
+        ));
+        vs_in_blk.extend(spv_inst(Op::Decorate, &[5, Decoration::Block as u32]));
+        vs_in_blk.extend(spv_inst(
+            Op::MemberDecorate,
+            &[5, 0, Decoration::BuiltIn as u32, BuiltIn::Position as u32],
+        ));
+        vs_in_blk.extend(spv_inst(Op::TypeVoid, &[1]));
+        vs_in_blk.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        vs_in_blk.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        vs_in_blk.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypeStruct, &[5, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        vs_in_blk.extend(spv_inst(Op::Variable, &[6, 7, StorageClass::Input as u32]));
+        vs_in_blk.extend(spv_inst(Op::TypePointer, &[8, StorageClass::Input as u32, 4]));
+        vs_in_blk.extend(spv_inst(Op::TypeInt, &[9, 32, 0]));
+        vs_in_blk.extend(spv_inst(Op::Constant, &[9, 12, 0]));
+        vs_in_blk.extend(spv_inst(Op::ConstantNull, &[4, 13]));
+        vs_in_blk.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        vs_in_blk.extend(spv_inst(Op::Label, &[11]));
+        vs_in_blk.extend(spv_inst(Op::AccessChain, &[8, 14, 7, 12]));
+        vs_in_blk.extend(spv_inst(Op::Store, &[14, 13]));
+        vs_in_blk.extend(spv_inst(Op::Return, &[]));
+        vs_in_blk.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_vertex_shader(&vs_in_blk, "main").is_err(),
+            "Store to Input StageBlock BuiltIn::Position in Vertex shader must be rejected"
+        );
+
+        // 10. Direct OpStore to a plain non-BuiltIn Input StageBlock must be rejected by emit_store.
+        let mut fs_in_blk = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0300, 0, 40, 0];
+        fs_in_blk.extend(spv_inst(Op::Capability, &[1]));
+        fs_in_blk.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fs_in_blk.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::Fragment as u32, 10, 0x6e69_616d, 0, 7],
+        ));
+        fs_in_blk.extend(spv_inst(
+            Op::ExecutionMode,
+            &[10, vrooom_spirv::ExecutionMode::OriginUpperLeft as u32],
+        ));
+        fs_in_blk.extend(spv_inst(Op::Decorate, &[5, Decoration::Block as u32]));
+        fs_in_blk.extend(spv_inst(Op::Decorate, &[7, Decoration::Location as u32, 0]));
+        fs_in_blk.extend(spv_inst(Op::TypeVoid, &[1]));
+        fs_in_blk.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fs_in_blk.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        fs_in_blk.extend(spv_inst(Op::TypeVector, &[4, 3, 4]));
+        fs_in_blk.extend(spv_inst(Op::TypeStruct, &[5, 4]));
+        fs_in_blk.extend(spv_inst(Op::TypePointer, &[6, StorageClass::Input as u32, 5]));
+        fs_in_blk.extend(spv_inst(Op::Variable, &[6, 7, StorageClass::Input as u32]));
+        fs_in_blk.extend(spv_inst(Op::ConstantNull, &[5, 13]));
+        fs_in_blk.extend(spv_inst(Op::Function, &[1, 10, 0, 2]));
+        fs_in_blk.extend(spv_inst(Op::Label, &[11]));
+        fs_in_blk.extend(spv_inst(Op::Store, &[7, 13]));
+        fs_in_blk.extend(spv_inst(Op::Return, &[]));
+        fs_in_blk.extend(spv_inst(Op::FunctionEnd, &[]));
+        assert!(
+            compile_fragment_shader(&fs_in_blk, "main").is_err(),
+            "Direct OpStore to non-Output StageBlock in Fragment shader must be rejected"
+        );
     }

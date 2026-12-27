@@ -384,6 +384,7 @@ pub struct VrooomPhysicalDevice {
     header: DispatchableHeader,
     instance: *mut VrooomInstance,
     wave_width: WaveWidth,
+    device_type: sys::VkPhysicalDeviceType,
 }
 
 struct DebugUtilsMessengerEntry {
@@ -1008,6 +1009,7 @@ mod tests {
             header: DispatchableHeader::new(),
             instance: core::ptr::null_mut(),
             wave_width: WaveWidth::from_env(),
+            device_type: sys::VK_PHYSICAL_DEVICE_TYPE_CPU,
         };
         let mut props: sys::VkPhysicalDeviceProperties2 = unsafe { core::mem::zeroed() };
         let mut pipeline: sys::VkPhysicalDevicePipelineRobustnessProperties =
@@ -2346,6 +2348,22 @@ mod tests {
                     }
                 }
             });
+            struct JoinGuard {
+                stop: Arc<AtomicBool>,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for JoinGuard {
+                fn drop(&mut self) {
+                    self.stop.store(true, Ordering::Relaxed);
+                    if let Some(h) = self.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            let _reader_guard = JoinGuard {
+                stop: Arc::clone(&stop),
+                handle: Some(reader),
+            };
             for _ in 0..64 {
                 let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
                 let mai = sys::VkMemoryAllocateInfo {
@@ -2371,11 +2389,12 @@ mod tests {
                     unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
                     sys::VK_SUCCESS
                 );
+                // Publish `cur_buf` BEFORE `bind_buffer_memory` so `reader` races bind & free.
+                cur_buf.store(buf as u64, Ordering::Release);
                 assert_eq!(
                     unsafe { VrooomDriver::bind_buffer_memory(dev, buf, mem, 0) },
                     sys::VK_SUCCESS
                 );
-                cur_buf.store(buf as u64, Ordering::Release);
                 std::thread::yield_now();
                 unsafe {
                     VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
@@ -2383,8 +2402,130 @@ mod tests {
                 }
                 cur_buf.store(0, Ordering::Release);
             }
-            stop.store(true, Ordering::Relaxed);
-            reader.join().unwrap();
+        }
+
+        // Race `create_image_view` and `bind_buffer_memory` against `free_memory` and verify
+        // no surviving view/buffer retains a non-null pointer to freed memory under `--features hardened`.
+        {
+            let dev_raw = dev as usize;
+            for _ in 0..32 {
+                let mut mem: sys::VkDeviceMemory = core::ptr::null_mut();
+                let mai = sys::VkMemoryAllocateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                    allocationSize: 4096,
+                    memoryTypeIndex: 0,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe {
+                        VrooomDriver::allocate_memory(dev, &mai, core::ptr::null(), &mut mem)
+                    },
+                    sys::VK_SUCCESS
+                );
+                let mut buf: sys::VkBuffer = core::ptr::null_mut();
+                let bci = sys::VkBufferCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    size: 256,
+                    usage: sys::VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::create_buffer(dev, &bci, core::ptr::null(), &mut buf) },
+                    sys::VK_SUCCESS
+                );
+                let mut img: sys::VkImage = core::ptr::null_mut();
+                let ici = sys::VkImageCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+                    imageType: sys::VK_IMAGE_TYPE_2D,
+                    format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    extent: sys::VkExtent3D { width: 4, height: 4, depth: 1 },
+                    mipLevels: 1,
+                    arrayLayers: 1,
+                    samples: sys::VK_SAMPLE_COUNT_1_BIT,
+                    tiling: sys::VK_IMAGE_TILING_LINEAR,
+                    usage: sys::VK_IMAGE_USAGE_SAMPLED_BIT,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    unsafe { VrooomDriver::create_image(dev, &ici, core::ptr::null(), &mut img) },
+                    sys::VK_SUCCESS
+                );
+                assert_eq!(
+                    unsafe { VrooomDriver::bind_image_memory(dev, img, mem, 0) },
+                    sys::VK_SUCCESS
+                );
+
+                let mem_raw = mem as usize;
+                let buf_raw = buf as usize;
+                let img_raw = img as usize;
+                let freer = std::thread::spawn(move || unsafe {
+                    VrooomDriver::free_memory(
+                        dev_raw as sys::VkDevice,
+                        mem_raw as sys::VkDeviceMemory,
+                        core::ptr::null(),
+                    );
+                });
+                let _ = unsafe {
+                    VrooomDriver::bind_buffer_memory(
+                        dev,
+                        buf_raw as sys::VkBuffer,
+                        mem_raw as sys::VkDeviceMemory,
+                        0,
+                    )
+                };
+                let mut raced_iv: sys::VkImageView = core::ptr::null_mut();
+                let ivci = sys::VkImageViewCreateInfo {
+                    sType: sys::VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                    image: img_raw as sys::VkImage,
+                    viewType: sys::VK_IMAGE_VIEW_TYPE_2D,
+                    format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+                    subresourceRange: sys::VkImageSubresourceRange {
+                        aspectMask: sys::VK_IMAGE_ASPECT_COLOR_BIT,
+                        baseMipLevel: 0,
+                        levelCount: 1,
+                        baseArrayLayer: 0,
+                        layerCount: 1,
+                    },
+                    ..Default::default()
+                };
+                let iv_res = unsafe {
+                    VrooomDriver::create_image_view(dev, &ivci, core::ptr::null(), &mut raced_iv)
+                };
+                freer.join().unwrap();
+
+                #[cfg(feature = "hardened")]
+                {
+                    let dev_ref = unsafe { &*(dev as *const VrooomDevice) };
+                    let bh = GenHandle::from_raw_handle(buf);
+                    let bufs = dev_ref.pools.buffers.lock().unpoisoned();
+                    if let Some(b) = bufs.get(bh.slot(), bh.generation()) {
+                        assert!(
+                            b.bound_ptr.is_null(),
+                            "surviving buffer must not retain dangling pointer to freed memory"
+                        );
+                    }
+                    drop(bufs);
+                    if iv_res == sys::VK_SUCCESS && !raced_iv.is_null() {
+                        let ivh = GenHandle::from_raw_handle(raced_iv);
+                        let ivs = dev_ref.pools.image_views.lock().unpoisoned();
+                        if let Some(v) = ivs.get(ivh.slot(), ivh.generation()) {
+                            if let Some(ref bnd) = v.cached_desc_binding {
+                                assert!(
+                                    bnd.ptr.is_null(),
+                                    "surviving image view must not retain dangling pointer to freed memory"
+                                );
+                            }
+                        }
+                    }
+                }
+                if iv_res == sys::VK_SUCCESS && !raced_iv.is_null() {
+                    unsafe { VrooomDriver::destroy_image_view(dev, raced_iv, core::ptr::null()) };
+                }
+                unsafe {
+                    VrooomDriver::destroy_image(dev, img, core::ptr::null());
+                    VrooomDriver::destroy_buffer(dev, buf, core::ptr::null());
+                }
+            }
         }
 
         unsafe {

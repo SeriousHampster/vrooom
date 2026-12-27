@@ -712,6 +712,7 @@ impl VrooomDevice {
                         cp_state.next_gfx_state_slot = 0;
                         cp_state.gfx_state_dirty = true;
                         cp_state.last_gfx_state_slot = None;
+                        cp_state.vs_scratch.clear_desc_refs();
 
                         cp_clone
                             .tokens_executed

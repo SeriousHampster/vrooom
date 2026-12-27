@@ -843,6 +843,9 @@ pub struct JitArenaStats {
     pub retired_slabs: usize,
     pub standby_slabs: usize,
     pub total_mapped_bytes: usize,
+    pub exec_allocated_bytes: usize,
+    pub rodata_allocated_bytes: usize,
+    pub writable_allocated_bytes: usize,
     pub total_live_allocs: usize,
     pub total_reclaimed_slabs: u64,
     pub total_unmapped_slabs: u64,
@@ -942,6 +945,7 @@ pub struct JitArenaPool {
     /// execute raw function pointers from the previous generation.
     retire_bins: Mutex<[Vec<JitCodeLease>; 2]>,
     retire_epoch: AtomicU64,
+    allocated_bytes: [AtomicUsize; 3],
     shader_cache_hits: AtomicU64,
     shader_cache_misses: AtomicU64,
 }
@@ -967,6 +971,11 @@ impl JitArenaPool {
             fragment_cache: Mutex::new(StageShaderCache::default()),
             retire_bins: Mutex::new([Vec::new(), Vec::new()]),
             retire_epoch: AtomicU64::new(0),
+            allocated_bytes: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
             shader_cache_hits: AtomicU64::new(0),
             shader_cache_misses: AtomicU64::new(0),
         })
@@ -1062,6 +1071,9 @@ impl JitArenaPool {
 
     pub fn stats(&self) -> JitArenaStats {
         let mut s = JitArenaStats {
+            exec_allocated_bytes: self.allocated_bytes[0].load(Ordering::Relaxed),
+            rodata_allocated_bytes: self.allocated_bytes[1].load(Ordering::Relaxed),
+            writable_allocated_bytes: self.allocated_bytes[2].load(Ordering::Relaxed),
             shader_cache_hits: self.shader_cache_hits.load(Ordering::Relaxed),
             shader_cache_misses: self.shader_cache_misses.load(Ordering::Relaxed),
             ..JitArenaStats::default()
@@ -1250,6 +1262,8 @@ impl JITMemoryProvider for JitArenaProvider {
                     if let Some(end) = aligned_pos.checked_add(size) {
                         if end <= run.len {
                             run.pos = end;
+                            self.pool.allocated_bytes[sk.index()]
+                                .fetch_add(size, Ordering::Relaxed);
                             return Ok(unsafe { run.ptr.add(aligned_pos) });
                         }
                     }
@@ -1264,6 +1278,7 @@ impl JITMemoryProvider for JitArenaProvider {
         let (slab, ptr, len) = st.reserve_pages(sk, size)?;
         drop(st);
 
+        self.pool.allocated_bytes[sk.index()].fetch_add(size, Ordering::Relaxed);
         kind_runs.push(OpenRun {
             slab,
             ptr,

@@ -41,8 +41,11 @@
 #   --frames <N>                    Benchmark mode: render N frames, print steady-state FPS, exit
 #   --fixed-dt <sec>                Advance iTime by a fixed step per frame (default 0.0166667
 #                                   with --frames for deterministic VROOOM vs Lavapipe runs)
-#   --screenshot [path.bmp]         Capture screenshot (frame 0, or final frame with --frames)
-#                                   and exit; optionally copy output to path.bmp
+#   --screenshot [path.bmp|png]     Capture screenshot (frame 0, or final frame with --frames)
+#                                   and exit; optionally copy/convert output to path.bmp or .png
+#   -D, --define <MACRO[=VAL]>      Pass preprocessor macro to glslangValidator (repeatable)
+#   --spirv-opt                     Run spirv-opt -O on compiled custom SPIR-V shaders
+#   --measure                       Measure wall time & Peak RSS (/usr/bin/time -v) + SPIR-V stats
 #   --headless                      Run X11 binary under a private Xvfb display
 #   --threads <N>                   Set VROOOM_THREADS (VROOOM) and LP_NUM_THREADS (Lavapipe)
 #   --wave-width 4|16|64            Set VROOOM_WAVE_WIDTH (VROOOM only)
@@ -91,6 +94,9 @@ HEADLESS=0
 THREADS=""
 WAVE_WIDTH=""
 STATS=0
+MEASURE=0
+USE_SPIRV_OPT=0
+GLSL_DEFINES=()
 PAUSE=0
 RELOAD_SHADERS=0
 DEBUG_ICD=0
@@ -104,7 +110,7 @@ DRY_RUN=0
 EXTRA_ARGS=()
 
 usage() {
-    sed -n '17,68p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '17,73p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -213,6 +219,11 @@ while [[ $# -gt 0 ]]; do
         --wave-width) [[ $# -ge 2 ]] || die "--wave-width requires an argument"; WAVE_WIDTH="$2"; shift 2 ;;
         --wave-width=*) WAVE_WIDTH="${1#*=}"; shift ;;
         --stats) STATS=1; shift ;;
+        --measure) MEASURE=1; STATS=1; shift ;;
+        --spirv-opt) USE_SPIRV_OPT=1; shift ;;
+        -D|--define) [[ $# -ge 2 ]] || die "$1 requires MACRO[=VAL]"; GLSL_DEFINES+=("-D$2"); shift 2 ;;
+        -D*) GLSL_DEFINES+=("$1"); shift ;;
+        --define=*) GLSL_DEFINES+=("-D${1#*=}"); shift ;;
         --pause) PAUSE=1; shift ;;
         --reload-shaders) RELOAD_SHADERS=1; shift ;;
         --debug-icd) DEBUG_ICD=1; shift ;;
@@ -446,16 +457,39 @@ GLSLEOF
 
     # Compile SPIR-V shaders
     echo "[run_shadertoy] Compiling SPIR-V shaders..." >&2
+    if [[ "$USE_SPIRV_OPT" -eq 1 ]]; then
+        command -v spirv-opt >/dev/null 2>&1 || die "'spirv-opt' not found in PATH"
+    fi
     (
         cd "$STAGE_DIR/shaders"
         glslangValidator -V100 src/main.vert -o spv/main.vert.spv >/dev/null
         glslangValidator -V100 src/buf.vert  -o spv/buf.vert.spv  >/dev/null
-        glslangValidator -V100 src/main.frag -o spv/main.frag.spv >/dev/null
-        glslangValidator -V100 src/buf.frag  -o spv/buf.frag.spv  >/dev/null
-        glslangValidator -V100 src/buf1.frag -o spv/buf1.frag.spv >/dev/null
-        glslangValidator -V100 src/buf2.frag -o spv/buf2.frag.spv >/dev/null
-        glslangValidator -V100 src/buf3.frag -o spv/buf3.frag.spv >/dev/null
+        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/main.frag -o spv/main.frag.spv >/dev/null
+        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf.frag  -o spv/buf.frag.spv  >/dev/null
+        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf1.frag -o spv/buf1.frag.spv >/dev/null
+        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf2.frag -o spv/buf2.frag.spv >/dev/null
+        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf3.frag -o spv/buf3.frag.spv >/dev/null
+        if [[ "$USE_SPIRV_OPT" -eq 1 ]]; then
+            for spv in spv/main.frag.spv spv/buf.frag.spv spv/buf1.frag.spv spv/buf2.frag.spv spv/buf3.frag.spv; do
+                spirv-opt -O "$spv" -o "${spv}.opt"
+                mv "${spv}.opt" "$spv"
+            done
+        fi
     )
+    if [[ "$MEASURE" -eq 1 ]]; then
+        python3 - "$STAGE_DIR/shaders/spv/main.frag.spv" <<'PYEOF' >&2
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+words = struct.unpack(f"<{len(data)//4}I", data)
+i, insts, blks = 5, 0, 0
+while i < len(words):
+    wc = words[i] >> 16
+    if (words[i] & 0xFFFF) == 248: blks += 1
+    insts += 1
+    i += wc
+print(f"[run_shadertoy] main.frag.spv: {insts} SPIR-V insts, id_bound={words[3]}, blocks={blks}")
+PYEOF
+    fi
 fi
 
 XVFB_DISPLAY=""
@@ -569,26 +603,50 @@ run_for_driver() {
     fi
 
     local log_file="$WORKDIR/out_${drv}.log"
+    local time_log="$WORKDIR/time_${drv}.log"
+    local run_cmd=(env "${ENV_ARGS[@]}" "$BIN" "${LAUNCHER_ARGS[@]}")
+    if [[ "$MEASURE" -eq 1 && -x /usr/bin/time ]]; then
+        run_cmd=(/usr/bin/time -v -o "$time_log" "${run_cmd[@]}")
+    fi
     if [[ "$MAX_FRAMES" -gt 0 ]]; then
-        (cd "$run_dir" && env "${ENV_ARGS[@]}" "$BIN" "${LAUNCHER_ARGS[@]}") 2>&1 | tee "$log_file"
+        (cd "$run_dir" && "${run_cmd[@]}") 2>&1 | tee "$log_file"
         LAST_BENCH_LINE="$(grep '^\[bench\]' "$log_file" | tail -n 1 || true)"
     else
-        (cd "$run_dir" && env "${ENV_ARGS[@]}" "$BIN" "${LAUNCHER_ARGS[@]}")
+        (cd "$run_dir" && "${run_cmd[@]}")
+    fi
+    if [[ "$MEASURE" -eq 1 && -f "$time_log" ]]; then
+        local max_rss wall_t
+        max_rss="$(awk -F': ' '/Maximum resident set size/ {print $2}' "$time_log" | tail -n 1)"
+        wall_t="$(awk -F': ' '/Elapsed \(wall clock\) time/ {print $2}' "$time_log" | tail -n 1)"
+        echo "[run_shadertoy] [$drv] Peak RSS: ${max_rss:-?} KiB, Wall: ${wall_t:-?}" >&2
     fi
 
     if [[ "$TAKE_SCREENSHOT" -eq 1 && -f "$run_dir/screenshot_0.bmp" ]]; then
         local dest=""
+        local want_png=0
         if [[ -n "$SCREENSHOT_OUT" ]]; then
+            [[ "$SCREENSHOT_OUT" == *.png ]] && want_png=1
             if [[ "$DRIVER" == "both" ]]; then
-                local stem="${SCREENSHOT_OUT%.bmp}"
-                dest="${stem}_${drv}.bmp"
+                if [[ "$want_png" -eq 1 ]]; then
+                    dest="${SCREENSHOT_OUT%.png}_${drv}.png"
+                else
+                    dest="${SCREENSHOT_OUT%.bmp}_${drv}.bmp"
+                fi
             else
                 dest="$SCREENSHOT_OUT"
             fi
         else
             dest="$PWD/screenshot_${drv}.bmp"
         fi
-        cp "$run_dir/screenshot_0.bmp" "$dest"
+        if [[ "$want_png" -eq 1 ]]; then
+            python3 - "$run_dir/screenshot_0.bmp" "$dest" <<'PYEOF'
+import sys
+from PIL import Image
+Image.open(sys.argv[1]).save(sys.argv[2])
+PYEOF
+        else
+            cp "$run_dir/screenshot_0.bmp" "$dest"
+        fi
         LAST_SHOT_PATH="$dest"
         echo "[run_shadertoy] Saved screenshot: $dest" >&2
     fi
@@ -640,27 +698,42 @@ if lvp_line or vrm_line or (lvp_shot and vrm_shot):
         if lvp_fps and vrm_fps and lvp_fps > 0:
             print(f"Speedup  : {vrm_fps / lvp_fps:.2f}x (VROOOM / Lavapipe; >1.00x means VROOOM is faster)")
     if lvp_shot and vrm_shot and os.path.isfile(lvp_shot) and os.path.isfile(vrm_shot):
-        def read_bmp(p):
+        def read_rgb(p):
+            if p.endswith(".png"):
+                from PIL import Image
+                im = Image.open(p).convert("RGB")
+                return im.width, im.height, im.tobytes(), 3
             d = open(p, "rb").read()
             off = struct.unpack_from("<I", d, 10)[0]
             bw, bh = struct.unpack_from("<ii", d, 18)
-            return bw, abs(bh), d[off:]
-        w1, h1, p1 = read_bmp(lvp_shot)
-        w2, h2, p2 = read_bmp(vrm_shot)
-        if (w1, h1, len(p1)) == (w2, h2, len(p2)):
+            return bw, abs(bh), d[off:], 4
+        w1, h1, p1, s1 = read_rgb(lvp_shot)
+        w2, h2, p2, s2 = read_rgb(vrm_shot)
+        if (w1, h1, s1, len(p1)) == (w2, h2, s2, len(p2)):
             n = w1 * h1
             diff = 0
             max_d = 0
             sum_d = 0
-            for i in range(0, len(p1), 4):
-                dr = abs(p1[i+3] - p2[i+3])
-                dg = abs(p1[i+2] - p2[i+2])
-                db = abs(p1[i+1] - p2[i+1])
-                m = max(dr, dg, db)
-                if m:
-                    diff += 1
-                    if m > max_d: max_d = m
-                    sum_d += dr + dg + db
+            if s1 == 3:
+                for i in range(0, len(p1), 3):
+                    dr = abs(p1[i] - p2[i])
+                    dg = abs(p1[i+1] - p2[i+1])
+                    db = abs(p1[i+2] - p2[i+2])
+                    m = max(dr, dg, db)
+                    if m:
+                        diff += 1
+                        if m > max_d: max_d = m
+                        sum_d += dr + dg + db
+            else:
+                for i in range(0, len(p1), 4):
+                    dr = abs(p1[i+3] - p2[i+3])
+                    dg = abs(p1[i+2] - p2[i+2])
+                    db = abs(p1[i+1] - p2[i+1])
+                    m = max(dr, dg, db)
+                    if m:
+                        diff += 1
+                        if m > max_d: max_d = m
+                        sum_d += dr + dg + db
             print(f"Pixels   : {diff}/{n} differ ({100.0*diff/n:.3f}%), max_diff={max_d}/255, mean_abs={sum_d/(n*3):.4f}/255")
     print("=" * 78)
 PYEOF

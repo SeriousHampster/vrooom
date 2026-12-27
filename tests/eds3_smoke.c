@@ -343,8 +343,9 @@ static const uint8_t WM_ONLY_R[4] = {255, 102, 153, 204};
 static const uint8_t WM_ONLY_G[4] = {51, 255, 153, 204};
 
 static PFN_vkCmdSetColorWriteMaskEXT pfn_set_write_mask;
-static VkPipeline wm_one;       // 1 attachment, dynamic write mask
-static VkPipeline wm_one_fixed; // 1 attachment, static 0xF
+static VkPipeline wm_one;             // 1 attachment, dynamic write mask (static 0xF)
+static VkPipeline wm_one_static_zero; // 1 attachment, dynamic write mask (static 0)
+static VkPipeline wm_one_fixed;       // 1 attachment, static 0xF
 static VkPipeline wm_two;       // 2 attachments, dynamic write mask
 static VkPipeline wm_logic;     // logicOp COPY_INVERTED, dynamic write mask
 static VkPipeline wm_gs;        // geometry shader to layer 1, dynamic write mask
@@ -506,6 +507,17 @@ static int wm_single(const char* name, VkColorComponentFlags mask, const uint8_t
     vkCmdDraw(cb, 3, 1, 0, 0);
     if (wm_submit(1)) return 1;
     return wm_expect(name, 0, want);
+}
+
+// Dynamic WM_ALL must override static colorWriteMask = 0 (replacement `=`, not `&=` masking).
+static int wm_override_static_zero(void) {
+    if (wm_begin_cb()) return 1;
+    wm_begin_rendering(1, 0);
+    wm_bind(cb, wm_one_static_zero);
+    wm_set_one(0, WM_ALL);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (wm_submit(1)) return 1;
+    return wm_expect("writemask_override_static_zero", 0, WM_WHITE);
 }
 
 // Two draws in one render pass: a missing dirty flag would reuse the first
@@ -938,6 +950,9 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
     ci.pDynamicState = &dyn;
 
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_one));
+    cba[0].colorWriteMask = 0;
+    VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_one_static_zero));
+    cba[0].colorWriteMask = WM_ALL;
     dyn.dynamicStateCount = 2;
     VK_CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &wm_one_fixed));
     dyn.dynamicStateCount = 3;
@@ -990,9 +1005,8 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
     int rc = 0;
     rc |= wm_single("writemask_zero", 0, WM_CLEAR);
     rc |= wm_single("writemask_r_only", WM_R, WM_ONLY_R);
-    rc |= wm_single("writemask_high_bits_r", 0xFFFFFFF0u | WM_R, WM_ONLY_R);
-    rc |= wm_single("writemask_high_bits_none", 0xFFFFFFF0u, WM_CLEAR);
     rc |= wm_single("writemask_full", WM_ALL, WM_WHITE);
+    rc |= wm_override_static_zero();
     rc |= wm_toggle();
     rc |= wm_static_after_dynamic();
     rc |= wm_two_case("writemask_per_attachment", first_off, WM_CLEAR, WM_WHITE);
@@ -1001,13 +1015,20 @@ static int wm_run(const VkGraphicsPipelineCreateInfo* base, VkCommandPool pool,
     rc |= wm_indirect_case();
     rc |= wm_gs_case();
     rc |= wm_logic_case();
-    if (is_vrooom) {
+    const char* skip_neg = getenv("VROOOM_SKIP_NEGATIVE_VVL");
+    int run_neg = (!skip_neg || !skip_neg[0] || strcmp(skip_neg, "0") == 0);
+    if (is_vrooom && run_neg) {
+        // Reserved high bits above 0xF violate VUID-vkCmdSetColorWriteMaskEXT-pColorWriteMasks-parameter;
+        // verify VROOOM masks them defensively without affecting VVL-clean portable runs.
+        rc |= wm_single("writemask_high_bits_r", 0xFFFFFFF0u | WM_R, WM_ONLY_R);
+        rc |= wm_single("writemask_high_bits_none", 0xFFFFFFF0u, WM_CLEAR);
         rc |= wm_clamp();
         rc |= wm_unset_uses_static();
     }
     rc |= ms_run(base, alpha_path, geom_path, is_vrooom);
 
     vkDestroyPipeline(dev, wm_one, NULL);
+    vkDestroyPipeline(dev, wm_one_static_zero, NULL);
     vkDestroyPipeline(dev, wm_one_fixed, NULL);
     vkDestroyPipeline(dev, wm_two, NULL);
     vkDestroyPipeline(dev, wm_logic, NULL);

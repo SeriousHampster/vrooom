@@ -29,6 +29,38 @@
 #define LAYER_EXPORT
 #endif
 
+// Instance extensions supported by VROOOM (synced with crates/vrooom-icd/src/lib.rs).
+static const char* const kAllowedInstanceExtensions[] = {
+    "VK_KHR_surface",
+    "VK_KHR_wayland_surface",
+    "VK_KHR_xcb_surface",
+    "VK_KHR_xlib_surface",
+    "VK_EXT_headless_surface",
+    "VK_KHR_get_surface_capabilities2",
+    "VK_KHR_get_physical_device_properties2",
+    "VK_KHR_external_memory_capabilities",
+    "VK_KHR_external_semaphore_capabilities",
+    "VK_KHR_external_fence_capabilities",
+    "VK_KHR_device_group_creation",
+    "VK_EXT_debug_utils",
+    "VK_EXT_debug_report",
+    "VK_EXT_surface_maintenance1",
+    "VK_KHR_surface_maintenance1",
+    "VK_EXT_swapchain_colorspace",
+    "VK_GOOGLE_surfaceless_query",
+};
+static const size_t kAllowedInstanceExtensionsCount =
+    sizeof(kAllowedInstanceExtensions) / sizeof(kAllowedInstanceExtensions[0]);
+
+static int is_allowed_instance_ext(const char* name) {
+    for (size_t i = 0; i < kAllowedInstanceExtensionsCount; ++i) {
+        if (strcmp(name, kAllowedInstanceExtensions[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Device extensions supported by VROOOM (synced with crates/vrooom-icd/src/lib.rs).
 static const char* const kAllowedDeviceExtensions[] = {
     "VK_KHR_swapchain",
@@ -477,6 +509,9 @@ static void clamp_properties_10(VkPhysicalDeviceProperties* p) {
     if (l->maxDescriptorSetStorageImages > 256) l->maxDescriptorSetStorageImages = 256;
     if (l->maxDescriptorSetInputAttachments > 8) l->maxDescriptorSetInputAttachments = 8;
     if (l->maxComputeSharedMemorySize > 65536) l->maxComputeSharedMemorySize = 65536;
+    if (l->maxComputeWorkGroupCount[0] > 16777215) l->maxComputeWorkGroupCount[0] = 16777215;
+    if (l->maxComputeWorkGroupCount[1] > 65535) l->maxComputeWorkGroupCount[1] = 65535;
+    if (l->maxComputeWorkGroupCount[2] > 65535) l->maxComputeWorkGroupCount[2] = 65535;
     if (l->maxComputeWorkGroupSize[0] > 1024) l->maxComputeWorkGroupSize[0] = 1024;
     if (l->maxComputeWorkGroupSize[1] > 1024) l->maxComputeWorkGroupSize[1] = 1024;
     if (l->maxComputeWorkGroupSize[2] > 64) l->maxComputeWorkGroupSize[2] = 64;
@@ -501,6 +536,18 @@ static void clamp_properties_pnext(void* pNext) {
                                                         VK_SHADER_STAGE_GEOMETRY_BIT |
                                                         VK_SHADER_STAGE_FRAGMENT_BIT |
                                                         VK_SHADER_STAGE_COMPUTE_BIT;
+    VkSubgroupFeatureFlags kSupportedSubgroupOps =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+        VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+        VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+        VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+#ifdef VK_KHR_shader_subgroup_rotate
+    kSupportedSubgroupOps |=
+        VK_SUBGROUP_FEATURE_ROTATE_BIT_KHR | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR;
+#elif defined(VK_VERSION_1_4)
+    kSupportedSubgroupOps |=
+        VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
+#endif
     while (s) {
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
             VkPhysicalDeviceVulkan11Properties* p11 = (VkPhysicalDeviceVulkan11Properties*)s;
@@ -509,7 +556,12 @@ static void clamp_properties_pnext(void* pNext) {
             if (p11->subgroupSize < 4) p11->subgroupSize = 4;
             if (p11->subgroupSize > 64) p11->subgroupSize = 64;
             p11->subgroupSupportedStages &= kSupportedSubgroupStages;
+            p11->subgroupSupportedOperations &= kSupportedSubgroupOps;
             if (p11->maxMultiviewViewCount > 6) p11->maxMultiviewViewCount = 6;
+            if (p11->maxMultiviewInstanceIndex > ((1u << 27) - 1u)) {
+                p11->maxMultiviewInstanceIndex = (1u << 27) - 1u;
+            }
+            p11->protectedNoFault = VK_FALSE;
             if (p11->maxPerSetDescriptors > 1024) p11->maxPerSetDescriptors = 1024;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES) {
             VkPhysicalDeviceMaintenance3Properties* m3 =
@@ -518,11 +570,15 @@ static void clamp_properties_pnext(void* pNext) {
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES) {
             VkPhysicalDeviceMultiviewProperties* mv = (VkPhysicalDeviceMultiviewProperties*)s;
             if (mv->maxMultiviewViewCount > 6) mv->maxMultiviewViewCount = 6;
+            if (mv->maxMultiviewInstanceIndex > ((1u << 27) - 1u)) {
+                mv->maxMultiviewInstanceIndex = (1u << 27) - 1u;
+            }
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES) {
             VkPhysicalDeviceSubgroupProperties* sp = (VkPhysicalDeviceSubgroupProperties*)s;
             if (sp->subgroupSize < 4) sp->subgroupSize = 4;
             if (sp->subgroupSize > 64) sp->subgroupSize = 64;
             sp->supportedStages &= kSupportedSubgroupStages;
+            sp->supportedOperations &= kSupportedSubgroupOps;
         } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES) {
             VkPhysicalDeviceVulkan12Properties* p12 = (VkPhysicalDeviceVulkan12Properties*)s;
             p12->framebufferIntegerColorSampleCounts &= kSupportedSamples;
@@ -789,13 +845,62 @@ static void clamp_properties_pnext(void* pNext) {
     }
 }
 
+LAYER_EXPORT VKAPI_ATTR VkResult VKAPI_CALL compat_PreInstanceEnumerateInstanceExtensionProperties(
+    const VkEnumerateInstanceExtensionPropertiesChain* pChain,
+    const char* pLayerName,
+    uint32_t* pPropertyCount,
+    VkExtensionProperties* pProperties) {
+    if (!pChain || !pChain->pfnNextLayer || !pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (pLayerName != NULL) {
+        return pChain->pfnNextLayer(pChain->pNextLink, pLayerName, pPropertyCount, pProperties);
+    }
+
+    uint32_t raw_count = 0;
+    VkResult res = pChain->pfnNextLayer(pChain->pNextLink, NULL, &raw_count, NULL);
+    if (res != VK_SUCCESS) return res;
+
+    uint32_t alloc_count = raw_count ? raw_count : 1u;
+    VkExtensionProperties* raw =
+        (VkExtensionProperties*)calloc((size_t)alloc_count, sizeof(VkExtensionProperties));
+    if (!raw) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    res = pChain->pfnNextLayer(pChain->pNextLink, NULL, &raw_count, raw);
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        free(raw);
+        return res;
+    }
+    if (raw_count > alloc_count) raw_count = alloc_count;
+
+    uint32_t filtered_count = 0;
+    for (uint32_t i = 0; i < raw_count; ++i) {
+        if (is_allowed_instance_ext(raw[i].extensionName)) {
+            if (pProperties && filtered_count < *pPropertyCount) {
+                pProperties[filtered_count] = raw[i];
+            }
+            filtered_count++;
+        }
+    }
+    free(raw);
+
+    if (!pProperties) {
+        *pPropertyCount = filtered_count;
+        return VK_SUCCESS;
+    }
+    if (*pPropertyCount < filtered_count) {
+        return VK_INCOMPLETE;
+    }
+    *pPropertyCount = filtered_count;
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL compat_EnumerateDeviceExtensionProperties(
     VkPhysicalDevice physicalDevice,
     const char* pLayerName,
     uint32_t* pPropertyCount,
     VkExtensionProperties* pProperties) {
     InstanceData* id = find_instance(physicalDevice);
-    if (!id || !id->EnumerateDeviceExtensionProperties) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!id || !id->EnumerateDeviceExtensionProperties || !pPropertyCount) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (pLayerName != NULL) {
         return id->EnumerateDeviceExtensionProperties(physicalDevice, pLayerName, pPropertyCount, pProperties);
     }
@@ -804,13 +909,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL compat_EnumerateDeviceExtensionProperties(
     VkResult res = id->EnumerateDeviceExtensionProperties(physicalDevice, NULL, &raw_count, NULL);
     if (res != VK_SUCCESS) return res;
 
-    VkExtensionProperties* raw = (VkExtensionProperties*)malloc(sizeof(VkExtensionProperties) * (raw_count ? raw_count : 1));
+    uint32_t alloc_count = raw_count ? raw_count : 1u;
+    VkExtensionProperties* raw =
+        (VkExtensionProperties*)calloc((size_t)alloc_count, sizeof(VkExtensionProperties));
     if (!raw) return VK_ERROR_OUT_OF_HOST_MEMORY;
     res = id->EnumerateDeviceExtensionProperties(physicalDevice, NULL, &raw_count, raw);
     if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
         free(raw);
         return res;
     }
+    if (raw_count > alloc_count) raw_count = alloc_count;
 
     uint32_t filtered_count = 0;
     for (uint32_t i = 0; i < raw_count; ++i) {

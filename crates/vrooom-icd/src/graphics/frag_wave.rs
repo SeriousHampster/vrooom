@@ -26,16 +26,18 @@ pub(super) fn expand_to_quad_exec(live: u64) -> u64 {
     any * 0xFu64
 }
 
-/// Convert fragment output alpha `[0, 1]` to a monotonic 4-bit MSAA coverage mask (Vulkan §27.9).
+/// Convert fragment output alpha `[0, 1]` to a monotonic `n_samples`-bit MSAA coverage mask (Vulkan §27.9).
 #[inline(always)]
-pub(super) fn alpha_to_coverage_mask_4x(alpha: f32) -> u8 {
+pub(super) fn alpha_to_coverage_mask(alpha: f32, n_samples: usize) -> u8 {
+    let s = n_samples.clamp(1, 4) as u32;
+    let full = ((1u32 << s) - 1) as u8;
     if !(alpha > 0.0) {
         0
     } else if alpha >= 1.0 {
-        0xF
+        full
     } else {
-        let n = (alpha * 4.0 + 0.5) as u32;
-        ((1u32 << n.min(4)) - 1) as u8
+        let n = (alpha * (s as f32) + 0.5) as u32;
+        ((1u32 << n.min(s)) - 1) as u8
     }
 }
 
@@ -2053,7 +2055,11 @@ impl GraphicsArena {
                 let (c_dx_ptr, c_dy_ptr) = if fs_uses_centroid {
                     for lane in 0..ww {
                         let tlane = base_lane + lane;
-                        let cov = if tlane < 64 { orig_cov[tlane] & 0xF } else { 0 };
+                        let cov = if tlane < 64 {
+                            orig_cov[tlane] & valid_sample_mask
+                        } else {
+                            0
+                        };
                         let (cx, cy) = state.sample_locations.centroid_offset_f32(cov);
                         c_dx_buf[lane] = cx - sx;
                         c_dy_buf[lane] = cy - sy;
@@ -2129,7 +2135,7 @@ impl GraphicsArena {
                         km &= km - 1;
                         let tlane = base_lane + lane;
                         let a = unsafe { *out_color_ptr.add(192 + lane) };
-                        if (alpha_to_coverage_mask_4x(a) & s_bit) != 0 {
+                        if (alpha_to_coverage_mask(a, n_samples) & s_bit) != 0 {
                             next |= 1u64 << lane;
                         } else if tlane < 64 {
                             pass_cov[tlane] = 0;
@@ -2296,7 +2302,7 @@ impl GraphicsArena {
                 for lane in 0..ww {
                     let tlane = base_lane + lane;
                     let cov = if ((pre_live_mask >> lane) & 1) != 0 && tlane < 64 {
-                        sample_cov[tlane] & 0xF
+                        sample_cov[tlane] & valid_sample_mask
                     } else {
                         0
                     };
@@ -2406,7 +2412,8 @@ impl GraphicsArena {
                     continue;
                 }
                 let a = unsafe { *out_color_ptr.add(192 + lane) };
-                let c = sample_cov[tlane] & alpha_to_coverage_mask_4x(a);
+                let c =
+                    sample_cov[tlane] & alpha_to_coverage_mask(a, n_samples) & valid_sample_mask;
                 sample_cov[tlane] = c;
                 if c != 0 {
                     next |= 1u64 << lane;
@@ -2424,7 +2431,7 @@ impl GraphicsArena {
                 if tlane >= 64 {
                     continue;
                 }
-                let c = sample_cov[tlane] & ((sm_out_buf[lane] & 0xF) as u8);
+                let c = sample_cov[tlane] & ((sm_out_buf[lane] as u8) & valid_sample_mask);
                 sample_cov[tlane] = c;
                 if c != 0 {
                     next |= 1u64 << lane;

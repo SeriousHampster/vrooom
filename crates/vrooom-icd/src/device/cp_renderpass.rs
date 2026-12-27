@@ -209,14 +209,16 @@ impl CpTokenSink<'_> {
                                 if n_samples > 1 {
                                     if do_d && d_mode != sys::VK_RESOLVE_MODE_SAMPLE_ZERO_BIT {
                                         let mut sum = d0;
-                                        let mut mn = d0;
-                                        let mut mx = d0;
+                                        let d0_q = if d0.is_nan() { f32::NAN } else { d0 };
+                                        let mut mn = d0_q;
+                                        let mut mx = d0_q;
                                         for s in 1..n_samples {
                                             let (ds, _) =
                                                 read_depth_stencil_sample(&src_att, sx_u, sy_u, s);
                                             sum += ds;
-                                            mn = mn.min(ds);
-                                            mx = mx.max(ds);
+                                            let ds_q = if ds.is_nan() { f32::NAN } else { ds };
+                                            mn = mn.min(ds_q);
+                                            mx = mx.max(ds_q);
                                         }
                                         out_d = match d_mode {
                                             sys::VK_RESOLVE_MODE_AVERAGE_BIT => {

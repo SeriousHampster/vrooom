@@ -872,21 +872,28 @@ pub(super) fn spirv_const_f32_vec(spv: &SpirvModule, id: u32) -> Option<(u32, Ve
     }
 }
 
+#[inline]
+pub(super) fn alloc_spirv_id(next_id: &mut u32) -> Option<u32> {
+    let id = *next_id;
+    let next = id.checked_add(1)?;
+    *next_id = next;
+    Some(id)
+}
+
 pub(super) fn intern_scalar_const(
     spv: &mut SpirvModule,
     intern: &mut HashMap<(u32, u64), u32>,
     next_id: &mut u32,
     ty_id: u32,
     bits: u64,
-) -> u32 {
+) -> Option<u32> {
     if let Some(&id) = intern.get(&(ty_id, bits)) {
-        return id;
+        return Some(id);
     }
-    let id = *next_id;
-    *next_id += 1;
+    let id = alloc_spirv_id(next_id)?;
     spv.consts.insert(id, SpirvConst::Scalar { ty_id, bits });
     intern.insert((ty_id, bits), id);
-    id
+    Some(id)
 }
 
 pub(super) fn try_fold_spirv_const(
@@ -912,13 +919,7 @@ pub(super) fn try_fold_spirv_const(
             } else {
                 v as f32
             };
-            Some(intern_scalar_const(
-                spv,
-                intern,
-                next_id,
-                ty_id,
-                f.to_bits() as u64,
-            ))
+            intern_scalar_const(spv, intern, next_id, ty_id, f.to_bits() as u64)
         }
         Op::SNegate => {
             if !matches!(
@@ -928,13 +929,7 @@ pub(super) fn try_fold_spirv_const(
                 return None;
             }
             let (_, v) = spirv_const_u32(spv, *ops.get(2)?)?;
-            Some(intern_scalar_const(
-                spv,
-                intern,
-                next_id,
-                ty_id,
-                0u32.wrapping_sub(v) as u64,
-            ))
+            intern_scalar_const(spv, intern, next_id, ty_id, 0u32.wrapping_sub(v) as u64)
         }
         Op::IAdd | Op::ISub | Op::IMul => {
             if !matches!(
@@ -950,18 +945,12 @@ pub(super) fn try_fold_spirv_const(
                 Op::ISub => a.wrapping_sub(b),
                 _ => a.wrapping_mul(b),
             };
-            Some(intern_scalar_const(spv, intern, next_id, ty_id, r as u64))
+            intern_scalar_const(spv, intern, next_id, ty_id, r as u64)
         }
         Op::FNegate => {
             if matches!(spv.types.get(&ty_id), Some(SpirvType::Float { width: 32 })) {
                 let a = spirv_const_f32(spv, *ops.get(2)?)?;
-                return Some(intern_scalar_const(
-                    spv,
-                    intern,
-                    next_id,
-                    ty_id,
-                    (-a).to_bits() as u64,
-                ));
+                return intern_scalar_const(spv, intern, next_id, ty_id, (-a).to_bits() as u64);
             }
             None
         }
@@ -977,13 +966,7 @@ pub(super) fn try_fold_spirv_const(
                 if !r.is_finite() {
                     return None;
                 }
-                return Some(intern_scalar_const(
-                    spv,
-                    intern,
-                    next_id,
-                    ty_id,
-                    r.to_bits() as u64,
-                ));
+                return intern_scalar_const(spv, intern, next_id, ty_id, r.to_bits() as u64);
             }
             let (elem_ty, va) = spirv_const_f32_vec(spv, *ops.get(2)?)?;
             let (_, vb) = spirv_const_f32_vec(spv, *ops.get(3)?)?;
@@ -1006,10 +989,9 @@ pub(super) fn try_fold_spirv_const(
                     next_id,
                     elem_ty,
                     r.to_bits() as u64,
-                ));
+                )?);
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1034,10 +1016,9 @@ pub(super) fn try_fold_spirv_const(
                     next_id,
                     elem_ty,
                     r.to_bits() as u64,
-                ));
+                )?);
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1051,8 +1032,7 @@ pub(super) fn try_fold_spirv_const(
             if ops.len() <= 2 || !ops[2..].iter().all(|id| spv.consts.contains_key(id)) {
                 return None;
             }
-            let id = *next_id;
-            *next_id += 1;
+            let id = alloc_spirv_id(next_id)?;
             spv.consts.insert(
                 id,
                 SpirvConst::Composite {
@@ -1235,16 +1215,15 @@ pub(super) fn intern_bool_const(
     bool_ids: &mut [Option<u32>; 2],
     next_id: &mut u32,
     val: bool,
-) -> u32 {
+) -> Option<u32> {
     let slot = usize::from(val);
     if let Some(id) = bool_ids[slot] {
-        return id;
+        return Some(id);
     }
-    let id = *next_id;
-    *next_id += 1;
+    let id = alloc_spirv_id(next_id)?;
     spv.consts.insert(id, SpirvConst::Bool(val));
     bool_ids[slot] = Some(id);
-    id
+    Some(id)
 }
 
 #[inline]
@@ -1364,7 +1343,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                         folded = match inst.op {
                             Op::LogicalNot if is_bool_ty && ops.len() >= 3 => {
                                 if let Some(SpirvConst::Bool(a)) = spv.consts.get(&ops[2]) {
-                                    Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, !*a))
+                                    intern_bool_const(spv, &mut bool_ids, &mut next_id, !*a)
                                 } else {
                                     None
                                 }
@@ -1379,12 +1358,9 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(false), _) | (_, Some(false)) => Some(intern_bool_const(
-                                        spv,
-                                        &mut bool_ids,
-                                        &mut next_id,
-                                        false,
-                                    )),
+                                    (Some(false), _) | (_, Some(false)) => {
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, false)
+                                    }
                                     (Some(true), _) => Some(ops[3]),
                                     (_, Some(true)) => Some(ops[2]),
                                     _ => None,
@@ -1400,12 +1376,9 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                     _ => None,
                                 };
                                 match (ca, cb) {
-                                    (Some(true), _) | (_, Some(true)) => Some(intern_bool_const(
-                                        spv,
-                                        &mut bool_ids,
-                                        &mut next_id,
-                                        true,
-                                    )),
+                                    (Some(true), _) | (_, Some(true)) => {
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, true)
+                                    }
                                     (Some(false), _) => Some(ops[3]),
                                     (_, Some(false)) => Some(ops[2]),
                                     _ => None,
@@ -1421,7 +1394,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                         } else {
                                             *a != *b
                                         };
-                                        Some(intern_bool_const(spv, &mut bool_ids, &mut next_id, r))
+                                        intern_bool_const(spv, &mut bool_ids, &mut next_id, r)
                                     }
                                     _ => None,
                                 }
@@ -1447,7 +1420,7 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                             {
                                 match (spirv_const_u32(spv, ops[2]), spirv_const_u32(spv, ops[3])) {
                                     (Some((_, a)), Some((_, b))) => eval_int_cmp_u32(inst.op, a, b)
-                                        .map(|r| {
+                                        .and_then(|r| {
                                             intern_bool_const(spv, &mut bool_ids, &mut next_id, r)
                                         }),
                                     _ => None,
@@ -1467,13 +1440,13 @@ pub(super) fn simplify_const_cfg(spv: &mut SpirvModule, func_id: u32) {
                                             Op::BitwiseOr => a | b,
                                             _ => a ^ b,
                                         };
-                                        Some(intern_scalar_const(
+                                        intern_scalar_const(
                                             spv,
                                             &mut const_intern,
                                             &mut next_id,
                                             ty_id,
                                             r as u64,
-                                        ))
+                                        )
                                     }
                                     _ => None,
                                 }
@@ -1843,6 +1816,32 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             break;
         }
 
+        // Ensure enough fresh SPIR-V IDs remain before mutating the caller.
+        let needed_ids = callee
+            .local_vars
+            .len()
+            .saturating_add(callee.blocks.len())
+            .saturating_add(
+                callee
+                    .blocks
+                    .iter()
+                    .map(|b| {
+                        b.instructions
+                            .iter()
+                            .filter(|i| i.result_id.is_some())
+                            .count()
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(1);
+        if u32::try_from(needed_ids)
+            .ok()
+            .and_then(|n| next_id.checked_add(n))
+            .is_none()
+        {
+            break;
+        }
+
         // Build fresh ID and block-label remapping tables for the cloned callee.
         let mut id_map: HashMap<u32, u32> = HashMap::new();
         let mut label_map: HashMap<u32, u32> = HashMap::new();
@@ -1850,21 +1849,18 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             id_map.insert(param_id, arg_id);
         }
         for lv in &callee.local_vars {
-            let fresh = next_id;
-            next_id += 1;
+            let fresh = alloc_spirv_id(&mut next_id).unwrap();
             id_map.insert(lv.id, fresh);
             let mut cloned_lv = lv.clone();
             cloned_lv.id = fresh;
             entry.local_vars.push(cloned_lv);
         }
         for cblk in &callee.blocks {
-            let fresh_lbl = next_id;
-            next_id += 1;
+            let fresh_lbl = alloc_spirv_id(&mut next_id).unwrap();
             label_map.insert(cblk.label_id, fresh_lbl);
             for cinst in &cblk.instructions {
                 if let Some(old_rid) = cinst.result_id {
-                    let fresh_rid = next_id;
-                    next_id += 1;
+                    let fresh_rid = alloc_spirv_id(&mut next_id).unwrap();
                     id_map.insert(old_rid, fresh_rid);
                     if let Some(mut dec) = spv.decorations.get(&old_rid).cloned() {
                         dec.spec_id = None;
@@ -1874,8 +1870,7 @@ pub(super) fn inline_single_exit_helpers(spv: &mut SpirvModule, entry_id: u32) {
             }
         }
 
-        let after_lbl = next_id;
-        next_id += 1;
+        let after_lbl = alloc_spirv_id(&mut next_id).unwrap();
         let caller_lbl = entry.blocks[blk_idx].label_id;
         let tail_insts = entry.blocks[blk_idx].instructions.split_off(call_idx + 1);
         entry.blocks[blk_idx].instructions.pop(); // remove `OpFunctionCall`
@@ -2024,24 +2019,20 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
         return;
     };
     let mut const_intern: HashMap<(u32, u64), u32> = HashMap::new();
-    let mut next_id = spv.header.bound.max(1);
+    let mut next_id = compute_next_spirv_id(spv);
     for (&id, c) in &spv.consts {
-        next_id = next_id.max(id + 1);
         if let SpirvConst::Scalar { ty_id, bits } = *c {
             const_intern.entry((ty_id, bits)).or_insert(id);
         }
     }
-    for &id in spv.types.keys().chain(spv.global_vars.keys()) {
-        next_id = next_id.max(id + 1);
-    }
     for v in &func.local_vars {
-        next_id = next_id.max(v.id + 1);
+        next_id = next_id.max(v.id.saturating_add(1));
     }
     for blk in &func.blocks {
-        next_id = next_id.max(blk.label_id + 1);
+        next_id = next_id.max(blk.label_id.saturating_add(1));
         for inst in &blk.instructions {
             if let Some(rid) = inst.result_id {
-                next_id = next_id.max(rid + 1);
+                next_id = next_id.max(rid.saturating_add(1));
             }
         }
     }
@@ -2446,12 +2437,28 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
 
             // Clone and constant-fold each iteration directly into `pred`.
             let body_insts = body_blk.instructions.clone();
+            let worst_case_ids = iter_vals
+                .len()
+                .saturating_mul(body_insts.len().saturating_mul(5).saturating_add(1))
+                .saturating_add(1);
+            if u32::try_from(worst_case_ids)
+                .ok()
+                .and_then(|n| next_id.checked_add(n))
+                .is_none()
+            {
+                break;
+            }
             let mut unrolled = Vec::with_capacity(body_insts.len() * iter_vals.len() + 1);
             let mut id_map: HashMap<u32, u32> = HashMap::new();
-            for iv_val in iter_vals {
+            let mut id_exhausted = false;
+            'unroll_iters: for iv_val in iter_vals {
                 id_map.clear();
-                let iv_const_id =
-                    intern_scalar_const(spv, &mut const_intern, &mut next_id, iv_ty, iv_val as u64);
+                let Some(iv_const_id) =
+                    intern_scalar_const(spv, &mut const_intern, &mut next_id, iv_ty, iv_val as u64)
+                else {
+                    id_exhausted = true;
+                    break;
+                };
                 for inst in &body_insts {
                     if inst.op == Op::Load && inst.operands.len() == 3 && inst.operands[2] == iv_var
                     {
@@ -2474,8 +2481,10 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                             id_map.insert(old_rid, folded_id);
                             continue;
                         }
-                        let new_rid = next_id;
-                        next_id += 1;
+                        let Some(new_rid) = alloc_spirv_id(&mut next_id) else {
+                            id_exhausted = true;
+                            break 'unroll_iters;
+                        };
                         cloned.result_id = Some(new_rid);
                         let id_slot = usize::from(cloned.result_type.is_some());
                         cloned.operands[id_slot] = new_rid;
@@ -2488,14 +2497,19 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                     unrolled.push(cloned);
                 }
             }
+            if id_exhausted {
+                break;
+            }
             if iv_used_outside {
-                let final_const_id = intern_scalar_const(
+                let Some(final_const_id) = intern_scalar_const(
                     spv,
                     &mut const_intern,
                     &mut next_id,
                     iv_ty,
                     final_val as u64,
-                );
+                ) else {
+                    break;
+                };
                 unrolled.push(SpirvInst {
                     op: Op::Store,
                     result_type: None,
@@ -3270,13 +3284,22 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
         }
     }
 
-    for gv in spv.global_vars.values() {
-        if matches!(
-            gv.storage_class,
-            StorageClass::StorageBuffer
+    let is_observable_write_sc = |sc: StorageClass| {
+        matches!(
+            sc,
+            StorageClass::PhysicalStorageBuffer
+                | StorageClass::StorageBuffer
                 | StorageClass::Uniform
-                | StorageClass::PhysicalStorageBuffer
-        ) {
+                | StorageClass::Image
+                | StorageClass::AtomicCounter
+                | StorageClass::Workgroup
+                | StorageClass::CrossWorkgroup
+                | StorageClass::Generic
+        )
+    };
+
+    for gv in spv.global_vars.values() {
+        if is_observable_write_sc(gv.storage_class) {
             buf_ptr_ids.insert(gv.id);
         }
     }
@@ -3380,17 +3403,8 @@ pub(super) fn analyze_fragment_shader(spv: &SpirvModule, entry_func_id: u32) -> 
                     if let (Some(rid), Some(rt)) = (inst.result_id, inst.result_type) {
                         if matches!(
                             spv.types.get(&rt),
-                            Some(SpirvType::Pointer {
-                                storage_class: StorageClass::PhysicalStorageBuffer
-                                    | StorageClass::StorageBuffer
-                                    | StorageClass::Uniform
-                                    | StorageClass::Image
-                                    | StorageClass::AtomicCounter
-                                    | StorageClass::Workgroup
-                                    | StorageClass::CrossWorkgroup
-                                    | StorageClass::Generic,
-                                ..
-                            })
+                            Some(SpirvType::Pointer { storage_class, .. })
+                                if is_observable_write_sc(*storage_class)
                         ) {
                             buf_ptr_ids.insert(rid);
                         }

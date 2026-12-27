@@ -2155,6 +2155,113 @@ mod tests {
                 "format {format}"
             );
         }
+
+        // Differential quad-sampler check: pin that fast-path selectors route
+        // 4444 border sampling and gather (including `border_swizzle_enable = 1`)
+        // through `border_color_for_image` without channel/alpha swaps.
+        for format in [
+            super::super::VK_FORMAT_R4G4B4A4_UNORM_PACK16,
+            super::super::VK_FORMAT_B4G4R4A4_UNORM_PACK16,
+        ] {
+            let mut texels = [0xFFFFu16; 4];
+            for (swizzle, border_color, border_swizzle_enable, border_swizzle) in [
+                ([0u8; 4], 2u32, 0u8, [0u8; 4]),     // OPAQUE_BLACK, identity swizzle
+                ([6, 6, 6, 6], 2u32, 0u8, [0u8; 4]), // OPAQUE_BLACK, AAAA swizzle
+                ([5, 4, 3, 6], 2u32, 1u8, [5, 4, 3, 6]), // OPAQUE_BLACK, BGRA + border_swizzle_enable
+                (
+                    [5, 4, 3, 6],
+                    1_000_287_003u32, // FLOAT_CUSTOM_EXT, BGRA + border_swizzle_enable
+                    1u8,
+                    [5, 4, 3, 6],
+                ),
+            ] {
+                let mut desc = Box::new(crate::abi::DescriptorTable::default());
+                let mut img = DescriptorImageBinding {
+                    ptr: texels.as_mut_ptr().cast(),
+                    size: core::mem::size_of_val(&texels) as u64,
+                    width: 2,
+                    height: 2,
+                    depth: 1,
+                    mip_count: 1,
+                    layer_count: 1,
+                    format,
+                    bpp: 2,
+                    samples: 1,
+                    view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
+                    swizzle,
+                    read_texel_fn: Some(super::resolve_texel_read_fn(format)),
+                    ..Default::default()
+                };
+                img.mip_strides[0] = 4;
+                let samp = DescriptorSamplerBinding {
+                    min_filter: 0,
+                    mag_filter: 0,
+                    mipmap_mode: 0,
+                    address_u: 3, // VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
+                    address_v: 3,
+                    address_w: 3,
+                    border_color,
+                    custom_border: [
+                        0.25f32.to_bits(),
+                        0.5f32.to_bits(),
+                        0.75f32.to_bits(),
+                        1.0f32.to_bits(),
+                    ],
+                    border_swizzle_enable,
+                    border_swizzle,
+                    ..Default::default()
+                };
+                let want = border_color_for_image(&img, &samp);
+                desc.images[0][0] = img;
+                desc.samplers[0][0] = samp;
+
+                // Out-of-bounds UV (-1.0, -1.0) hits border color on all 4 lanes.
+                let u4 = [-1.0f32; 4];
+                let v4 = [-1.0f32; 4];
+                let mut out_sample = [f32::NAN; 16];
+                super::super::scalar_ops::vrooom_sample_2d_quad(
+                    &*desc,
+                    0,
+                    0,
+                    u4.as_ptr(),
+                    v4.as_ptr(),
+                    core::ptr::null(),
+                    0,
+                    out_sample.as_mut_ptr(),
+                );
+                for ch in 0..4 {
+                    for lane in 0..4 {
+                        assert_eq!(
+                            out_sample[ch * 4 + lane],
+                            want[ch],
+                            "sample_2d_quad format={format} swiz={swizzle:?} bc={border_color} bse={border_swizzle_enable} ch={ch} lane={lane}"
+                        );
+                    }
+                }
+                for comp in 0..4u32 {
+                    let mut out_gather = [f32::NAN; 16];
+                    super::super::scalar_ops::vrooom_image_gather_quad(
+                        &*desc,
+                        0,
+                        0,
+                        u4.as_ptr(),
+                        v4.as_ptr(),
+                        core::ptr::null(),
+                        comp << 12,
+                        out_gather.as_mut_ptr(),
+                    );
+                    for tap in 0..4 {
+                        for lane in 0..4 {
+                            assert_eq!(
+                                out_gather[tap * 4 + lane],
+                                want[comp as usize],
+                                "gather_quad format={format} swiz={swizzle:?} bc={border_color} bse={border_swizzle_enable} comp={comp} tap={tap} lane={lane}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

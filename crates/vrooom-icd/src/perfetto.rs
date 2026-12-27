@@ -47,9 +47,8 @@
 //!   coordinator thread encodes standard Perfetto `TracePacket` protobufs and dispatches
 //!   them to the file sink and/or `traced` SharedMemoryBuffer.
 
-#![allow(dead_code)]
-
 /// Static trace categories (interned once at sequence start).
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Category {
@@ -61,6 +60,7 @@ pub enum Category {
 }
 
 /// Static trace event / span names (interned once at sequence start -> zero string allocs).
+#[allow(dead_code)]
 #[repr(u16)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EventName {
@@ -96,6 +96,7 @@ pub enum EventName {
 }
 
 /// Native Perfetto `GpuRenderStageEvent` stages (`gpu.renderstages`).
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GpuStage {
@@ -107,6 +108,7 @@ pub enum GpuStage {
 }
 
 /// Hardware queue IDs for `GpuRenderStageEvent`.
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GpuQueue {
@@ -116,6 +118,7 @@ pub enum GpuQueue {
 }
 
 /// Counter tracks emitted in the Perfetto trace.
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CounterKind {
@@ -126,6 +129,7 @@ pub enum CounterKind {
 }
 
 /// Trace verbosity level (`VROOOM_TRACE_LEVEL`).
+#[allow(dead_code)]
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TraceLevel {
@@ -136,6 +140,7 @@ pub enum TraceLevel {
 }
 
 #[cfg(not(feature = "perfetto"))]
+#[allow(dead_code)]
 mod imp {
     use super::*;
 
@@ -780,12 +785,16 @@ mod imp {
 
     #[cfg(target_os = "android")]
     mod atrace {
-        use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+        use core::sync::atomic::{AtomicBool, Ordering};
         use std::ffi::CString;
+        use std::sync::RwLock;
 
         const ATRACE_TAG_GRAPHICS: u64 = 1 << 1;
         static ATRACE_ACTIVE: AtomicBool = AtomicBool::new(false);
-        static MARKER_FD: AtomicI32 = AtomicI32::new(-2);
+        // -2 = uninitialized, -1 = closed / unavailable, >= 0 = open trace_marker FD.
+        // Protected by RwLock so `shutdown()` cannot close the FD while `begin()`/`end()`
+        // are executing `libc::write(fd, ...)` on another thread.
+        static MARKER_FD: RwLock<i32> = RwLock::new(-2);
 
         extern "C" {
             fn __system_property_get(
@@ -794,10 +803,16 @@ mod imp {
             ) -> libc::c_int;
         }
 
-        fn ensure_marker_fd() -> i32 {
-            let cur = MARKER_FD.load(Ordering::Relaxed);
-            if cur != -2 {
-                return cur;
+        fn ensure_marker_fd() -> bool {
+            {
+                let g = MARKER_FD.read().unwrap_or_else(|e| e.into_inner());
+                if *g != -2 {
+                    return *g >= 0;
+                }
+            }
+            let mut g = MARKER_FD.write().unwrap_or_else(|e| e.into_inner());
+            if *g != -2 {
+                return *g >= 0;
             }
             for path in [
                 "/sys/kernel/tracing/trace_marker",
@@ -807,25 +822,13 @@ mod imp {
                     let fd =
                         unsafe { libc::open(cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
                     if fd >= 0 {
-                        match MARKER_FD.compare_exchange(
-                            -2,
-                            fd,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => return fd,
-                            Err(existing) => {
-                                unsafe {
-                                    libc::close(fd);
-                                }
-                                return existing;
-                            }
-                        }
+                        *g = fd;
+                        return true;
                     }
                 }
             }
-            let _ = MARKER_FD.compare_exchange(-2, -1, Ordering::AcqRel, Ordering::Relaxed);
-            -1
+            *g = -1;
+            false
         }
 
         pub fn refresh() {
@@ -845,25 +848,32 @@ mod imp {
                 } else {
                     s.parse::<u64>().unwrap_or(0)
                 };
-                (val & ATRACE_TAG_GRAPHICS) != 0 && ensure_marker_fd() >= 0
+                (val & ATRACE_TAG_GRAPHICS) != 0 && ensure_marker_fd()
             } else {
                 false
             };
-            ATRACE_ACTIVE.store(active, Ordering::Relaxed);
+            ATRACE_ACTIVE.store(active, Ordering::Release);
         }
 
         #[inline(always)]
         pub fn is_active() -> bool {
-            ATRACE_ACTIVE.load(Ordering::Relaxed)
+            ATRACE_ACTIVE.load(Ordering::Acquire)
+        }
+
+        pub fn shutdown() {
+            ATRACE_ACTIVE.store(false, Ordering::Release);
+            let mut g = MARKER_FD.write().unwrap_or_else(|e| e.into_inner());
+            let fd = core::mem::replace(&mut *g, -1);
+            if fd >= 0 {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
         }
 
         #[inline]
         pub fn begin(name: &str) {
             if !is_active() {
-                return;
-            }
-            let fd = MARKER_FD.load(Ordering::Relaxed);
-            if fd < 0 {
                 return;
             }
             let pid = unsafe { libc::getpid() };
@@ -880,8 +890,11 @@ mod imp {
             }
             let _ = w.write_all(&name.as_bytes()[..n]);
             let written = 128 - w.len();
-            unsafe {
-                let _ = libc::write(fd, line.as_ptr() as *const libc::c_void, written);
+            let g = MARKER_FD.read().unwrap_or_else(|e| e.into_inner());
+            if *g >= 0 {
+                unsafe {
+                    let _ = libc::write(*g, line.as_ptr() as *const libc::c_void, written);
+                }
             }
         }
 
@@ -890,18 +903,17 @@ mod imp {
             if !is_active() {
                 return;
             }
-            let fd = MARKER_FD.load(Ordering::Relaxed);
-            if fd < 0 {
-                return;
-            }
             let pid = unsafe { libc::getpid() };
             let mut line = [0u8; 32];
             let mut w = &mut line[..];
             use std::io::Write;
             if write!(w, "E|{}", pid).is_ok() {
                 let written = 32 - w.len();
-                unsafe {
-                    let _ = libc::write(fd, line.as_ptr() as *const libc::c_void, written);
+                let g = MARKER_FD.read().unwrap_or_else(|e| e.into_inner());
+                if *g >= 0 {
+                    unsafe {
+                        let _ = libc::write(*g, line.as_ptr() as *const libc::c_void, written);
+                    }
                 }
             }
         }
@@ -919,6 +931,8 @@ mod imp {
         pub fn begin(_name: &str) {}
         #[inline(always)]
         pub fn end() {}
+        #[inline(always)]
+        pub fn shutdown() {}
     }
 
     // ------------------------------------------------------------------------
@@ -2036,30 +2050,33 @@ mod imp {
     }
 
     extern "C" fn atexit_shutdown() {
-        if SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        flush_current_thread();
-        send_msg(WriterMsg::Shutdown);
-        if let Some(jm) = WRITER_JOIN.get() {
-            if let Ok(mut g) = jm.lock() {
-                if let Some(jh) = g.take() {
-                    let _ = jh.join();
-                }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+                return;
             }
-        }
-        #[cfg(unix)]
-        if let Some(q) = MSG_QUEUE.get() {
-            if let Ok(_g) = q.queue.lock() {
-                WRITER_ALIVE.store(false, Ordering::Release);
-                let fd = q.wake_w.swap(-1, Ordering::AcqRel);
-                if fd >= 0 {
-                    unsafe {
-                        libc::close(fd);
+            flush_current_thread();
+            send_msg(WriterMsg::Shutdown);
+            if let Some(jm) = WRITER_JOIN.get() {
+                if let Ok(mut g) = jm.lock() {
+                    if let Some(jh) = g.take() {
+                        let _ = jh.join();
                     }
                 }
             }
-        }
+            atrace::shutdown();
+            #[cfg(unix)]
+            if let Some(q) = MSG_QUEUE.get() {
+                if let Ok(_g) = q.queue.lock() {
+                    WRITER_ALIVE.store(false, Ordering::Release);
+                    let fd = q.wake_w.swap(-1, Ordering::AcqRel);
+                    if fd >= 0 {
+                        unsafe {
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     // Use ELF `.fini_array` on Linux/Android so shutdown runs cleanly on BOTH `dlclose`
@@ -2196,6 +2213,7 @@ mod imp {
         });
     }
 
+    #[allow(dead_code)]
     pub fn register_thread(name: &str, rank: i32) {
         if INITIALIZED.get().is_none() {
             return;
@@ -2380,6 +2398,7 @@ mod imp {
         }
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn scope_all(cat: Category, name: EventName) -> Scope {
         let pf = level_enabled(TraceLevel::All);

@@ -70,7 +70,15 @@ jobs:
             libwayland-dev \
             libxcb-shm0-dev \
             libxcb1-dev \
+            vulkan-tools \
             wayland-protocols
+
+      - name: Install pinned Rust toolchain (1.96.0)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup default 1.96.0
+          rustc --version
+          cargo --version
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -111,6 +119,20 @@ jobs:
             LICENSE \
             README.md \
             CHANGELOG.md
+
+      - name: Smoke-test extracted release archive
+        env:
+          RAW_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG:-$GITHUB_REF_NAME}"
+          TAG="${TAG//[^A-Za-z0-9._-]/-}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          tar -xzf "dist/vrooom-${TAG}-linux-${ARCH}.tar.gz" -C "$tmp"
+          VK_DRIVER_FILES="$tmp/vrooom_icd.${ARCH}.json" vulkaninfo --summary | tee "$tmp/vulkaninfo.txt"
+          grep -q "VROOOM" "$tmp/vulkaninfo.txt"
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

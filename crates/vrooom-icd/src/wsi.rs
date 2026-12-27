@@ -294,42 +294,12 @@ impl Drop for SwapchainBackend {
     }
 }
 
-#[derive(Copy, Clone)]
-pub struct PastTimingRecordExt {
-    pub present_id: u64,
-    pub target_time: u64,
-    pub stage_mask: sys::VkPresentStageFlagsEXT,
-    pub time_ns: u64,
-    pub time_domain: sys::VkTimeDomainKHR,
-    pub time_domain_id: u64,
-}
-
+#[derive(Default)]
 pub struct SwapchainTimingState {
     pub last_present_id: u64,
     pub last_present_time_ns: u64,
-    pub timing_queue_size: usize,
     pub past_google: VecDeque<sys::VkPastPresentationTimingGOOGLE>,
-    pub past_ext: VecDeque<PastTimingRecordExt>,
-    pub timing_props_counter: u64,
-    pub time_domains_counter: u64,
-    pub hdr_metadata: Option<sys::VkHdrMetadataEXT>,
     pub destroyed: bool,
-}
-
-impl Default for SwapchainTimingState {
-    fn default() -> Self {
-        Self {
-            last_present_id: 0,
-            last_present_time_ns: 0,
-            timing_queue_size: 0,
-            past_google: VecDeque::new(),
-            past_ext: VecDeque::new(),
-            timing_props_counter: 1,
-            time_domains_counter: 1,
-            hdr_metadata: None,
-            destroyed: false,
-        }
-    }
 }
 
 pub struct SwapchainState {
@@ -741,21 +711,10 @@ impl SwapchainState {
         }
     }
 
-    pub fn is_ext_timing_queue_full(&self) -> bool {
-        let t = self.timing.lock().unpoisoned();
-        t.timing_queue_size == 0 || t.past_ext.len() >= t.timing_queue_size
-    }
-
     pub fn record_present(
         &self,
         present_id: Option<u64>,
         google_time: Option<(u32, u64)>,
-        ext_timing: Option<(
-            sys::VkPresentTimingInfoFlagsEXT,
-            u64,
-            u64,
-            sys::VkPresentStageFlagsEXT,
-        )>,
         now_ns: u64,
     ) {
         let mut t = self.timing.lock().unpoisoned();
@@ -780,38 +739,6 @@ impl SwapchainState {
                     earliestPresentTime: actual,
                     presentMargin: 1_000_000,
                 });
-        }
-        if let Some((flags, target_time, time_domain_id, stage_mask)) = ext_timing {
-            let eff_target =
-                if (flags & sys::VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT) != 0 {
-                    t.last_present_time_ns.saturating_add(target_time)
-                } else {
-                    target_time
-                };
-            let actual = actual_present.max(eff_target);
-            actual_present = actual;
-            if t.timing_queue_size > 0 && stage_mask != 0 {
-                while t.past_ext.len() >= t.timing_queue_size {
-                    t.past_ext.pop_front();
-                }
-                let domain = match time_domain_id {
-                    2 => sys::VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT,
-                    3 => sys::VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
-                    _ => sys::VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT,
-                };
-                t.past_ext.push_back(PastTimingRecordExt {
-                    present_id: present_id.unwrap_or(0),
-                    target_time,
-                    stage_mask,
-                    time_ns: actual,
-                    time_domain: domain,
-                    time_domain_id: if time_domain_id == 0 {
-                        1
-                    } else {
-                        time_domain_id
-                    },
-                });
-            }
         }
         t.last_present_time_ns = actual_present;
     }

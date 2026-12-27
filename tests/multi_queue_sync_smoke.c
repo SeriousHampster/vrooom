@@ -263,9 +263,12 @@ int main(void) {
 
     // ---- Test 2: VROOOM cooperative CP-pump regression test ----
     // Vulkan §7.5 restricts device-side vkCmdSetEvent -> vkCmdWaitEvents to a single queue, so
-    // gate this cross-queue reverse-order handoff on VROOOM to verify the CP thread cooperatively
+    // gate this cross-queue reverse-order handoff on VROOOM (and skip under strict VVL sync
+    // validation when VROOOM_SKIP_NEGATIVE_VVL is set) to verify the CP thread cooperatively
     // pumps Q1 without deadlocking even when a misbehaving caller submits WaitEvents on Q0 first.
-    if (is_vrooom) {
+    const char* skip_neg = getenv("VROOOM_SKIP_NEGATIVE_VVL");
+    int run_neg = (!skip_neg || !skip_neg[0] || strcmp(skip_neg, "0") == 0);
+    if (is_vrooom && run_neg) {
         VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
         VkEvent ev = VK_NULL_HANDLE;
         VK_CHECK(vkCreateEvent(dev, &eci, NULL, &ev));

@@ -1920,23 +1920,55 @@ impl<'a> WaveLowerer<'a> {
 
         let bl_u64 = self.fb.ins().uextend(types::I64, base_layer);
         let layer_off = self.fb.ins().imul(bl_u64, layer_stride);
+        let layer_hi = self.fb.ins().umulhi(bl_u64, layer_stride);
+        let mut no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
         let base_off = self.fb.ins().iadd(layer_off, mip_off_u64);
+        let base_no_ovf =
+            self.fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, base_off, layer_off);
+        no_ovf = self.fb.ins().band(no_ovf, base_no_ovf);
         let base_ptr = self.fb.ins().iadd(ptr, base_off);
 
         // Plane capacity check: base_off + (samples - 1) * sample_stride + (mh - 1) * stride + mw * bpp <= size.
         let mh_m1 = self.fb.ins().iadd_imm_u(mh_i32, -1);
         let mh_m1_u64 = self.fb.ins().uextend(types::I64, mh_m1);
         let rows_span = self.fb.ins().imul(mh_m1_u64, stride_u64);
+        let rows_hi = self.fb.ins().umulhi(mh_m1_u64, stride_u64);
+        let rows_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, rows_hi, 0);
+        no_ovf = self.fb.ins().band(no_ovf, rows_no_ovf);
         let mw_u64 = self.fb.ins().uextend(types::I64, mw_i32);
         let bpp_u64 = self.fb.ins().uextend(types::I64, bpp_i32);
         let last_row = self.fb.ins().imul(mw_u64, bpp_u64);
-        let mut plane_end = self.fb.ins().iadd(base_off, rows_span);
-        plane_end = self.fb.ins().iadd(plane_end, last_row);
+        let last_row_hi = self.fb.ins().umulhi(mw_u64, bpp_u64);
+        let last_row_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, last_row_hi, 0);
+        no_ovf = self.fb.ins().band(no_ovf, last_row_no_ovf);
+        let pe1 = self.fb.ins().iadd(base_off, rows_span);
+        let pe1_no_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, pe1, base_off);
+        no_ovf = self.fb.ins().band(no_ovf, pe1_no_ovf);
+        let mut plane_end = self.fb.ins().iadd(pe1, last_row);
+        let pe2_no_ovf = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_end, pe1);
+        no_ovf = self.fb.ins().band(no_ovf, pe2_no_ovf);
         if allow_msaa {
             let sm1 = self.fb.ins().iadd_imm_u(samples_i32, -1);
             let sm1_u64 = self.fb.ins().uextend(types::I64, sm1);
             let s_span = self.fb.ins().imul(sm1_u64, sample_stride_u64);
-            plane_end = self.fb.ins().iadd(plane_end, s_span);
+            let s_hi = self.fb.ins().umulhi(sm1_u64, sample_stride_u64);
+            let s_no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, s_hi, 0);
+            no_ovf = self.fb.ins().band(no_ovf, s_no_ovf);
+            let prev_end = plane_end;
+            plane_end = self.fb.ins().iadd(prev_end, s_span);
+            let pe3_no_ovf =
+                self.fb
+                    .ins()
+                    .icmp(IntCC::UnsignedGreaterThanOrEqual, plane_end, prev_end);
+            no_ovf = self.fb.ins().band(no_ovf, pe3_no_ovf);
         }
 
         let ptr_ok = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ptr, 0);
@@ -1969,6 +2001,7 @@ impl<'a> WaveLowerer<'a> {
             .icmp(IntCC::UnsignedGreaterThanOrEqual, stride_u64, last_row);
 
         let mut ok = self.fb.ins().band(valid, ptr_ok);
+        ok = self.fb.ins().band(ok, no_ovf);
         ok = self.fb.ins().band(ok, layout_ok);
         ok = self.fb.ins().band(ok, pixel_stride_ok);
         ok = self.fb.ins().band(ok, cached_ok);

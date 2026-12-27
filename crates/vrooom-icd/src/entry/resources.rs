@@ -2957,23 +2957,64 @@ impl VrooomDriver {
         if device.is_null() || p_create_info.is_null() || p_render_pass.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        const MAX_RP_ATTACHMENTS: usize = 1024;
+        const MAX_RP_SUBPASSES: usize = 256;
         let info = &*p_create_info;
         let att_count = if info.pAttachments.is_null() {
             0
         } else {
             info.attachmentCount as usize
         };
+        let sp_count_req = if info.pSubpasses.is_null() {
+            0
+        } else {
+            info.subpassCount as usize
+        };
+        if att_count > MAX_RP_ATTACHMENTS || sp_count_req > MAX_RP_SUBPASSES {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let mut attachment_formats = Vec::new();
+        let mut attachment_load_ops = Vec::new();
+        let mut attachment_store_ops = Vec::new();
+        let mut attachment_stencil_load_ops = Vec::new();
+        let mut attachment_stencil_store_ops = Vec::new();
+        let mut attachment_is_depth_stencil = Vec::new();
+        let mut attachment_used = Vec::new();
+        let mut subpasses = Vec::new();
+        if attachment_formats.try_reserve_exact(att_count).is_err()
+            || attachment_load_ops.try_reserve_exact(att_count).is_err()
+            || attachment_store_ops.try_reserve_exact(att_count).is_err()
+            || attachment_stencil_load_ops
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_stencil_store_ops
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_is_depth_stencil
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_used.try_reserve_exact(att_count).is_err()
+            || subpasses.try_reserve_exact(sp_count_req.max(1)).is_err()
+        {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        attachment_load_ops.resize(att_count, sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        attachment_store_ops.resize(att_count, sys::VK_ATTACHMENT_STORE_OP_STORE);
+        attachment_stencil_load_ops.resize(att_count, sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        attachment_stencil_store_ops.resize(att_count, sys::VK_ATTACHMENT_STORE_OP_STORE);
+        attachment_is_depth_stencil.resize(att_count, false);
+        attachment_used.resize(att_count, false);
         let mut rp = RenderPassState {
             attachment_count: att_count,
-            attachment_formats: Vec::with_capacity(att_count),
-            attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
-            attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
-            attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
-            attachment_stencil_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
-            attachment_is_depth_stencil: vec![false; att_count],
-            attachment_used: vec![false; att_count],
+            attachment_formats,
+            attachment_load_ops,
+            attachment_store_ops,
+            attachment_stencil_load_ops,
+            attachment_stencil_store_ops,
+            attachment_is_depth_stencil,
+            attachment_used,
             subpass_count: 0,
-            subpasses: Vec::new(),
+            subpasses,
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);
@@ -3080,23 +3121,64 @@ impl VrooomDriver {
         if device.is_null() || p_create_info.is_null() || p_render_pass.is_null() {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
         }
+        const MAX_RP_ATTACHMENTS: usize = 1024;
+        const MAX_RP_SUBPASSES: usize = 256;
         let info = &*p_create_info;
         let att_count = if info.pAttachments.is_null() {
             0
         } else {
             info.attachmentCount as usize
         };
+        let sp_count_req = if info.pSubpasses.is_null() {
+            0
+        } else {
+            info.subpassCount as usize
+        };
+        if att_count > MAX_RP_ATTACHMENTS || sp_count_req > MAX_RP_SUBPASSES {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let mut attachment_formats = Vec::new();
+        let mut attachment_load_ops = Vec::new();
+        let mut attachment_store_ops = Vec::new();
+        let mut attachment_stencil_load_ops = Vec::new();
+        let mut attachment_stencil_store_ops = Vec::new();
+        let mut attachment_is_depth_stencil = Vec::new();
+        let mut attachment_used = Vec::new();
+        let mut subpasses = Vec::new();
+        if attachment_formats.try_reserve_exact(att_count).is_err()
+            || attachment_load_ops.try_reserve_exact(att_count).is_err()
+            || attachment_store_ops.try_reserve_exact(att_count).is_err()
+            || attachment_stencil_load_ops
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_stencil_store_ops
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_is_depth_stencil
+                .try_reserve_exact(att_count)
+                .is_err()
+            || attachment_used.try_reserve_exact(att_count).is_err()
+            || subpasses.try_reserve_exact(sp_count_req.max(1)).is_err()
+        {
+            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        attachment_load_ops.resize(att_count, sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        attachment_store_ops.resize(att_count, sys::VK_ATTACHMENT_STORE_OP_STORE);
+        attachment_stencil_load_ops.resize(att_count, sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+        attachment_stencil_store_ops.resize(att_count, sys::VK_ATTACHMENT_STORE_OP_STORE);
+        attachment_is_depth_stencil.resize(att_count, false);
+        attachment_used.resize(att_count, false);
         let mut rp = RenderPassState {
             attachment_count: att_count,
-            attachment_formats: Vec::with_capacity(att_count),
-            attachment_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
-            attachment_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
-            attachment_stencil_load_ops: vec![sys::VK_ATTACHMENT_LOAD_OP_DONT_CARE; att_count],
-            attachment_stencil_store_ops: vec![sys::VK_ATTACHMENT_STORE_OP_STORE; att_count],
-            attachment_is_depth_stencil: vec![false; att_count],
-            attachment_used: vec![false; att_count],
+            attachment_formats,
+            attachment_load_ops,
+            attachment_store_ops,
+            attachment_stencil_load_ops,
+            attachment_stencil_store_ops,
+            attachment_is_depth_stencil,
+            attachment_used,
             subpass_count: 0,
-            subpasses: Vec::new(),
+            subpasses,
         };
         for i in 0..att_count {
             let att = &*info.pAttachments.add(i);

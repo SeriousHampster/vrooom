@@ -33,7 +33,7 @@ VK_DRIVER_FILES="$HOME/.local/lib/vrooom/vrooom_icd.x86_64.json" vulkaninfo --su
 ```bash
 sudo install -Dm755 libvulkan_vrooom.so /usr/local/lib/libvulkan_vrooom.so
 sudo mkdir -p /usr/share/vulkan/icd.d
-sed "s|./libvulkan_vrooom.so|/usr/local/lib/libvulkan_vrooom.so|g" \
+sed "s|\./libvulkan_vrooom\.so|/usr/local/lib/libvulkan_vrooom.so|g" \
     vrooom_icd.x86_64.json | sudo tee /usr/share/vulkan/icd.d/vrooom_icd.x86_64.json >/dev/null
 ```
 

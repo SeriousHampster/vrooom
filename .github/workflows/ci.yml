@@ -59,6 +59,20 @@ jobs:
             exit 1
           fi
 
+      - name: Check for unapproved agent-instruction files
+        run: |
+          bad="$(git ls-files | grep -iE '(^.+/AGENTS\.md$|(^|/)(AGENTS\.override\.md|CLAUDE(\.local)?\.md|GEMINI\.md|\.cursorrules|\.windsurfrules|\.clinerules)$|(^|/)(\.cursor/rules|\.claude|\.github/instructions)/|(^|/)\.github/copilot-instructions\.md$)' || true)"
+          if [[ -n "$bad" ]]; then
+            echo "ERROR: unapproved third-party agent-instruction file(s) detected:" >&2
+            printf '%s\n' "$bad" >&2
+            exit 1
+          fi
+
+      - name: Install pinned Rust toolchain (1.96.0)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt
+          rustup default 1.96.0
+
       - name: Check Rust formatting (cargo fmt --all -- --check)
         run: |
           cargo fmt --all -- --check
@@ -99,6 +113,11 @@ jobs:
             libxcb1-dev \
             vulkan-tools \
             wayland-protocols
+
+      - name: Install pinned Rust toolchain (1.96.0)
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component clippy
+          rustup default 1.96.0
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -163,6 +182,7 @@ jobs:
 
       - name: Verify Vulkan Loader ICD enumeration
         run: |
+          set -euo pipefail
           VK_DRIVER_FILES="$PWD/vrooom_icd_release.json" vulkaninfo --summary | tee /tmp/vulkaninfo.txt
           grep -q "VROOOM" /tmp/vulkaninfo.txt
 

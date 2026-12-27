@@ -1280,11 +1280,13 @@ impl GraphicsArena {
         stat_fs_ran: &mut u64,
         stat_ds_surv: &mut u64,
     ) {
-        if MSAA {
-            if (state.sample_mask & 0xF) == 0 {
-                return;
-            }
-        } else if (state.sample_mask & 1) == 0 {
+        let n_samples = if MSAA {
+            state.rasterization_samples.clamp(1, 4)
+        } else {
+            1
+        };
+        let valid_sm = (1u32 << n_samples) - 1;
+        if (state.sample_mask & valid_sm) == 0 {
             return;
         }
 
@@ -1759,7 +1761,7 @@ impl GraphicsArena {
                             &state.sample_locations,
                         )
                     };
-                    let sm = (state.sample_mask & 0xF) as u8;
+                    let sm = (state.sample_mask & valid_sm) as u8;
                     if sm != 0xF && eval.live_mask != 0 {
                         let mut new_live = 0u64;
                         let mut new_exec = 0u64;
@@ -1921,7 +1923,7 @@ impl GraphicsArena {
                 }
 
                 if tile_wrote_depth {
-                    let full_tile = tile_written_count == if MSAA { 256 } else { 64 };
+                    let full_tile = tile_written_count == if MSAA { 64 * n_samples } else { 64 };
                     unsafe {
                         self.hiz
                             .update_tile(tile_idx, tile_z_min, tile_z_max, full_tile);

@@ -129,7 +129,6 @@ struct SmbPool {
 
 struct ActiveChunk {
     page_idx: usize,
-    writer_id: u16,
     target_buffer: u32,
     write_off: usize, // offset within chunk payload (starts at 0)
     packet_count: u16,
@@ -327,7 +326,6 @@ impl SmbPool {
                 pkts_a.store(initial_flags << 10, Ordering::Release);
                 return Some(ActiveChunk {
                     page_idx,
-                    writer_id,
                     target_buffer,
                     write_off: 0,
                     packet_count: 0,

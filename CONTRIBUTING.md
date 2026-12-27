@@ -40,9 +40,10 @@ Before opening a pull request, please verify that the workspace formats cleanly,
 
 ```bash
 cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 RUSTFLAGS="-D warnings" cargo check --locked --workspace --all-targets
-RUSTFLAGS="-D warnings" cargo check --locked -p vrooom-icd --no-default-features
+RUSTFLAGS="-D warnings" cargo check --locked -p vrooom-icd --all-targets --no-default-features
 cargo build --workspace --release
 VROOOM_VERIFY_IR=1 cargo test --workspace --release
 ./scripts/run_vk_tests.sh --driver vrooom --suite local

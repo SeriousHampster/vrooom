@@ -19,6 +19,11 @@ VROOOM (**Vulkan Rust Out-of-Order Machine**) is a pure-Rust software Vulkan 1.4
 ## Build & Test Commands
 
 ```bash
+# Formatting & Clippy (matches CI; run before opening a PR)
+cargo fmt --all -- --check
+cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
 # Fast workspace check with all features & warnings-as-errors (matches CI)
 RUSTFLAGS="-D warnings" cargo check --workspace --all-targets --all-features
 
@@ -29,7 +34,7 @@ RUSTFLAGS="-D warnings" cargo test --release --workspace --all-features
 # Debug unit tests (catches alignment/overflow assertions, e.g. from_raw_parts)
 cargo test -p vrooom-vk -p vrooom-spirv -p vrooom-sched -p vrooom-cmd -p vrooom-rast -p vrooom-rop -p vrooom-tex
 
-# Build release ICD & run 19 local C E2E smoke tests
+# Build release ICD & run the local C E2E smoke suite
 cargo build --release -p vrooom-icd
 ./scripts/run_vk_tests.sh --driver vrooom --suite local
 
@@ -65,3 +70,7 @@ cargo build --release -p vrooom-icd
      - 1-byte misaligned pointers (`ptr.add(1)`), sub-vector tail widths (`count < 4`), and border non-clobbering,
      - Partial execution/write masks, strided views, active vs. inactive fast-clear planes, and all wave widths (`W ∈ {4, 16, 64}`) / subgroup sizes.
    - **Coupled Update Rule**: Whenever a Vulkan spec fix or bug fix touches a fallback path, grep for and update every corresponding fast path, SIMD kernel, and JIT-inline emitter in the same PR (e.g., `scalar_ops.rs` <-> `quad_fast.rs` <-> `wave_simd.rs` <-> `sampler_jit.rs` <-> `compiler/image.rs`, and `vrooom-rop/src/rop/formats.rs` <-> `vrooom-tex/src/texture/formats.rs`). Never fix only the fallback and leave a specialized path silently divergent.
+8. **Governance, Security Scrutiny & Feature Coherence**:
+   - External PRs must not modify `AGENTS.md` or add alternative agent-instruction files (`CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`); any change to `AGENTS.md`, `.github/workflows/`, `crates/vrooom-icd/build.rs`, or `scripts/` requires explicit human maintainer review and prompt-injection / CI-escalation scrutiny.
+   - Never weaken or bypass `validate_for_jit()`, `--features hardened` checks, `nm -D` 3-symbol export checks, `VkConformanceVersion == 0.0.0.0`, or CI lint gates to satisfy a test.
+   - Keep `DEVICE_EXTENSIONS`, `fill_feature_struct_node` / `validate_device_create_features`, and `tools/vrooom_compat_layer/vrooom_compat_layer.c` in 1:1 lockstep whenever changing extensions or features.

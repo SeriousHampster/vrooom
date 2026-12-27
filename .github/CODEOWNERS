@@ -1,0 +1,14 @@
+# Maintainer review required for agent instructions, security policy,
+# CI/release workflows, dependency/build manifests, build scripts, and automation scripts.
+AGENTS.md @SeriousHampster
+build.rs @SeriousHampster
+/CONTRIBUTING.md @SeriousHampster
+/SECURITY.md @SeriousHampster
+/.github/ @SeriousHampster
+/.cargo/ @SeriousHampster
+/Cargo.toml @SeriousHampster
+/Cargo.lock @SeriousHampster
+/fuzz/Cargo.toml @SeriousHampster
+/fuzz/Cargo.lock @SeriousHampster
+/Android.bp @SeriousHampster
+/scripts/ @SeriousHampster

@@ -664,10 +664,7 @@ impl SpirvModule {
                         if let Some(mode) = ExecutionMode::from_u32(ops[1]) {
                             match mode {
                                 ExecutionMode::LocalSize if ops.len() >= 5 => {
-                                    local_sizes.insert(
-                                        ep_id,
-                                        [ops[2].max(1), ops[3].max(1), ops[4].max(1)],
-                                    );
+                                    local_sizes.insert(ep_id, [ops[2], ops[3], ops[4]]);
                                 }
                                 ExecutionMode::LocalSizeId if ops.len() >= 5 => {
                                     local_size_ids.insert(ep_id, [ops[2], ops[3], ops[4]]);
@@ -1234,13 +1231,17 @@ impl SpirvModule {
         let mut wg_size_builtin: Option<[u32; 3]> = None;
         for (&cid, dec) in &module.decorations {
             if dec.builtin == Some(BuiltIn::WorkgroupSize) {
-                if let Some(SpirvConst::Composite { constituents, .. }) = module.consts.get(&cid) {
-                    if constituents.len() >= 3 {
-                        let x = module.const_as_u32(constituents[0]).unwrap_or(1).max(1);
-                        let y = module.const_as_u32(constituents[1]).unwrap_or(1).max(1);
-                        let z = module.const_as_u32(constituents[2]).unwrap_or(1).max(1);
+                match module.consts.get(&cid) {
+                    Some(SpirvConst::Composite { constituents, .. }) if constituents.len() >= 3 => {
+                        let x = module.const_as_u32(constituents[0]).unwrap_or(0);
+                        let y = module.const_as_u32(constituents[1]).unwrap_or(0);
+                        let z = module.const_as_u32(constituents[2]).unwrap_or(0);
                         wg_size_builtin = Some([x, y, z]);
                     }
+                    Some(SpirvConst::Null { .. }) => {
+                        wg_size_builtin = Some([0, 0, 0]);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1249,9 +1250,9 @@ impl SpirvModule {
         let resolved_ls_ids: HashMap<u32, [u32; 3]> = local_size_ids
             .into_iter()
             .map(|(ep_id, [x_id, y_id, z_id])| {
-                let x = module.const_as_u32(x_id).unwrap_or(1).max(1);
-                let y = module.const_as_u32(y_id).unwrap_or(1).max(1);
-                let z = module.const_as_u32(z_id).unwrap_or(1).max(1);
+                let x = module.const_as_u32(x_id).unwrap_or(0);
+                let y = module.const_as_u32(y_id).unwrap_or(0);
+                let z = module.const_as_u32(z_id).unwrap_or(0);
                 (ep_id, [x, y, z])
             })
             .collect();
@@ -1266,7 +1267,7 @@ impl SpirvModule {
             }
             if ep.model == ExecutionModel::GLCompute {
                 if let Some(ls) = wg_size_builtin {
-                    ep.local_size = [ls[0].max(1), ls[1].max(1), ls[2].max(1)];
+                    ep.local_size = ls;
                 }
             }
             if let Some(&gi) = geom_inputs.get(&ep.func_id) {
@@ -2446,16 +2447,14 @@ impl SpirvModule {
                     // Validate BOTH true and false vector operands upfront regardless of mask bits.
                     let get_vec_lane = |arg_id: u32| -> Option<Option<&[u32]>> {
                         match self.consts.get(&arg_id)? {
-                            SpirvConst::Composite { constituents, .. }
-                                if constituents.len() == count_usize =>
-                            {
+                            SpirvConst::Composite {
+                                ty_id,
+                                constituents,
+                            } if *ty_id == res_ty && constituents.len() == count_usize => {
                                 Some(Some(constituents.as_slice()))
                             }
                             SpirvConst::Null { ty_id } | SpirvConst::Undef { ty_id }
-                                if matches!(
-                                    self.types.get(ty_id),
-                                    Some(SpirvType::Vector { count: c, .. }) if *c == count
-                                ) =>
+                                if *ty_id == res_ty =>
                             {
                                 Some(None)
                             }
@@ -6478,7 +6477,15 @@ mod tests {
 
     #[test]
     fn rejects_unbounded_compute_local_size() {
-        for bad_ls in [[65536u32, 65536, 1], [32, 32, 2], [1, 1, 65], [1025, 1, 1]] {
+        for bad_ls in [
+            [0u32, 1, 1],
+            [1, 0, 1],
+            [1, 1, 0],
+            [65536, 65536, 1],
+            [32, 32, 2],
+            [1, 1, 65],
+            [1025, 1, 1],
+        ] {
             let mut w = base_header(16);
             w.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
             w.extend(mk_inst(
@@ -6503,6 +6510,80 @@ mod tests {
                 Err(SpirvValidationError::ComputeWorkgroupSizeExceeded { local_size: bad_ls })
             );
         }
+
+        // LocalSizeId with a zero-valued constant must also be rejected (not clamped to 1).
+        let mut w_id = base_header(16);
+        w_id.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_id.extend(mk_inst(
+            Op::ExecutionModeId,
+            &[3, ExecutionMode::LocalSizeId as u32, 6, 7, 7],
+        ));
+        w_id.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_id.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_id.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_id.extend(mk_inst(Op::Constant, &[5, 6, 0]));
+        w_id.extend(mk_inst(Op::Constant, &[5, 7, 1]));
+        w_id.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_id.extend(mk_inst(Op::Label, &[4]));
+        w_id.extend(mk_inst(Op::Return, &[]));
+        w_id.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_id = SpirvModule::from_words(&w_id).unwrap();
+        assert_eq!(
+            m_id.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [0, 1, 1]
+            })
+        );
+
+        // BuiltIn::WorkgroupSize constant with a zero component must also be rejected.
+        let mut w_wg = base_header(16);
+        w_wg.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_wg.extend(mk_inst(
+            Op::Decorate,
+            &[9, Decoration::BuiltIn as u32, BuiltIn::WorkgroupSize as u32],
+        ));
+        w_wg.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_wg.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_wg.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_wg.extend(mk_inst(Op::TypeVector, &[8, 5, 3]));
+        w_wg.extend(mk_inst(Op::Constant, &[5, 6, 0]));
+        w_wg.extend(mk_inst(Op::Constant, &[5, 7, 1]));
+        w_wg.extend(mk_inst(Op::ConstantComposite, &[8, 9, 7, 6, 7]));
+        w_wg.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_wg.extend(mk_inst(Op::Label, &[4]));
+        w_wg.extend(mk_inst(Op::Return, &[]));
+        w_wg.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_wg = SpirvModule::from_words(&w_wg).unwrap();
+        assert_eq!(
+            m_wg.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [1, 0, 1]
+            })
+        );
+
+        // BuiltIn::WorkgroupSize decorated on OpConstantNull %uvec3 must also be rejected.
+        let mut w_wg_null = base_header(16);
+        w_wg_null.extend(mk_inst(Op::EntryPoint, &[5, 3, 0x6e69616d, 0]));
+        w_wg_null.extend(mk_inst(
+            Op::Decorate,
+            &[9, Decoration::BuiltIn as u32, BuiltIn::WorkgroupSize as u32],
+        ));
+        w_wg_null.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_wg_null.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_wg_null.extend(mk_inst(Op::TypeInt, &[5, 32, 0]));
+        w_wg_null.extend(mk_inst(Op::TypeVector, &[8, 5, 3]));
+        w_wg_null.extend(mk_inst(Op::ConstantNull, &[8, 9]));
+        w_wg_null.extend(mk_inst(Op::Function, &[1, 3, 0, 2]));
+        w_wg_null.extend(mk_inst(Op::Label, &[4]));
+        w_wg_null.extend(mk_inst(Op::Return, &[]));
+        w_wg_null.extend(mk_inst(Op::FunctionEnd, &[]));
+        let m_wg_null = SpirvModule::from_words(&w_wg_null).unwrap();
+        assert_eq!(
+            m_wg_null.validate_for_jit(),
+            Err(SpirvValidationError::ComputeWorkgroupSizeExceeded {
+                local_size: [0, 0, 0]
+            })
+        );
     }
 
     #[test]

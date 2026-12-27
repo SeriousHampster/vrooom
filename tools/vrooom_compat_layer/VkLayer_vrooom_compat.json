@@ -1,11 +1,20 @@
 {
-    "file_format_version": "1.0.0",
+    "file_format_version": "1.1.2",
     "layer": {
         "name": "VK_LAYER_VROOOM_compat",
         "type": "GLOBAL",
         "library_path": "./libVkLayer_vrooom_compat.so",
         "api_version": "1.4.369",
         "implementation_version": "1",
-        "description": "Masks Lavapipe extensions, features, and MSAA limits to match VROOOM capabilities for portable GFXReconstruct capture"
+        "description": "Masks host GPU / Lavapipe extensions, features, and limits to match VROOOM capabilities for portable GFXReconstruct capture",
+        "enable_environment": {
+            "VROOOM_COMPAT_LAYER": "1"
+        },
+        "disable_environment": {
+            "DISABLE_VROOOM_COMPAT_LAYER": "1"
+        },
+        "pre_instance_functions": {
+            "vkEnumerateInstanceExtensionProperties": "compat_PreInstanceEnumerateInstanceExtensionProperties"
+        }
     }
 }

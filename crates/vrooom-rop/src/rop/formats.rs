@@ -365,11 +365,10 @@ pub fn combine_resolve_min_max(
         }
         _ => {
             for k in 0..4 {
-                out[k] = if is_min {
-                    a[k].min(b[k])
-                } else {
-                    a[k].max(b[k])
-                };
+                // Canonicalize signaling NaNs so AArch64 FMINNM/FMAXNM match x86-64 IEEE min/max.
+                let ak = if a[k].is_nan() { f32::NAN } else { a[k] };
+                let bk = if b[k].is_nan() { f32::NAN } else { b[k] };
+                out[k] = if is_min { ak.min(bk) } else { ak.max(bk) };
             }
         }
     }

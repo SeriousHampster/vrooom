@@ -697,7 +697,8 @@ mod tests {
         // Bits above 31 (reserved for the next dynamic states) survive the
         // pipeline-binary round trip instead of truncating to u32.
         let mut part = GraphicsPipelineLibraryPart::default();
-        part.dynamic_state_mask = DYN_POLYGON_MODE_EXT | (1u64 << 32) | (1u64 << 63);
+        part.dynamic_state_mask =
+            DYN_POLYGON_MODE_EXT | DYN_COLOR_WRITE_MASK_EXT | (1u64 << 33) | (1u64 << 63);
         let encoded = serialize_graphics_binary(&part);
         let decoded = deserialize_graphics_binary(&encoded).expect("valid graphics binary");
         assert_eq!(decoded.dynamic_state_mask, part.dynamic_state_mask);

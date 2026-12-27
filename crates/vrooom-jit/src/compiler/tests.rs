@@ -4952,6 +4952,86 @@ fn f16_products_round_before_widening() {
 }
 
 #[test]
+fn f16_rtz_products_and_rem_mod_fract_mix_smoothstep() {
+    // Under RoundingModeRTZ 16, matrix/dot products and OpFMod/Fract/FMix/SmoothStep
+    // must truncate toward zero to binary16 before widening to FP32.
+    let spv = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+        #extension GL_EXT_spirv_intrinsics : require
+        spirv_execution_mode(capabilities = [4468], 4463, 16); // RoundingModeRTZ
+        layout(local_size_x = 4) in;
+        layout(std430, binding = 0) writeonly buffer Data { float out_vals[8]; };
+        void main() {
+            if (gl_LocalInvocationIndex != 0u) return;
+            // 293 * 7 = 2051 (odd-neighbor midpoint between 2050 and 2052 in FP16:
+            // RTE rounds to 2052, RTZ truncates to 2050).
+            float16_t a = float16_t(293.0);
+            float16_t b = float16_t(7.0);
+            f16vec2 v = f16vec2(a, 0.0hf);
+            f16vec2 w = f16vec2(b, 0.0hf);
+            f16mat2 m = f16mat2(v, f16vec2(0.0hf, 1.0hf));
+            f16mat2 n = f16mat2(w, f16vec2(0.0hf, 1.0hf));
+            precise f16mat2 mm = m * n;
+            precise float16_t d = dot(v, w);
+            // mod(1.0hf, -4096.0hf) = -4095.0 -> FP16 RTZ = -4094.0 (vs -4096.0 RTE).
+            precise float16_t fm = mod(1.0hf, -4096.0hf);
+            // fract(-2^-14) = 1.0 - 2^-14 -> FP16 RTZ = 1.0 - 2^-11 (vs 1.0 RTE).
+            precise float16_t fr = fract(float16_t(-6.103515625e-5));
+            // mix(2050.0hf, 2054.0hf, 0.25hf) = 2051.0 -> FP16 RTZ = 2050.0 (vs 2052.0 RTE).
+            precise float16_t mx = mix(2050.0hf, 2054.0hf, 0.25hf);
+            // smoothstep(0.0hf, 3.0hf, 1.0hf) = (1/3)^2 * (3 - 2/3) = 7/27 -> RTZ.
+            precise float16_t sm = smoothstep(0.0hf, 3.0hf, 1.0hf);
+            out_vals[0] = float(mm[0][0]);
+            out_vals[1] = float(d);
+            out_vals[2] = float(fm);
+            out_vals[3] = float(fr);
+            out_vals[4] = float(mx);
+            out_vals[5] = float(sm);
+        }"#,
+    );
+    let cs = compile_compute_shader(&spv, "main").unwrap();
+    let mut desc = Box::new(DescriptorTable::default());
+    let mut out_vals = [0.0f32; 8];
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: out_vals.as_mut_ptr().cast(),
+        size: std::mem::size_of_val(&out_vals) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 4,
+        exec_mask: 0xF,
+        local_size: cs.local_size,
+        num_workgroups: [1; 3],
+        descriptors: &*desc,
+        ..unsafe { core::mem::zeroed() }
+    };
+    assert_eq!(unsafe { (cs.entry_fn)(&mut ctx) }, 0);
+    let rtz = |x: f32| crate::f16_to_f32_bits(crate::texture::vrooom_f32_to_f16_rtz(x) as u16);
+    assert_eq!(
+        out_vals[0], 2050.0,
+        "RTZ f16 matmul 293*7 -> 2050 (vs 2052 RTE)"
+    );
+    assert_eq!(
+        out_vals[1], 2050.0,
+        "RTZ f16 dot 293*7 -> 2050 (vs 2052 RTE)"
+    );
+    assert_eq!(out_vals[2], -4094.0, "RTZ f16 mod(1, -4096) -> -4094");
+    assert_eq!(
+        out_vals[3],
+        rtz(1.0 - 6.103515625e-5),
+        "RTZ f16 fract(-2^-14) -> 1 - 2^-11"
+    );
+    assert_eq!(out_vals[4], 2050.0, "RTZ f16 mix -> 2050 (vs 2052 RTE)");
+    assert_eq!(
+        out_vals[5],
+        rtz((1.0f32 / 3.0) * (1.0f32 / 3.0) * (3.0 - 2.0 * (1.0f32 / 3.0))),
+        "RTZ f16 smoothstep(0, 3, 1)"
+    );
+}
+
+#[test]
 fn v5_4_float_controls_rte_f16_fma() {
     // V5-4 regression: RoundingModeRTE 16 (without SignedZeroInfNanPreserve) must enable
     // uses_float_controls and round intermediate FP16 FMA/add results to FP16.

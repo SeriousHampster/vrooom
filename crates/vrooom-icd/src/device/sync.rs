@@ -646,8 +646,7 @@ impl FenceState {
                 wn.notify_all();
             }
             true
-        } else {
-            // OPAQUE_FD_BIT
+        } else if handle_type == sys::VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT && fd >= 0 {
             let Some(ptr) = map_fence_memfd(fd) else {
                 return false;
             };
@@ -681,6 +680,8 @@ impl FenceState {
                 wn.notify_all();
             }
             true
+        } else {
+            false
         }
     }
 }
@@ -1185,6 +1186,10 @@ impl SemaphoreState {
             return true;
         }
         let is_sync_fd = handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        let is_opaque_fd = handle_type == sys::VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        if !is_sync_fd && !is_opaque_fd {
+            return false;
+        }
         if !is_sync_fd && fd < 0 {
             return false;
         }

@@ -2118,7 +2118,7 @@ impl VrooomDriver {
     }
 
     // ------------------------------------------------------------------------
-    // Pipeline Binaries (`VK_KHR_pipeline_binary`) & Device Fault (`VK_KHR/EXT_device_fault`)
+    // Pipeline Binaries (`VK_KHR_pipeline_binary`)
     // ------------------------------------------------------------------------
 
     pub(crate) unsafe fn get_pipeline_key_khr(
@@ -2359,47 +2359,6 @@ impl VrooomDriver {
         let pipes = dev.pools.pipelines.lock().unpoisoned();
         if let Some(ps) = pipes.get(ph.slot(), ph.generation()) {
             *ps.captured_binary.lock().unpoisoned() = None;
-        }
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_device_fault_reports_khr(
-        _device: sys::VkDevice,
-        timeout: u64,
-        p_fault_counts: *mut u32,
-        _p_fault_info: *mut sys::VkDeviceFaultInfoKHR,
-    ) -> sys::VkResult {
-        if !p_fault_counts.is_null() {
-            *p_fault_counts = 0;
-        }
-        if timeout > 0 && timeout < u64::MAX {
-            thread::sleep(Duration::from_nanos(timeout.min(10_000_000)));
-        }
-        sys::VK_TIMEOUT
-    }
-
-    pub(crate) unsafe fn get_device_fault_debug_info_khr(
-        _device: sys::VkDevice,
-        p_debug_info: *mut sys::VkDeviceFaultDebugInfoKHR,
-    ) -> sys::VkResult {
-        if !p_debug_info.is_null() {
-            (*p_debug_info).vendorBinarySize = 0;
-        }
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_device_fault_info_ext(
-        _device: sys::VkDevice,
-        p_fault_counts: *mut sys::VkDeviceFaultCountsEXT,
-        p_fault_info: *mut sys::VkDeviceFaultInfoEXT,
-    ) -> sys::VkResult {
-        if !p_fault_counts.is_null() {
-            (*p_fault_counts).addressInfoCount = 0;
-            (*p_fault_counts).vendorInfoCount = 0;
-            (*p_fault_counts).vendorBinarySize = 0;
-        }
-        if !p_fault_info.is_null() {
-            write_vk_string(&mut (*p_fault_info).description, "No device faults");
         }
         sys::VK_SUCCESS
     }

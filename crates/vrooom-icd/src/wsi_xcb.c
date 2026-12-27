@@ -321,7 +321,8 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
         return -1;
     }
     VrooomXcbImage *img = &sc->images[index];
-    if (img->is_shm && !sc->needs_rb_swizzle && !sc->is_fp16 && !sc->is_a2b10g10r10) {
+    if (img->is_shm && !sc->needs_rb_swizzle && !sc->is_fp16 && !sc->is_a2b10g10r10 &&
+        sc->depth != 30) {
         uint16_t total_w = (uint16_t)(sc->stride / 4u);
         xcb_shm_put_image(
             sc->conn,
@@ -363,11 +364,24 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
                 uint8_t *drow = sc->swizzle_buf + (size_t)r * (size_t)row_bytes;
                 if (sc->is_fp16) {
                     const uint16_t *hrow = (const uint16_t *)srow;
-                    for (uint32_t x = 0; x < sc->width; x++) {
-                        drow[x * 4 + 0] = f16_to_u8_clamped(hrow[x * 4 + 2]);
-                        drow[x * 4 + 1] = f16_to_u8_clamped(hrow[x * 4 + 1]);
-                        drow[x * 4 + 2] = f16_to_u8_clamped(hrow[x * 4 + 0]);
-                        drow[x * 4 + 3] = f16_to_u8_clamped(hrow[x * 4 + 3]);
+                    if (sc->depth == 30) {
+                        uint32_t *dwrow = (uint32_t *)drow;
+                        for (uint32_t x = 0; x < sc->width; x++) {
+                            uint32_t r8 = f16_to_u8_clamped(hrow[x * 4 + 0]);
+                            uint32_t g8 = f16_to_u8_clamped(hrow[x * 4 + 1]);
+                            uint32_t b8 = f16_to_u8_clamped(hrow[x * 4 + 2]);
+                            uint32_t r10 = (r8 << 2) | (r8 >> 6);
+                            uint32_t g10 = (g8 << 2) | (g8 >> 6);
+                            uint32_t b10 = (b8 << 2) | (b8 >> 6);
+                            dwrow[x] = (0x3u << 30) | (r10 << 20) | (g10 << 10) | b10;
+                        }
+                    } else {
+                        for (uint32_t x = 0; x < sc->width; x++) {
+                            drow[x * 4 + 0] = f16_to_u8_clamped(hrow[x * 4 + 2]);
+                            drow[x * 4 + 1] = f16_to_u8_clamped(hrow[x * 4 + 1]);
+                            drow[x * 4 + 2] = f16_to_u8_clamped(hrow[x * 4 + 0]);
+                            drow[x * 4 + 3] = f16_to_u8_clamped(hrow[x * 4 + 3]);
+                        }
                     }
                 } else if (sc->is_a2b10g10r10) {
                     const uint32_t *wrow = (const uint32_t *)srow;
@@ -395,6 +409,19 @@ int vrooom_xcb_swapchain_present(VrooomXcbSwapchain *sc, uint32_t index) {
                             drow[x * 4 + 2] = (uint8_t)((r10 * 255u + 511u) / 1023u);
                             drow[x * 4 + 3] = (uint8_t)(a2 * 85u);
                         }
+                    }
+                } else if (sc->depth == 30) {
+                    // Expand 8-bit RGBA/BGRA swapchain into depth-30 X11 R[29:20] G[19:10] B[9:0].
+                    uint32_t *dwrow = (uint32_t *)drow;
+                    for (uint32_t x = 0; x < sc->width; x++) {
+                        uint32_t r8 = sc->needs_rb_swizzle ? srow[x * 4 + 0] : srow[x * 4 + 2];
+                        uint32_t g8 = srow[x * 4 + 1];
+                        uint32_t b8 = sc->needs_rb_swizzle ? srow[x * 4 + 2] : srow[x * 4 + 0];
+                        uint32_t a2 = (uint32_t)srow[x * 4 + 3] >> 6;
+                        uint32_t r10 = (r8 << 2) | (r8 >> 6);
+                        uint32_t g10 = (g8 << 2) | (g8 >> 6);
+                        uint32_t b10 = (b8 << 2) | (b8 >> 6);
+                        dwrow[x] = (a2 << 30) | (r10 << 20) | (g10 << 10) | b10;
                     }
                 } else if (sc->needs_rb_swizzle) {
                     for (uint32_t x = 0; x < sc->width; x++) {

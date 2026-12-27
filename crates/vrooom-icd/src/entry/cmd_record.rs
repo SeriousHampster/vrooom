@@ -131,6 +131,14 @@ impl VrooomDriver {
         sys::VK_SUCCESS
     }
 
+    pub(crate) unsafe fn trim_command_pool(
+        _device: sys::VkDevice,
+        _command_pool: sys::VkCommandPool,
+        _flags: sys::VkCommandPoolTrimFlags,
+    ) {
+        // Explicit Vulkan 1.1 core no-op: VROOOM recycles command token chunks directly on reset.
+    }
+
     pub(crate) unsafe fn allocate_command_buffers(
         device: sys::VkDevice,
         p_allocate_info: *const sys::VkCommandBufferAllocateInfo,
@@ -2054,6 +2062,9 @@ impl VrooomDriver {
             return;
         }
         let count = (attachment_count as usize).min(MAX_COLOR_ATTACHMENTS - first);
+        if count == 0 {
+            return;
+        }
         let Some(masks) = checked_raw_slice(p_color_write_masks, count) else {
             return;
         };

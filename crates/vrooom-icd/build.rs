@@ -85,11 +85,23 @@ fn main() {
             println!("cargo:rerun-if-env-changed={var}_{target_under_upper}");
         }
     }
-    let cc = env_for_target("CC", &target).unwrap_or_else(|| "clang".to_string());
+    let host = env::var("HOST").unwrap_or_default();
+    let explicit_cc = env_for_target("CC", &target);
+    let cc = explicit_cc.clone().unwrap_or_else(|| "clang".to_string());
     let ar = env_for_target("AR", &target).unwrap_or_else(|| "ar".to_string());
-    let extra_cflags: Vec<String> = env_for_target("CFLAGS", &target)
+    let mut extra_cflags: Vec<String> = env_for_target("CFLAGS", &target)
         .map(|s| s.split_whitespace().map(str::to_string).collect())
         .unwrap_or_default();
+    if explicit_cc.is_none()
+        && !target.is_empty()
+        && !host.is_empty()
+        && target != host
+        && !extra_cflags
+            .iter()
+            .any(|f| f == "--target" || f == "-target" || f.starts_with("--target="))
+    {
+        extra_cflags.push(format!("--target={target}"));
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let proto_root = find_wayland_protocols_dir().expect(

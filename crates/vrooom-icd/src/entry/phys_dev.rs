@@ -2715,10 +2715,13 @@ impl VrooomDriver {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only).
+        // YCbCr formats only support 2D non-cube images (and multi-plane is 2D only),
+        // and never advertise VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT (applies even
+        // when VK_IMAGE_CREATE_EXTENDED_USAGE_BIT is set per VUID 09048).
         if is_ycbcr
             && (type_ != sys::VK_IMAGE_TYPE_2D
-                || (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0)
+                || (flags & sys::VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0
+                || (usage & sys::VK_IMAGE_USAGE_HOST_TRANSFER_BIT) != 0)
         {
             *p_image_format_properties = sys::VkImageFormatProperties::default();
             return sys::VK_ERROR_FORMAT_NOT_SUPPORTED;

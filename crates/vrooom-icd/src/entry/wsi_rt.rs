@@ -1004,8 +1004,6 @@ impl VrooomDriver {
         let mut present_id_cnt = 0usize;
         let mut google_times: *const sys::VkPresentTimeGOOGLE = core::ptr::null();
         let mut google_time_cnt = 0usize;
-        let mut ext_timings: *const sys::VkPresentTimingInfoEXT = core::ptr::null();
-        let mut ext_timing_cnt = 0usize;
         walk_pnext(pi.pNext, |node| match (*node).sType {
             sys::VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR => {
                 let pf = &*(node as *const sys::VkSwapchainPresentFenceInfoKHR);
@@ -1026,11 +1024,6 @@ impl VrooomDriver {
                 let gt = &*(node as *const sys::VkPresentTimesInfoGOOGLE);
                 google_times = gt.pTimes;
                 google_time_cnt = gt.swapchainCount as usize;
-            }
-            sys::VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT => {
-                let et = &*(node as *const sys::VkPresentTimingsInfoEXT);
-                ext_timings = et.pTimingInfos;
-                ext_timing_cnt = et.swapchainCount as usize;
             }
             _ => {}
         });
@@ -1055,34 +1048,23 @@ impl VrooomDriver {
                 };
                 let res = match sc_arc {
                     Some(sc) => {
-                        let et = if !ext_timings.is_null() && i < ext_timing_cnt {
-                            let e = &*ext_timings.add(i);
-                            Some((e.flags, e.targetTime, e.timeDomainId, e.presentStageQueries))
-                        } else {
-                            None
-                        };
-                        if et.is_some_and(|(_, _, _, sm)| sm != 0) && sc.is_ext_timing_queue_full()
-                        {
-                            sys::VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT
-                        } else {
-                            let r = sc.present(img_idx);
-                            if r == sys::VK_SUCCESS {
-                                let pid = if !present_ids.is_null() && i < present_id_cnt {
-                                    let v = *present_ids.add(i);
-                                    (v != 0).then_some(v)
-                                } else {
-                                    None
-                                };
-                                let gt = if !google_times.is_null() && i < google_time_cnt {
-                                    let g = &*google_times.add(i);
-                                    Some((g.presentID, g.desiredPresentTime))
-                                } else {
-                                    None
-                                };
-                                sc.record_present(pid, gt, et, now_ns);
-                            }
-                            r
+                        let r = sc.present(img_idx);
+                        if r == sys::VK_SUCCESS {
+                            let pid = if !present_ids.is_null() && i < present_id_cnt {
+                                let v = *present_ids.add(i);
+                                (v != 0).then_some(v)
+                            } else {
+                                None
+                            };
+                            let gt = if !google_times.is_null() && i < google_time_cnt {
+                                let g = &*google_times.add(i);
+                                Some((g.presentID, g.desiredPresentTime))
+                            } else {
+                                None
+                            };
+                            sc.record_present(pid, gt, now_ns);
                         }
+                        r
                     }
                     None => sys::VK_ERROR_OUT_OF_DATE_KHR,
                 };
@@ -1147,25 +1129,6 @@ impl VrooomDriver {
             sc.release_images(indices);
         }
         sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn set_hdr_metadata_ext(
-        device: sys::VkDevice,
-        swapchain_count: u32,
-        p_swapchains: *const sys::VkSwapchainKHR,
-        p_metadata: *const sys::VkHdrMetadataEXT,
-    ) {
-        if device.is_null() || p_swapchains.is_null() || p_metadata.is_null() {
-            return;
-        }
-        let dev = &*(device as *const VrooomDevice);
-        let scs = dev.pools.swapchains.lock().unpoisoned();
-        for i in 0..swapchain_count as usize {
-            let h = GenHandle::from_raw_handle(*p_swapchains.add(i));
-            if let Some(sc) = scs.get(h.slot(), h.generation()) {
-                sc.timing.lock().unpoisoned().hdr_metadata = Some(*p_metadata.add(i));
-            }
-        }
     }
 
     pub(crate) unsafe fn wait_for_present_khr(
@@ -1251,210 +1214,6 @@ impl VrooomDriver {
             }
         }
         *p_presentation_timing_count = n;
-        if n < total {
-            sys::VK_INCOMPLETE
-        } else {
-            sys::VK_SUCCESS
-        }
-    }
-
-    pub(crate) unsafe fn set_swapchain_present_timing_queue_size_ext(
-        device: sys::VkDevice,
-        swapchain: sys::VkSwapchainKHR,
-        size: u32,
-    ) -> sys::VkResult {
-        if device.is_null() || swapchain.is_null() {
-            return sys::VK_ERROR_INITIALIZATION_FAILED;
-        }
-        let dev = &*(device as *const VrooomDevice);
-        let h = GenHandle::from_raw_handle(swapchain);
-        let sc_opt = dev
-            .pools
-            .swapchains
-            .lock()
-            .unpoisoned()
-            .get(h.slot(), h.generation())
-            .cloned();
-        let Some(sc) = sc_opt else {
-            return sys::VK_ERROR_OUT_OF_DATE_KHR;
-        };
-        let mut t = sc.timing.lock().unpoisoned();
-        let new_size = (size as usize).min(65536);
-        if new_size < t.past_ext.len() {
-            return sys::VK_NOT_READY;
-        }
-        t.timing_queue_size = new_size;
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_swapchain_timing_properties_ext(
-        device: sys::VkDevice,
-        swapchain: sys::VkSwapchainKHR,
-        p_swapchain_timing_properties: *mut sys::VkSwapchainTimingPropertiesEXT,
-        p_swapchain_timing_properties_counter: *mut u64,
-    ) -> sys::VkResult {
-        if device.is_null() || swapchain.is_null() || p_swapchain_timing_properties.is_null() {
-            return sys::VK_ERROR_INITIALIZATION_FAILED;
-        }
-        let dev = &*(device as *const VrooomDevice);
-        let h = GenHandle::from_raw_handle(swapchain);
-        let sc_opt = dev
-            .pools
-            .swapchains
-            .lock()
-            .unpoisoned()
-            .get(h.slot(), h.generation())
-            .cloned();
-        let Some(sc) = sc_opt else {
-            return sys::VK_ERROR_OUT_OF_DATE_KHR;
-        };
-        let t = sc.timing.lock().unpoisoned();
-        (*p_swapchain_timing_properties).refreshDuration = 16_666_667;
-        (*p_swapchain_timing_properties).refreshInterval = 0;
-        if !p_swapchain_timing_properties_counter.is_null() {
-            *p_swapchain_timing_properties_counter = t.timing_props_counter;
-        }
-        sys::VK_SUCCESS
-    }
-
-    pub(crate) unsafe fn get_swapchain_time_domain_properties_ext(
-        device: sys::VkDevice,
-        swapchain: sys::VkSwapchainKHR,
-        p_swapchain_time_domain_properties: *mut sys::VkSwapchainTimeDomainPropertiesEXT,
-        p_time_domains_counter: *mut u64,
-    ) -> sys::VkResult {
-        if device.is_null() || swapchain.is_null() || p_swapchain_time_domain_properties.is_null() {
-            return sys::VK_ERROR_INITIALIZATION_FAILED;
-        }
-        let dev = &*(device as *const VrooomDevice);
-        let h = GenHandle::from_raw_handle(swapchain);
-        let sc_opt = dev
-            .pools
-            .swapchains
-            .lock()
-            .unpoisoned()
-            .get(h.slot(), h.generation())
-            .cloned();
-        let Some(sc) = sc_opt else {
-            return sys::VK_ERROR_OUT_OF_DATE_KHR;
-        };
-        let t = sc.timing.lock().unpoisoned();
-        if !p_time_domains_counter.is_null() {
-            *p_time_domains_counter = t.time_domains_counter;
-        }
-        const DOMAINS: [sys::VkTimeDomainKHR; 3] = [
-            sys::VK_TIME_DOMAIN_CLOCK_MONOTONIC_EXT,
-            sys::VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT,
-            sys::VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT,
-        ];
-        const IDS: [u64; 3] = [1, 2, 3];
-        let out = &mut *p_swapchain_time_domain_properties;
-        if out.pTimeDomains.is_null() && out.pTimeDomainIds.is_null() {
-            out.timeDomainCount = DOMAINS.len() as u32;
-            return sys::VK_SUCCESS;
-        }
-        let cap = out.timeDomainCount as usize;
-        let n = cap.min(DOMAINS.len());
-        for i in 0..n {
-            if !out.pTimeDomains.is_null() {
-                *out.pTimeDomains.add(i) = DOMAINS[i];
-            }
-            if !out.pTimeDomainIds.is_null() {
-                *out.pTimeDomainIds.add(i) = IDS[i];
-            }
-        }
-        out.timeDomainCount = n as u32;
-        if n < DOMAINS.len() {
-            sys::VK_INCOMPLETE
-        } else {
-            sys::VK_SUCCESS
-        }
-    }
-
-    pub(crate) unsafe fn get_past_presentation_timing_ext(
-        device: sys::VkDevice,
-        p_past_presentation_timing_info: *const sys::VkPastPresentationTimingInfoEXT,
-        p_past_presentation_timing_properties: *mut sys::VkPastPresentationTimingPropertiesEXT,
-    ) -> sys::VkResult {
-        if device.is_null()
-            || p_past_presentation_timing_info.is_null()
-            || p_past_presentation_timing_properties.is_null()
-        {
-            return sys::VK_ERROR_INITIALIZATION_FAILED;
-        }
-        let dev = &*(device as *const VrooomDevice);
-        let info = &*p_past_presentation_timing_info;
-        let out = &mut *p_past_presentation_timing_properties;
-        let h = GenHandle::from_raw_handle(info.swapchain);
-        let sc_opt = dev
-            .pools
-            .swapchains
-            .lock()
-            .unpoisoned()
-            .get(h.slot(), h.generation())
-            .cloned();
-        let Some(sc) = sc_opt else {
-            return sys::VK_ERROR_OUT_OF_DATE_KHR;
-        };
-        let mut t = sc.timing.lock().unpoisoned();
-        out.timingPropertiesCounter = t.timing_props_counter;
-        out.timeDomainsCounter = t.time_domains_counter;
-        let total = t.past_ext.len() as u32;
-        if out.pPresentationTimings.is_null() {
-            out.presentationTimingCount = total;
-            return sys::VK_SUCCESS;
-        }
-        let cap = out.presentationTimingCount;
-        let n = cap.min(total);
-        const ALL_STAGES: [sys::VkPresentStageFlagBitsEXT; 4] = [
-            sys::VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT,
-            sys::VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT,
-            sys::VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
-            sys::VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT,
-        ];
-        let mut any_stage_query = false;
-        for i in 0..n as usize {
-            if (*out.pPresentationTimings.add(i)).pPresentStages.is_null() {
-                any_stage_query = true;
-                break;
-            }
-        }
-        for i in 0..n as usize {
-            let rec_opt = if any_stage_query {
-                t.past_ext.get(i).cloned()
-            } else {
-                t.past_ext.pop_front()
-            };
-            if let Some(rec) = rec_opt {
-                let dst = &mut *out.pPresentationTimings.add(i);
-                dst.presentId = rec.present_id;
-                dst.targetTime = rec.target_time;
-                dst.timeDomain = rec.time_domain;
-                dst.timeDomainId = rec.time_domain_id;
-                dst.reportComplete = sys::VK_TRUE;
-                let mut filled = 0u32;
-                if !dst.pPresentStages.is_null() {
-                    let max_st = dst.presentStageCount;
-                    for &st_bit in &ALL_STAGES {
-                        if (rec.stage_mask & st_bit) != 0 && filled < max_st {
-                            *dst.pPresentStages.add(filled as usize) = sys::VkPresentStageTimeEXT {
-                                stage: st_bit,
-                                time: rec.time_ns,
-                            };
-                            filled += 1;
-                        }
-                    }
-                } else {
-                    for &st_bit in &ALL_STAGES {
-                        if (rec.stage_mask & st_bit) != 0 {
-                            filled += 1;
-                        }
-                    }
-                }
-                dst.presentStageCount = filled;
-            }
-        }
-        out.presentationTimingCount = n;
         if n < total {
             sys::VK_INCOMPLETE
         } else {

@@ -551,9 +551,11 @@ mod enabled {
     static START_INSTANT: OnceLock<std::time::Instant> = OnceLock::new();
 
     extern "C" fn hist_atexit_dump() {
-        if !DUMPED_ON_EXIT.swap(true, Ordering::AcqRel) {
-            dump_workload_histograms();
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !DUMPED_ON_EXIT.swap(true, Ordering::AcqRel) {
+                dump_workload_histograms();
+            }
+        }));
     }
 
     pub fn dump_workload_histograms_on_drop() {

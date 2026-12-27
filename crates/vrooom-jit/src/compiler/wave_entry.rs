@@ -1903,7 +1903,7 @@ impl<'a> WaveLowerer<'a> {
                 })?;
             if self.spill_next_off > MAX_SPILL_FRAME_BYTES {
                 return Err(CompileError::Unsupported(
-                    "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                    "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                 ));
             }
             // Reserve a per-strip `saved_phase: u32` sentinel inside the spill frame whenever
@@ -1917,7 +1917,7 @@ impl<'a> WaveLowerer<'a> {
                 })?;
                 if next_off > MAX_SPILL_FRAME_BYTES {
                     return Err(CompileError::Unsupported(
-                        "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                        "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                     ));
                 }
                 self.spill_next_off = next_off;
@@ -1997,7 +1997,7 @@ impl<'a> WaveLowerer<'a> {
                     })?;
                     if next_off > MAX_SPILL_FRAME_BYTES {
                         return Err(CompileError::Unsupported(
-                            "barrier coroutine spill frame exceeds 16 MiB cap".into(),
+                            "barrier coroutine spill frame exceeds 8 MiB cap".into(),
                         ));
                     }
                     self.spill_next_off = next_off;

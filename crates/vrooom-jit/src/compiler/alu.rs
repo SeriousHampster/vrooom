@@ -908,10 +908,11 @@ impl<'a> WaveLowerer<'a> {
             }
             GlslStd450Op::Fract => {
                 let a = self.eval_val(args[0])?;
-                self.map_unary(&a, |s, v| {
+                let r = self.map_unary(&a, |s, v| {
                     let fl = s.fb.ins().floor(v);
                     s.fb.ins().fsub(v, fl)
-                })
+                });
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::FMin => {
                 let (a, b) = (self.eval_val(args[0])?, self.eval_val(args[1])?);
@@ -1050,11 +1051,12 @@ impl<'a> WaveLowerer<'a> {
                     let t2 = self.fb.ins().fmul(t, t);
                     vs.push(self.fb.ins().fmul(t2, k));
                 }
-                if vs.len() == 1 {
+                let r = if vs.len() == 1 {
                     SimdVal::Scalar(vs[0])
                 } else {
                     SimdVal::Vector(vs)
-                }
+                };
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::Fma => {
                 let (a, b, c) = (
@@ -1083,7 +1085,8 @@ impl<'a> WaveLowerer<'a> {
                 );
                 let diff = self.map_binary(&y, &x, |s, yy, xx| s.fb.ins().fsub(yy, xx));
                 let scaled = self.map_binary(&diff, &a, |s, d, aa| s.fb.ins().fmul(d, aa));
-                self.map_binary(&x, &scaled, |s, xx, sc| s.fb.ins().fadd(xx, sc))
+                let r = self.map_binary(&x, &scaled, |s, xx, sc| s.fb.ins().fadd(xx, sc));
+                self.maybe_round_f16(r, res_ty)
             }
             GlslStd450Op::IMix => {
                 let (x, y, a) = (
@@ -3075,6 +3078,7 @@ impl<'a> WaveLowerer<'a> {
                     let p = s.fb.ins().fmul(y, t);
                     s.fb.ins().fsub(x, p)
                 });
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }
@@ -3087,6 +3091,7 @@ impl<'a> WaveLowerer<'a> {
                     let p = s.fb.ins().fmul(y, fl);
                     s.fb.ins().fsub(x, p)
                 });
+                let r = self.maybe_round_f16(r, rt);
                 self.define_ssa(rid, rt, r);
                 Ok(())
             }

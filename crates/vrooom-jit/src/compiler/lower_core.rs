@@ -941,22 +941,6 @@ fn reserve_ray_query_storage(used: &mut u32, count: usize) -> Result<(u32, u32),
     Ok((offset, bytes))
 }
 
-#[test]
-fn ray_query_reservations_share_one_budget() {
-    let mut used = 0;
-    let capacity = 1024 * 1024 / crate::rt::RAY_QUERY_QUAD_BYTES;
-    let (_, first) = reserve_ray_query_storage(&mut used, 1).unwrap();
-    assert_eq!(
-        reserve_ray_query_storage(&mut used, capacity - 1)
-            .unwrap()
-            .0,
-        first
-    );
-    let full = used;
-    assert!(reserve_ray_query_storage(&mut used, 1).is_err());
-    assert_eq!(used, full);
-}
-
 impl<'a> WaveLowerer<'a> {
     #[inline]
     pub(super) fn inst_result_pair(&self, inst: &SpirvInst) -> Result<(u32, u32), CompileError> {
@@ -3910,5 +3894,26 @@ impl<'a> WaveLowerer<'a> {
                 BuiltIn::FragDepth | BuiltIn::FragStencilRefEXT | BuiltIn::SampleMask
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_query_reservations_share_one_budget() {
+        let mut used = 0;
+        let capacity = 1024 * 1024 / crate::rt::RAY_QUERY_QUAD_BYTES;
+        let (_, first) = reserve_ray_query_storage(&mut used, 1).unwrap();
+        assert_eq!(
+            reserve_ray_query_storage(&mut used, capacity - 1)
+                .unwrap()
+                .0,
+            first
+        );
+        let full = used;
+        assert!(reserve_ray_query_storage(&mut used, 1).is_err());
+        assert_eq!(used, full);
     }
 }

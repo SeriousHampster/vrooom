@@ -125,7 +125,6 @@ pub struct SamplerCacheKey {
     pub layout_kind: u8,
     pub is_uncached_ro: bool,
     pub has_pixel_stride: bool,
-    pub border_swizzle_non_id: bool,
     /// The sampler's `border_swizzle` applies and names another mapping than the view swizzle.
     pub border_swizzle_mismatch: bool,
 }
@@ -183,7 +182,6 @@ impl SamplerCacheKey {
                 && SharedCachePool::is_tex_cache_enabled()
                 && SharedCachePool::try_global().is_some(),
             has_pixel_stride: u32::from(img.plane_pixel_strides[0]) > img.bpp,
-            border_swizzle_non_id: border_swizzle_enable && border_swizzle != [0; 4],
             border_swizzle_mismatch: border_swizzle_enable && border_swizzle != swizzle,
         }
     }
@@ -219,7 +217,6 @@ impl SamplerCacheKey {
         h.update_u8(self.layout_kind);
         h.update_u8(u8::from(self.is_uncached_ro));
         h.update_u8(u8::from(self.has_pixel_stride));
-        h.update_u8(u8::from(self.border_swizzle_non_id));
         h.update_u8(u8::from(self.border_swizzle_mismatch));
         h.finalize()
     }
@@ -585,7 +582,7 @@ fn select_fast_wave_sampler(key: &SamplerCacheKey) -> WaveSampleFn {
 
     let has_border = key.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
         || key.address_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    if has_border && key.border_swizzle_non_id {
+    if has_border && key.border_swizzle_mismatch {
         return vrooom_sample_wave_fallback;
     }
     let aniso_eff = effective_anisotropy(key);
@@ -2398,7 +2395,7 @@ mod tests {
 
             let key =
                 SamplerCacheKey::from_bindings(&desc.images[0][0], &desc.samplers[0][0], &site);
-            assert_eq!(key.border_swizzle_non_id, expect_non_id, "fmt={fmt}");
+            assert_eq!(key.border_swizzle_mismatch, expect_non_id, "fmt={fmt}");
             if expect_non_id {
                 assert!(
                     !can_jit_specialize_inline(&key),

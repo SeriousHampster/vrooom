@@ -9129,7 +9129,7 @@ mod copy_memory_sized {
         op(Op::ExtInst, &[110, 151, 199, 35, 116, ptr])
     }
 
-    /// `%121` = `&floats[lane]`.
+    /// `%121` = `&floats[lane * 4]`.
     fn float_element() -> Vec<u32> {
         op(Op::AccessChain, &[114, 121, 115, 5, 19])
     }
@@ -9168,7 +9168,7 @@ mod copy_memory_sized {
                 "Frexp after demote",
                 [&demote_lane_0[..], &[frexp(21)]].concat(),
                 0b0101,
-                // Lane 2: the float view is `floats[lane]`, `%21` is `target[lane * 4]`.
+                // Lane 2: both `%121` (`floats[lane * 4]`) and `%21` (`target[lane * 4]`) step by 16 B per lane.
                 32,
                 exp,
             ),
@@ -9201,6 +9201,165 @@ mod copy_memory_sized {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn fragment_modf_frexp_local_writes_include_helper_lanes() {
+        // Lane 0 is live and lanes 1..3 are helper lanes. Each lane computes
+        // `x = float(lane) * 7.0 + 2.5` (lane 0 -> 2.5, lane 1 -> 9.5), writes the
+        // integer/exponent output of `Modf` / `Frexp` to a `Function` or `Private`
+        // local, takes `OpDPdx` (`lane 1 - lane 0`), and outputs it to location 0.
+        // Helper lane 1 MUST still write its local so `OpDPdx` sees:
+        //  - `Modf`:  9.0 - 2.0 = 7.0 (not 0.0 - 2.0 = -2.0)
+        //  - `Frexp`: 4.0 - 2.0 = 2.0 (not 0.0 - 2.0 = -2.0)
+        // And writing only Function/Private locals must leave `has_mem_writes == false`.
+        for (what, is_frexp, dst_ptr, expected_dpdx) in [
+            ("Modf Function", false, 118u32, 7.0f32),
+            ("Modf Private", false, 125u32, 7.0f32),
+            ("Frexp Function", true, 130u32, 2.0f32),
+            ("Frexp Private", true, 128u32, 2.0f32),
+        ] {
+            let mut shader = pointer_out_shader(Vec::new());
+            shader.decorations.push(op(Op::Decorate, &[142, 30, 0])); // Location 0
+            shader.declarations.extend([
+                op(Op::TypeInt, &[123, 32, 1]),      // i32
+                op(Op::TypePointer, &[124, 6, 110]), // Ptr(Private, f32)
+                op(Op::Variable, &[124, 125, 6]),    // Private f32
+                op(Op::TypePointer, &[126, 7, 123]), // Ptr(Function, i32)
+                op(Op::TypePointer, &[127, 6, 123]), // Ptr(Private, i32)
+                op(Op::Variable, &[127, 128, 6]),    // Private i32
+                op(Op::Constant, &[110, 129, 7.0f32.to_bits()]),
+                op(Op::TypeVector, &[140, 110, 4]),  // vec4<f32>
+                op(Op::TypePointer, &[141, 3, 140]), // Ptr(Output, vec4<f32>)
+                op(Op::Variable, &[141, 142, 3]),    // Output vec4<f32> @ location 0
+            ]);
+            shader.locals.push(op(Op::Variable, &[126, 130, 7])); // Function i32
+            let mut body = vec![
+                op(Op::ConvertUToF, &[110, 131, 18]),
+                op(Op::FMul, &[110, 132, 131, 129]),
+                op(Op::FAdd, &[110, 133, 132, 116]),
+            ];
+            if is_frexp {
+                body.extend([
+                    op(Op::ExtInst, &[110, 150, 199, 51, 133, dst_ptr]),
+                    op(Op::Load, &[123, 134, dst_ptr]),
+                    op(Op::ConvertSToF, &[110, 135, 134]),
+                ]);
+            } else {
+                body.extend([
+                    op(Op::ExtInst, &[110, 151, 199, 35, 133, dst_ptr]),
+                    op(Op::Load, &[110, 135, dst_ptr]),
+                ]);
+            }
+            body.extend([
+                op(Op::DPdx, &[110, 136, 135]),
+                op(Op::CompositeConstruct, &[140, 137, 136, 136, 136, 136]),
+                op(Op::Store, &[142, 137]),
+            ]);
+            shader.body = body;
+
+            let fs = compile_fragment_shader(&shader.words(), "main")
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(
+                !fs.has_mem_writes,
+                "{what}: local-only Modf/Frexp must not set has_mem_writes"
+            );
+            let mut src = [0u8; 64];
+            let mut dst = [0u8; 64];
+            let desc = buffers(&mut src, &mut dst, &mut []);
+            let setup = TriangleSetup::default();
+            let mut color = [0.0f32; 256];
+            let mut depth = [0.0f32; 64];
+            let mut ctx = FragmentWaveContext {
+                wave_width: 4,
+                exec_mask: 0xf,
+                live_mask: 0b0001,
+                tri: &setup,
+                z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+                out_color: color.as_mut_ptr(),
+                out_depth: depth.as_mut_ptr(),
+                descriptors: &*desc,
+                ..Default::default()
+            };
+            unsafe { (fs.entry_fn)(&mut ctx) };
+            assert!(
+                (color[0] - expected_dpdx).abs() < 1e-4,
+                "{what}: OpDPdx lane 0 = {}, want {expected_dpdx}",
+                color[0]
+            );
+        }
+    }
+
+    #[test]
+    fn jit_ray_query_budget_spans_private_function_and_inlined_callees() {
+        let capacity = (1024 * 1024 / crate::rt::RAY_QUERY_QUAD_BYTES) as u32;
+        assert!(capacity > 200, "unexpected rayQueryEXT capacity {capacity}");
+        let build = |priv_n: u32, main_n: u32, callee_n: u32, calls: usize| {
+            let mut body = vec![
+                op(Op::AccessChain, &[111, 121, 104, 5]),
+                op(Op::RayQueryTerminateKHR, &[121]),
+                op(Op::AccessChain, &[112, 122, 120, 5]),
+                op(Op::RayQueryTerminateKHR, &[122]),
+            ];
+            for c in 0..calls {
+                body.push(op(Op::FunctionCall, &[1, 123 + c as u32, 130]));
+            }
+            Shader {
+                declarations: vec![
+                    op(Op::TypeRayQueryKHR, &[100]),
+                    op(Op::Constant, &[3, 101, priv_n]),
+                    op(Op::TypeArray, &[102, 100, 101]),
+                    op(Op::TypePointer, &[103, 6, 102]),
+                    op(Op::Variable, &[103, 104, 6]),
+                    op(Op::Constant, &[3, 105, main_n]),
+                    op(Op::TypeArray, &[106, 100, 105]),
+                    op(Op::TypePointer, &[107, 7, 106]),
+                    op(Op::Constant, &[3, 108, callee_n]),
+                    op(Op::TypeArray, &[109, 100, 108]),
+                    op(Op::TypePointer, &[110, 7, 109]),
+                    op(Op::TypePointer, &[111, 6, 100]),
+                    op(Op::TypePointer, &[112, 7, 100]),
+                ],
+                locals: vec![op(Op::Variable, &[107, 120, 7])],
+                body,
+                functions: vec![
+                    op(Op::Function, &[1, 130, 0, 2]),
+                    op(Op::Label, &[131]),
+                    op(Op::Variable, &[110, 132, 7]),
+                    op(Op::AccessChain, &[112, 133, 132, 5]),
+                    op(Op::RayQueryTerminateKHR, &[133]),
+                    op(Op::Return, &[]),
+                    op(Op::FunctionEnd, &[]),
+                ],
+                ..Default::default()
+            }
+            .words()
+        };
+
+        // Each individual scope stays below `validate_for_jit()`'s per-scope scalar limit,
+        // so the JIT's cumulative 1 MiB ray-query storage cap across Private + Function +
+        // inlined callees is what enforces the exact boundary.
+        let rem = capacity - 200;
+        let ok = compile_compute_shader(&build(100, 100, rem, 1), "main");
+        assert!(
+            ok.is_ok(),
+            "exact 1 MiB budget should compile: {:?}",
+            ok.err()
+        );
+
+        let over_single = compile_compute_shader(&build(100, 100, rem + 1, 1), "main");
+        assert!(
+            matches!(over_single, Err(CompileError::OutOfMemory(_))),
+            "Private + Function + callee over 1 MiB must fail with OutOfMemory, got {:?}",
+            over_single.err()
+        );
+
+        let over_repeat = compile_compute_shader(&build(100, 100, (rem / 2) + 1, 2), "main");
+        assert!(
+            matches!(over_repeat, Err(CompileError::OutOfMemory(_))),
+            "repeated inlined callee exceeding 1 MiB must fail with OutOfMemory, got {:?}",
+            over_repeat.err()
+        );
     }
 
     #[test]

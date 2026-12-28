@@ -1048,7 +1048,10 @@ impl VrooomDriver {
                             if b_slot < MAX_BINDINGS_PER_SET {
                                 let off = ds.inline_offsets[b_slot] as usize;
                                 let max_rem = MAX_INLINE_UBO_SLAB_BYTES.saturating_sub(off);
-                                let sz = (var_cnt as usize).min(max_rem);
+                                let cap = max_rem
+                                    .min(MAX_INLINE_UNIFORM_BLOCK_SIZE as usize)
+                                    .min(layout.inline_sizes[b_slot] as usize);
+                                let sz = (var_cnt as usize).min(cap);
                                 ds.inline_sizes[b_slot] = sz as u16;
                                 if sz > 0 {
                                     ds.inline_mask |= 1u16 << b_slot;
@@ -1640,7 +1643,7 @@ impl VrooomDriver {
                     });
                     if inline_size > 0 {
                         let binding_idx = ds.map_binding(w.dstBinding, 0);
-                        let copy_len = inline_size.min(cnt);
+                        let copy_len = inline_size.min(cnt).min(MAX_INLINE_UBO_SLAB_BYTES);
                         if let Some(src) = checked_raw_slice(inline_ptr, copy_len) {
                             ds.write_inline_ubo(binding_idx, w.dstArrayElement as usize, src);
                         }
@@ -2284,7 +2287,8 @@ impl VrooomDriver {
                 }
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let binding_idx = ds.map_binding(entry.dstBinding, 0);
-                    if let Some(src) = checked_raw_slice(base, cnt) {
+                    let copy_len = cnt.min(MAX_INLINE_UBO_SLAB_BYTES);
+                    if let Some(src) = checked_raw_slice(base, copy_len) {
                         ds.write_inline_ubo(binding_idx, entry.dstArrayElement as usize, src);
                     }
                 }
@@ -3293,5 +3297,66 @@ mod descriptor_layout_support_tests {
         let set = dev.set(layout, None);
         assert_eq!(set.inline_mask, 0x1f);
         assert_eq!(set.inline_declared_mask, 0x1f);
+    }
+
+    #[test]
+    fn variable_inline_allocation_respects_declared_and_max_bounds() {
+        let dev = Device::new();
+        // Zero declared count must never expand when a caller passes a non-zero variable count.
+        let (zero_layout, _) = dev.layout(&[(INLINE, 0)], true);
+        let zero_set = dev.set(zero_layout, Some(64));
+        assert_eq!(zero_set.inline_sizes[0], 0);
+        assert_eq!(zero_set.inline_mask & 1, 0);
+
+        // Variable allocation above the declared layout count clamps to the declared count.
+        let (small_layout, _) = dev.layout(&[(INLINE, 32)], true);
+        let small_set = dev.set(small_layout, Some(128));
+        assert_eq!(small_set.inline_sizes[0], 32);
+        assert_eq!(small_set.inline_mask & 1, 1);
+
+        // A trailing variable inline block past a full 1024-byte slab is rejected at layout time.
+        let (res, rejected) = dev.layout_result(
+            &[
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 0),
+            ],
+            true,
+        );
+        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert!(rejected.is_null());
+
+        // When 16 bytes remain in the 1024-byte slab, a 0-byte variable inline block stays
+        // disabled and a 16-byte variable inline block clamps to 16 bytes at offset 1008.
+        let (zero_tail_layout, _) = dev.layout(
+            &[
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 240),
+                (INLINE, 0),
+            ],
+            true,
+        );
+        let zero_tail_set = dev.set(zero_tail_layout, Some(64));
+        assert_eq!(zero_tail_set.inline_sizes[4], 0);
+        assert_eq!(zero_tail_set.inline_mask, 0x0f);
+
+        let (fit_tail_layout, _) = dev.layout(
+            &[
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 256),
+                (INLINE, 240),
+                (INLINE, 16),
+            ],
+            true,
+        );
+        let fit_tail_set = dev.set(fit_tail_layout, Some(64));
+        assert_eq!(fit_tail_set.inline_offsets[4], 1008);
+        assert_eq!(fit_tail_set.inline_sizes[4], 16);
+        assert_eq!(fit_tail_set.inline_mask, 0x1f);
     }
 }

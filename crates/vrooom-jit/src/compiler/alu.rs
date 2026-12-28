@@ -619,6 +619,9 @@ impl<'a> WaveLowerer<'a> {
         let Some((w, _)) = self.int_scalar_info(res_ty) else {
             return Ok(val);
         };
+        if w != 8 && w != 16 {
+            return Ok(val);
+        }
         Ok(self.map_unary(&val, |s, v| s.normalize_small_int_vec(v, w, signed)))
     }
 

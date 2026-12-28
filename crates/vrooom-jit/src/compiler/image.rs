@@ -3434,7 +3434,24 @@ impl<'a> WaveLowerer<'a> {
             let max_lod_c = self.fb.ins().fmax(max_lod_0, min_lod_c);
             let min_clamped = self.fb.ins().fmin(min_lod_c, max_lod_c);
 
-            let lod_bias_v = self.fb.ins().splat(types::F32X4, lod_bias_s);
+            // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds
+            // clamp(sampler.mipLodBias, -maxSamplerLodBias, +maxSamplerLodBias) (NaN -> 0).
+            let is_bias_nan = self
+                .fb
+                .ins()
+                .fcmp(FloatCC::NotEqual, lod_bias_s, lod_bias_s);
+            let finite_bias = self.fb.ins().select(is_bias_nan, zero_f, lod_bias_s);
+            let max_bias_f = self
+                .fb
+                .ins()
+                .f32const(vrooom_tex::texture::MAX_SAMPLER_LOD_BIAS);
+            let neg_max_bias_f = self
+                .fb
+                .ins()
+                .f32const(-vrooom_tex::texture::MAX_SAMPLER_LOD_BIAS);
+            let clamped_bias_hi = self.fb.ins().fmin(finite_bias, max_bias_f);
+            let clamped_bias_s = self.fb.ins().fmax(clamped_bias_hi, neg_max_bias_f);
+            let lod_bias_v = self.fb.ins().splat(types::F32X4, clamped_bias_s);
             let min_cl_v = self.fb.ins().splat(types::F32X4, min_clamped);
             let max_l_v = self.fb.ins().splat(types::F32X4, max_lod_c);
             let biased = self.fb.ins().fadd(lod_v, lod_bias_v);

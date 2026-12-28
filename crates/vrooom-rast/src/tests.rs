@@ -1721,4 +1721,52 @@ mod tests {
         assert_eq!(bias(&[a, at(4.0, 4.0, 0.5), at(8.0, 8.0, 0.9)]), 0.0);
         assert_eq!(bias(&[a, d, a, d]), 0.0);
     }
+
+    #[test]
+    fn clipped_line_rejects_nan_and_overflow_endpoints() {
+        let vp = Viewport::new(64, 64);
+        let mk = |pos: [f32; 4]| ClipVertex {
+            pos,
+            ..Default::default()
+        };
+        // Non-positive or NaN clip.w must be rejected cleanly.
+        assert!(expand_clipped_line_vulkan(
+            &mk([0.0, 0.0, 0.5, f32::NAN]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            0,
+            0.0,
+        )
+        .is_none());
+        assert!(expand_clipped_line_vulkan(
+            &mk([0.0, 0.0, 0.5, 0.0]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            0,
+            0.0,
+        )
+        .is_none());
+        // Huge finite screen deltas whose dx*dx + dy*dy overflows f32 to +inf must return None.
+        assert!(expand_clipped_line_vulkan(
+            &mk([-1.0e20, 0.0, 0.5, 1.0]),
+            &mk([1.0e20, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            1,
+            0.0,
+        )
+        .is_none());
+        // Valid finite segment still produces a quad.
+        assert!(expand_clipped_line_vulkan(
+            &mk([-0.5, 0.0, 0.5, 1.0]),
+            &mk([0.5, 0.0, 0.5, 1.0]),
+            &vp,
+            1.0,
+            1,
+            0.0,
+        )
+        .is_some());
+    }
 }

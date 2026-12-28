@@ -45,6 +45,9 @@ jobs:
             bash -n "$f"
           done
 
+      - name: Run CTS runner unit tests
+        run: python3 scripts/test_run_cts.py
+
       - name: Check Apache 2.0 license headers
         run: |
           missing=0

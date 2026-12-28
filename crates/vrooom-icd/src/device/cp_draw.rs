@@ -838,7 +838,14 @@ impl CpTokenSink<'_> {
         } else {
             clip_rect.is_empty()
         };
-        if !eff_rasterizer_discard && !xfb_or_query_active && all_clips_empty {
+        let pre_rast_mem_writes =
+            pipe.vs.has_mem_writes || pipe.gs.as_ref().is_some_and(|g| g.has_mem_writes);
+        if !eff_rasterizer_discard
+            && !xfb_or_query_active
+            && !pre_rast_mem_writes
+            && self.state.active_pipe_stats_query.is_none()
+            && all_clips_empty
+        {
             if stats_on {
                 crate::stats::STATS
                     .draws_skipped_clip

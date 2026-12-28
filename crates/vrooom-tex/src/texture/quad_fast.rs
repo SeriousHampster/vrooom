@@ -132,10 +132,12 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         } else {
             *(extra4 as *const [f32; 4])
         };
-        let l0 = (e[0] + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-        let l1 = (e[1] + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-        let l2 = (e[2] + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-        let l3 = (e[3] + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
+        // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+        let lod_bias = clamp_lod_bias(samp.mip_lod_bias, 0.0);
+        let l0 = (e[0] + lod_bias).clamp(samp_min_lod, samp_max_lod);
+        let l1 = (e[1] + lod_bias).clamp(samp_min_lod, samp_max_lod);
+        let l2 = (e[2] + lod_bias).clamp(samp_min_lod, samp_max_lod);
+        let l3 = (e[3] + lod_bias).clamp(samp_min_lod, samp_max_lod);
         if l0 == l1 && l1 == l2 && l2 == l3 {
             let use_lin = if l0 <= 0.0 { mag_lin } else { min_lin };
             let d = l0.clamp(0.0, max_mip_f);
@@ -1251,7 +1253,9 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
     };
 
     if is_explicit && is_uniform_off {
-        let lod = (lod_offset + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
+        // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+        let lod =
+            (lod_offset + clamp_lod_bias(samp.mip_lod_bias, 0.0)).clamp(samp_min_lod, samp_max_lod);
         let (m0, m1, fr, ul) = lod_to_quad(lod);
         return Ok(Some(WaveLodPlan {
             m0: [m0; 16],
@@ -1280,15 +1284,17 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
     let mut first = true;
 
     if is_explicit {
+        // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+        let lod_bias = clamp_lod_bias(samp.mip_lod_bias, 0.0);
         for q in 0..n_quads {
             if (valid_qmask & (1u16 << q)) == 0 {
                 continue;
             }
             let b = q * 4;
-            let l0 = (*extra_ptr.add(b) + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-            let l1 = (*extra_ptr.add(b + 1) + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-            let l2 = (*extra_ptr.add(b + 2) + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
-            let l3 = (*extra_ptr.add(b + 3) + samp.mip_lod_bias).clamp(samp_min_lod, samp_max_lod);
+            let l0 = (*extra_ptr.add(b) + lod_bias).clamp(samp_min_lod, samp_max_lod);
+            let l1 = (*extra_ptr.add(b + 1) + lod_bias).clamp(samp_min_lod, samp_max_lod);
+            let l2 = (*extra_ptr.add(b + 2) + lod_bias).clamp(samp_min_lod, samp_max_lod);
+            let l3 = (*extra_ptr.add(b + 3) + lod_bias).clamp(samp_min_lod, samp_max_lod);
             if l0 != l1 || l1 != l2 || l2 != l3 {
                 return Err(());
             }

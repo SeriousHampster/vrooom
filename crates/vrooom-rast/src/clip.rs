@@ -928,7 +928,7 @@ fn line_quad(
     line_mode: u32,
     stipple_base: f32,
 ) -> Option<(ExpandedQuadVerts, f32)> {
-    if p0c[3] <= 0.0 || p1c[3] <= 0.0 {
+    if !(p0c[3] > 0.0 && p1c[3] > 0.0) {
         return None;
     }
     let q0 = 1.0 / p0c[3];
@@ -944,7 +944,7 @@ fn line_quad(
     let dx = sx1 - sx0;
     let dy = sy1 - sy0;
     let len = (dx * dx + dy * dy).sqrt();
-    if len < 1e-6 {
+    if !(len >= 1e-6 && len.is_finite()) {
         return None;
     }
     let eff_w = if line_mode == 2 {

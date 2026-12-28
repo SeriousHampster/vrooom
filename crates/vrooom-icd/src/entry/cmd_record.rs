@@ -2002,14 +2002,14 @@ impl VrooomDriver {
 
     pub(crate) unsafe fn cmd_set_sample_mask_ext(
         command_buffer: sys::VkCommandBuffer,
-        _samples: sys::VkSampleCountFlagBits,
+        samples: sys::VkSampleCountFlagBits,
         p_sample_mask: *const sys::VkSampleMask,
     ) {
         if command_buffer.is_null() {
             return;
         }
-        // At most 4 samples, so one word. maintenance10 allows NULL for all ones.
-        let mask = if p_sample_mask.is_null() {
+        // At most 4 samples, so one word. maintenance10 allows NULL (and samples == 0) for all ones.
+        let mask = if samples == 0 || p_sample_mask.is_null() {
             u32::MAX
         } else if let Some(&[word]) = checked_raw_slice(p_sample_mask, 1) {
             word

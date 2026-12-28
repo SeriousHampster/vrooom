@@ -30,6 +30,10 @@
 //  7. Secondary command buffers (vkCmdExecuteCommands), Query Pools (OCCLUSION exact
 //     pixel counts, TIMESTAMP / WriteTimestamp2, vkCmdCopyQueryPoolResults, host
 //     vkResetQueryPool), and Events (device Set/Wait/Reset + host SetEvent wake)
+//  8. dEQP conformance regressions (D24S8 stencil-aspect copy/increment, divergent VS
+//     output masking & UNORM/SNORM16 blend clamp, vkCmdDispatchBase & SPIR-V/subgroup ops)
+//  9. Chrome/interop APIs (external memory & semaphore OPAQUE_FD, PipelineCache,
+//     RenderAreaGranularity, YcbcrConversion, VK_EXT_provoking_vertex)
 // 10. inheritedQueries: occlusion / pipeline statistics across secondary CBs
 //
 // Linked against the real Khronos Vulkan Loader (libvulkan.so.1).

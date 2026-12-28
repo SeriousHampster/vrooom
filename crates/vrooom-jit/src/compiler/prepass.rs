@@ -5083,11 +5083,21 @@ fn is_outlined_pure_op(spv: &SpirvModule, inst: &SpirvInst) -> bool {
                 .is_some_and(|rt| !matches!(spv.types.get(&rt), Some(SpirvType::Pointer { .. })))
         }
         Op::ExtInst => {
-            // Allow pure GLSL.std.450 math ops; forbid stage-dependent InterpolateAt* (76..=78)
-            // and pointer-writing Modf (35) / Frexp (51) so pointer-param write tracking stays simple.
-            let ext_set = inst.operands.get(2).copied().unwrap_or(0);
-            let ext_op = inst.operands.get(3).copied().unwrap_or(0);
-            spv.glsl_std_450_id == Some(ext_set) && !matches!(ext_op, 35 | 51 | 76 | 77 | 78)
+            // Allow pure GLSL.std.450 math ops; forbid stage-dependent InterpolateAt*,
+            // pointer-writing Modf/Frexp, and unknown opcodes (matching `is_pure_wave_tex_op`).
+            if inst.operands.len() < 4 || Some(inst.operands[2]) != spv.glsl_std_450_id {
+                return false;
+            }
+            !matches!(
+                GlslStd450Op::from_u32(inst.operands[3]),
+                Some(
+                    GlslStd450Op::Modf
+                        | GlslStd450Op::Frexp
+                        | GlslStd450Op::InterpolateAtCentroid
+                        | GlslStd450Op::InterpolateAtSample
+                        | GlslStd450Op::InterpolateAtOffset
+                ) | None
+            )
         }
         _ => false,
     }

@@ -453,6 +453,57 @@ pub extern "C" fn vrooom_sample_2d_quad(
     sample_2d_quad_resolved::<true>(img, samp, u4, v4, extra4, flags, out_rgba4);
 }
 
+/// Compute cubemap face-space derivatives `(du/dx, dv/dx, du/dy, dv/dy)` for a 2×2 quad.
+///
+/// When all 4 lanes project onto the same cube face, use coarse P0 projected face differences
+/// matching `wave_simd::sample_cube_wave_impl` -> `resolve_wave_lod_for_req` bit-for-bit.
+/// When a quad straddles a cube-face seam, project the continuous 3D direction differences via
+/// the quotient rule onto each lane's face so seam-crossing quads suffer zero LOD spikes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn cube_quad_uv_derivs(
+    faces: [u32; 4],
+    cu: [f32; 4],
+    cv: [f32; 4],
+    rx: &[f32],
+    ry: &[f32],
+    rz: [f32; 4],
+    base_w: f32,
+    base_h: f32,
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    if faces[0] == faces[1] && faces[0] == faces[2] && faces[0] == faces[3] {
+        let dudx = (cu[1] - cu[0]) * base_w;
+        let dvdx = (cv[1] - cv[0]) * base_h;
+        let dudy = (cu[2] - cu[0]) * base_w;
+        let dvdy = (cv[2] - cv[0]) * base_h;
+        return ([dudx; 4], [dvdx; 4], [dudy; 4], [dvdy; 4]);
+    }
+    let face_size = base_w.min(base_h);
+    let drx_dx = [rx[1] - rx[0], rx[1] - rx[0], rx[3] - rx[2], rx[3] - rx[2]];
+    let dry_dx = [ry[1] - ry[0], ry[1] - ry[0], ry[3] - ry[2], ry[3] - ry[2]];
+    let drz_dx = [rz[1] - rz[0], rz[1] - rz[0], rz[3] - rz[2], rz[3] - rz[2]];
+    let drx_dy = [rx[2] - rx[0], rx[3] - rx[1], rx[2] - rx[0], rx[3] - rx[1]];
+    let dry_dy = [ry[2] - ry[0], ry[3] - ry[1], ry[2] - ry[0], ry[3] - ry[1]];
+    let drz_dy = [rz[2] - rz[0], rz[3] - rz[1], rz[2] - rz[0], rz[3] - rz[1]];
+    let mut a = [0.0f32; 4];
+    let mut b = [0.0f32; 4];
+    let mut c = [0.0f32; 4];
+    let mut d = [0.0f32; 4];
+    for l in 0..4 {
+        let (ux, vx) = cube_uv_derivs_from_3d(
+            faces[l], rx[l], ry[l], rz[l], drx_dx[l], dry_dx[l], drz_dx[l], face_size,
+        );
+        let (uy, vy) = cube_uv_derivs_from_3d(
+            faces[l], rx[l], ry[l], rz[l], drx_dy[l], dry_dy[l], drz_dy[l], face_size,
+        );
+        a[l] = ux;
+        b[l] = vx;
+        c[l] = uy;
+        d[l] = vy;
+    }
+    (a, b, c, d)
+}
+
 #[inline]
 pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
     img: &DescriptorImageBinding,
@@ -523,10 +574,12 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         let min_lod = samp.min_lod.max(0.0);
         let max_lod = samp.max_lod.min(max_mip_idx as f32).max(min_lod);
         let min_clamped = min_lod.min(max_lod);
+        // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+        let lod_bias = clamp_lod_bias(samp.mip_lod_bias, 0.0);
         let layer_off = (img.base_layer as u64).saturating_mul(img.layer_stride);
         unsafe {
             for lane in 0..4 {
-                let clamped = (extra[lane] + samp.mip_lod_bias).clamp(min_clamped, max_lod);
+                let clamped = (extra[lane] + lod_bias).clamp(min_clamped, max_lod);
                 let rel_mip = nearest_mip_from_lod(clamped, max_mip_idx);
                 let abs_mip = (img.base_mip + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
                 let mw = mip_dim(img.width, abs_mip) as i32;
@@ -725,75 +778,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         (a, b, ew, c, d, fw)
     } else if !is_explicit {
         if is_cube {
-            // Compute continuous 3D direction derivatives across the 2×2 quad and project via
-            // quotient rule onto each lane's selected cube face (zero seam LOD spike).
-            let face_size = base_w.min(base_h);
-            let drx_dx = [
-                u_in[1] - u_in[0],
-                u_in[1] - u_in[0],
-                u_in[3] - u_in[2],
-                u_in[3] - u_in[2],
-            ];
-            let dry_dx = [
-                v_in[1] - v_in[0],
-                v_in[1] - v_in[0],
-                v_in[3] - v_in[2],
-                v_in[3] - v_in[2],
-            ];
-            let drz_dx = [
-                w_coord[1] - w_coord[0],
-                w_coord[1] - w_coord[0],
-                w_coord[3] - w_coord[2],
-                w_coord[3] - w_coord[2],
-            ];
-            let drx_dy = [
-                u_in[2] - u_in[0],
-                u_in[3] - u_in[1],
-                u_in[2] - u_in[0],
-                u_in[3] - u_in[1],
-            ];
-            let dry_dy = [
-                v_in[2] - v_in[0],
-                v_in[3] - v_in[1],
-                v_in[2] - v_in[0],
-                v_in[3] - v_in[1],
-            ];
-            let drz_dy = [
-                w_coord[2] - w_coord[0],
-                w_coord[3] - w_coord[1],
-                w_coord[2] - w_coord[0],
-                w_coord[3] - w_coord[1],
-            ];
-            let mut a = [0.0; 4];
-            let mut b = [0.0; 4];
-            let mut c = [0.0; 4];
-            let mut d = [0.0; 4];
-            for l in 0..4 {
-                let (ux, vx) = cube_uv_derivs_from_3d(
-                    cube_faces[l],
-                    u_in[l],
-                    v_in[l],
-                    w_coord[l],
-                    drx_dx[l],
-                    dry_dx[l],
-                    drz_dx[l],
-                    face_size,
-                );
-                let (uy, vy) = cube_uv_derivs_from_3d(
-                    cube_faces[l],
-                    u_in[l],
-                    v_in[l],
-                    w_coord[l],
-                    drx_dy[l],
-                    dry_dy[l],
-                    drz_dy[l],
-                    face_size,
-                );
-                a[l] = ux;
-                b[l] = vx;
-                c[l] = uy;
-                d[l] = vy;
-            }
+            let (a, b, c, d) =
+                cube_quad_uv_derivs(cube_faces, u, v, u_in, v_in, w_coord, base_w, base_h);
             (a, b, [0.0; 4], c, d, [0.0; 4])
         } else {
             // Coarse P0 derivatives: Vulkan allows an implementation to derive the quad
@@ -938,7 +924,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
 
             for lane in 0..4 {
                 let raw_lod = if is_explicit && !has_grad {
-                    extra[lane] + samp.mip_lod_bias
+                    // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+                    extra[lane] + clamp_lod_bias(samp.mip_lod_bias, 0.0)
                 } else {
                     let rho_x_sq = du_dx[lane] * du_dx[lane] + dv_dx[lane] * dv_dx[lane];
                     let rho_y_sq = du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane];
@@ -1254,7 +1241,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             } else {
                 extra[lane]
             };
-            explicit_lod + samp.mip_lod_bias
+            // Vulkan §16.7.1: explicit Lod sets lambda_base = Lod, then adds clamped mipLodBias.
+            explicit_lod + clamp_lod_bias(samp.mip_lod_bias, 0.0)
         } else if use_aniso {
             let px = (du_dx[lane] * du_dx[lane] + dv_dx[lane] * dv_dx[lane]).sqrt();
             let py = (du_dy[lane] * du_dy[lane] + dv_dy[lane] * dv_dy[lane]).sqrt();
@@ -1862,30 +1850,16 @@ pub extern "C" fn vrooom_image_query_lod_quad(
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
 
     let (dudx, dvdx, dwdx, dudy, dvdy, dwdy) = if is_cube {
-        let face_size = base_w.min(base_h);
-        let drx_dx = [u[1] - u[0], u[1] - u[0], u[3] - u[2], u[3] - u[2]];
-        let dry_dx = [v[1] - v[0], v[1] - v[0], v[3] - v[2], v[3] - v[2]];
-        let drz_dx = [w[1] - w[0], w[1] - w[0], w[3] - w[2], w[3] - w[2]];
-        let drx_dy = [u[2] - u[0], u[3] - u[1], u[2] - u[0], u[3] - u[1]];
-        let dry_dy = [v[2] - v[0], v[3] - v[1], v[2] - v[0], v[3] - v[1]];
-        let drz_dy = [w[2] - w[0], w[3] - w[1], w[2] - w[0], w[3] - w[1]];
-        let mut a = [0.0f32; 4];
-        let mut b = [0.0f32; 4];
-        let mut c = [0.0f32; 4];
-        let mut d = [0.0f32; 4];
+        let mut faces = [0u32; 4];
+        let mut cu = [0.0f32; 4];
+        let mut cv = [0.0f32; 4];
         for l in 0..4 {
-            let (face, _, _) = cube_dir_to_face_uv(u[l], v[l], w[l]);
-            let (ux, vx) = cube_uv_derivs_from_3d(
-                face, u[l], v[l], w[l], drx_dx[l], dry_dx[l], drz_dx[l], face_size,
-            );
-            let (uy, vy) = cube_uv_derivs_from_3d(
-                face, u[l], v[l], w[l], drx_dy[l], dry_dy[l], drz_dy[l], face_size,
-            );
-            a[l] = ux;
-            b[l] = vx;
-            c[l] = uy;
-            d[l] = vy;
+            let (face, fu, fv) = cube_dir_to_face_uv(u[l], v[l], w[l]);
+            faces[l] = face;
+            cu[l] = fu;
+            cv[l] = fv;
         }
+        let (a, b, c, d) = cube_quad_uv_derivs(faces, cu, cv, u, v, w, base_w, base_h);
         (a, b, [0.0f32; 4], c, d, [0.0f32; 4])
     } else {
         let dudx = (u[1] - u[0]) * base_w;

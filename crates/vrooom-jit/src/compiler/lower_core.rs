@@ -71,10 +71,13 @@ pub(super) enum RayQueryStorage {
     Spill(u32),
 }
 
-/// Maximum cumulative `StackSlot` bytes per Cranelift function reserved for `LocalStorage::Slot`
-/// backing of large/dynamically-indexed `Function`/`Private` arrays (keeps thread stacks safe
-/// on Android's 512 KiB–1 MiB worker stacks).
+/// Maximum cumulative `StackSlot` bytes per entry Cranelift function reserved for
+/// `LocalStorage::Slot` backing of large/dynamically-indexed `Function`/`Private` arrays.
 pub(super) const MAX_LOCAL_STACK_SLOT_BYTES: usize = 64 * 1024;
+/// Tighter per-function `StackSlot` budget inside outlined `CallConv::Tail` helpers so even a
+/// maximum 15-deep outlined call chain stays bounded (`64 KiB + 15 * 2 KiB = 94 KiB`) on small
+/// Android (512 KiB–1 MiB) and musl worker thread stacks.
+pub(super) const MAX_OUTLINED_LOCAL_STACK_SLOT_BYTES: usize = 2 * 1024;
 
 #[derive(Clone)]
 pub(super) enum LocalStorage {
@@ -1268,7 +1271,12 @@ impl<'a> WaveLowerer<'a> {
             && (comp_tys.len() > 16 || (comp_tys.len() > 4 && is_dyn_indexed));
         if can_slot {
             let bytes = comp_tys.len().saturating_mul(16);
-            if self.local_slot_bytes_used.saturating_add(bytes) <= MAX_LOCAL_STACK_SLOT_BYTES {
+            let budget = if self.is_outlined_helper {
+                MAX_OUTLINED_LOCAL_STACK_SLOT_BYTES
+            } else {
+                MAX_LOCAL_STACK_SLOT_BYTES
+            };
+            if self.local_slot_bytes_used.saturating_add(bytes) <= budget {
                 self.local_slot_bytes_used += bytes;
                 let slot = self.fb.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -1311,12 +1319,21 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<(), CompileError> {
         if let Some(init_id) = init_opt {
             let init_comps = self.eval_val(init_id)?.as_components();
-            for (i, &val) in init_comps.iter().take(comp_tys.len()).enumerate() {
-                self.slot_store(val, slot, (i * 16) as i32);
+            if init_comps.len() != comp_tys.len() {
+                return Err(CompileError::Unsupported(format!(
+                    "OpVariable initializer %{init_id} component count mismatch ({} vs {})",
+                    init_comps.len(),
+                    comp_tys.len()
+                )));
             }
-            for (i, &vty) in comp_tys.iter().enumerate().skip(init_comps.len()) {
-                let z = self.zero_vec(vty);
-                self.slot_store(z, slot, (i * 16) as i32);
+            for (i, (&val, &ety)) in init_comps.iter().zip(comp_tys.iter()).enumerate() {
+                let vty = self.fb.func.dfg.value_type(val);
+                if vty != ety {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpVariable initializer %{init_id} component {i} type mismatch ({vty} vs {ety})"
+                    )));
+                }
+                self.slot_store(val, slot, (i * 16) as i32);
             }
             return Ok(());
         }
@@ -1349,6 +1366,47 @@ impl<'a> WaveLowerer<'a> {
             self.fb.seal_block(loop_blk);
             self.fb.seal_block(done_blk);
             self.fb.switch_to_block(done_blk);
+        }
+        Ok(())
+    }
+
+    /// Initialize (or zero-reset) a non-pointer `LocalStorage::Vars` backing, strictly validating
+    /// initializer component count and Cranelift types before writing.
+    pub(super) fn init_local_vars(
+        &mut self,
+        vars: &[Variable],
+        comp_tys: &[types::Type],
+        init_opt: Option<u32>,
+        zero_when_none: bool,
+    ) -> Result<(), CompileError> {
+        if let Some(init_id) = init_opt {
+            let init_comps = self.eval_val(init_id)?.as_components();
+            if init_comps.len() != vars.len() || init_comps.len() != comp_tys.len() {
+                return Err(CompileError::Unsupported(format!(
+                    "OpVariable initializer %{init_id} component count mismatch ({} vs {})",
+                    init_comps.len(),
+                    vars.len()
+                )));
+            }
+            for (i, ((&var, &val), &ety)) in vars
+                .iter()
+                .zip(init_comps.iter())
+                .zip(comp_tys.iter())
+                .enumerate()
+            {
+                let vty = self.fb.func.dfg.value_type(val);
+                if vty != ety {
+                    return Err(CompileError::Unsupported(format!(
+                        "OpVariable initializer %{init_id} component {i} type mismatch ({vty} vs {ety})"
+                    )));
+                }
+                self.fb.def_var(var, val);
+            }
+        } else if zero_when_none {
+            for (&var, &vty) in vars.iter().zip(comp_tys.iter()) {
+                let z = self.zero_vec(vty);
+                self.fb.def_var(var, z);
+            }
         }
         Ok(())
     }

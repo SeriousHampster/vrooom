@@ -2466,6 +2466,26 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
                 continue;
             }
 
+            // If `merge_block` has `OpPhi` instructions that already reference `pred_label`,
+            // rewriting `cond_label -> pred_label` would create duplicate PHI predecessor edges;
+            // skip unrolling in that case. Otherwise rewrite `cond_label -> pred_label` below.
+            if let Some(&merge_idx) = label_to_idx.get(&merge_block) {
+                let pred_already_in_merge_phi = func.blocks[merge_idx]
+                    .instructions
+                    .iter()
+                    .take_while(|i| i.op == Op::Phi)
+                    .any(|phi| {
+                        phi.operands
+                            .iter()
+                            .skip(3)
+                            .step_by(2)
+                            .any(|&lbl| lbl == pred_label)
+                    });
+                if pred_already_in_merge_phi {
+                    continue;
+                }
+            }
+
             // Clone and constant-fold each iteration directly into `pred`.
             let body_insts = body_blk.instructions.clone();
             let worst_case_ids = iter_vals
@@ -2552,6 +2572,20 @@ pub(super) fn unroll_small_const_loops(spv: &mut SpirvModule, func_id: u32) {
             }
             func.blocks[pred_idx].instructions.extend(unrolled);
             func.blocks[pred_idx].terminator = BlockTerminator::Branch(merge_block);
+            if let Some(&merge_idx) = label_to_idx.get(&merge_block) {
+                for inst in &mut func.blocks[merge_idx].instructions {
+                    if inst.op != Op::Phi {
+                        break;
+                    }
+                    let mut i = 3;
+                    while i < inst.operands.len() {
+                        if inst.operands[i] == cond_label {
+                            inst.operands[i] = pred_label;
+                        }
+                        i += 2;
+                    }
+                }
+            }
             func.blocks.retain(|b| !loop_labels.contains(&b.label_id));
             coalesce_straight_line_blocks(&mut func);
             did_unroll = true;

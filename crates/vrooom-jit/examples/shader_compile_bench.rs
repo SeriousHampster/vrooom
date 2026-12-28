@@ -383,9 +383,18 @@ fn main() {
             .and_then(|s| s.to_str())
             .unwrap_or(path);
         if json_out {
+            let mut escaped_name = String::with_capacity(name.len());
+            for ch in name.chars() {
+                match ch {
+                    '"' => escaped_name.push_str("\\\""),
+                    '\\' => escaped_name.push_str("\\\\"),
+                    c if c.is_control() => escaped_name.push_str(&format!("\\u{:04x}", c as u32)),
+                    c => escaped_name.push(c),
+                }
+            }
             println!(
                 "{{\"shader\":\"{}\",\"spv_insts\":{},\"id_bound\":{},\"variants\":{},\"compile_ms\":{:.3},\"exec_bytes\":{},\"rodata_bytes\":{},\"mapped_bytes\":{},\"rss_before_kib\":{},\"rss_after_kib\":{},\"peak_rss_kib\":{},\"us_per_wave\":{:.3},\"mpix_per_sec\":{:.3},\"fnv1a\":\"0x{:016x}\"}}",
-                name,
+                escaped_name,
                 summary.instruction_count,
                 summary.id_bound,
                 variants,

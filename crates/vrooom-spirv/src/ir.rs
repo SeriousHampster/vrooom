@@ -2855,6 +2855,68 @@ impl SpirvModule {
                 _ => {}
             }
         }
+        let check_var_initializer = |var_id: u32,
+                                     pointee: u32,
+                                     init_opt: Option<u32>|
+         -> Result<(), SpirvValidationError> {
+            let Some(init_id) = init_opt else {
+                return Ok(());
+            };
+            if let Some(c) = self.consts.get(&init_id) {
+                let c_ty = c.ty_id(bool_ty);
+                let ok = c_ty == Some(pointee)
+                    || matches!(
+                        (
+                            c_ty.and_then(|t| self.types.get(&t)),
+                            self.types.get(&pointee),
+                        ),
+                        (
+                            Some(SpirvType::Pointer {
+                                storage_class: sc1,
+                                pointee_ty: pt1,
+                            }),
+                            Some(SpirvType::Pointer {
+                                storage_class: sc2,
+                                pointee_ty: pt2,
+                            }),
+                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                    );
+                if !ok {
+                    return Err(SpirvValidationError::TypeMismatch {
+                        op: Op::Variable,
+                        id: var_id,
+                    });
+                }
+                return Ok(());
+            }
+            if let Some(init_gv) = self.global_vars.get(&init_id) {
+                let ok = init_gv.ptr_ty == pointee
+                    || matches!(
+                        (self.types.get(&init_gv.ptr_ty), self.types.get(&pointee)),
+                        (
+                            Some(SpirvType::Pointer {
+                                storage_class: sc1,
+                                pointee_ty: pt1,
+                            }),
+                            Some(SpirvType::Pointer {
+                                storage_class: sc2,
+                                pointee_ty: pt2,
+                            }),
+                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                    );
+                if !ok {
+                    return Err(SpirvValidationError::TypeMismatch {
+                        op: Op::Variable,
+                        id: var_id,
+                    });
+                }
+                return Ok(());
+            }
+            Err(SpirvValidationError::TypeMismatch {
+                op: Op::Variable,
+                id: var_id,
+            })
+        };
         for (&gid, gv) in &self.global_vars {
             check_id(gid)?;
             // Not the pointee of `ptr_ty`, which an untyped variable does not have.
@@ -2862,6 +2924,7 @@ impl SpirvModule {
                 Some(SpirvType::Pointer { .. }) => gv.pointee_ty,
                 _ => return Err(SpirvValidationError::InvalidType(gv.ptr_ty)),
             };
+            check_var_initializer(gid, pointee, gv.initializer)?;
             match gv.storage_class {
                 StorageClass::Workgroup => {
                     let mut trunc = TypeTrunc::default();
@@ -3037,6 +3100,7 @@ impl SpirvModule {
                     return Err(SpirvValidationError::InvalidType(lv.ptr_ty));
                 }
                 let pointee_ty = lv.pointee_ty;
+                check_var_initializer(lv.id, pointee_ty, lv.initializer)?;
                 {
                     let mut trunc = TypeTrunc::default();
                     let sz = self.type_byte_size_memo(

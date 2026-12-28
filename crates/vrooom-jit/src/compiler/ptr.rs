@@ -3084,14 +3084,7 @@ impl<'a> WaveLowerer<'a> {
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
-                let u_vec = self.fb.ins().splat(
-                    if kind == MemElemKind::F32 {
-                        types::F32X4
-                    } else {
-                        types::I32X4
-                    },
-                    u_scalar,
-                );
+                let u_vec = self.fb.ins().splat(types::I32X4, u_scalar);
                 self.fb.ins().jump(join_blk, &[u_vec.into()]);
 
                 self.fb.switch_to_block(gather_blk);
@@ -3242,14 +3235,7 @@ impl<'a> WaveLowerer<'a> {
                 let u_addr = self.fb.ins().iadd(base_ptr, o0_eff);
                 let safe_u_ptr = self.fb.ins().select(u_in_b, u_addr, zero_page_ptr);
                 let u_scalar = self.emit_mem_load_at(safe_u_ptr, kind);
-                let u_vec = self.fb.ins().splat(
-                    if kind == MemElemKind::F32 {
-                        types::F32X4
-                    } else {
-                        types::I32X4
-                    },
-                    u_scalar,
-                );
+                let u_vec = self.fb.ins().splat(types::I32X4, u_scalar);
                 self.fb.ins().jump(join_blk, &[u_vec.into()]);
 
                 self.fb.switch_to_block(gather_blk);

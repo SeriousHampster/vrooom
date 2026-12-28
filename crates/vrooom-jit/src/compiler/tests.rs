@@ -11261,3 +11261,71 @@ fn branchless_if_conversion_uniform_load_and_quad_deriv_shuffle() {
         );
     }
 }
+
+#[test]
+fn rejects_mismatched_opvariable_initializer_on_slot_and_vars_locals() {
+    // Regression for Security H1:
+    // 1. A `LocalStorage::Slot`-backed array (`float[20]`) with a mismatched `OpConstantNull %u64`
+    //    initializer must be rejected cleanly (preventing partial 8B stores leaving uninitialized
+    //    host stack gaps readable via 16B `slot_load`).
+    // 2. A `LocalStorage::Vars`-backed `vec4` with a mismatched scalar `f32` initializer must be
+    //    rejected cleanly (preventing verifier panic or stale cross-strip leaks).
+    for test_slot in [true, false] {
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0600, 0, 64, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[11])); // Int64
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(
+            Op::EntryPoint,
+            &[ExecutionModel::GLCompute as u32, 30, 0x6e69_616d, 0],
+        ));
+        w.extend(spv_inst(
+            Op::ExecutionMode,
+            &[30, vrooom_spirv::ExecutionMode::LocalSize as u32, 4, 1, 1],
+        ));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeFloat, &[3, 32])); // f32
+        w.extend(spv_inst(Op::TypeInt, &[4, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeInt, &[5, 64, 0])); // u64
+        w.extend(spv_inst(Op::Constant, &[4, 6, 20])); // 20u
+        w.extend(spv_inst(Op::TypeArray, &[7, 3, 6])); // float[20]
+        w.extend(spv_inst(Op::TypeVector, &[8, 3, 4])); // vec4
+        w.extend(spv_inst(Op::ConstantNull, &[5, 9])); // null u64 (mismatched!)
+        w.extend(spv_inst(Op::Constant, &[3, 10, 0])); // 0.0f32 (mismatched for vec4!)
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[11, StorageClass::Function as u32, 7],
+        ));
+        w.extend(spv_inst(
+            Op::TypePointer,
+            &[12, StorageClass::Function as u32, 8],
+        ));
+
+        w.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[31]));
+        if test_slot {
+            w.extend(spv_inst(
+                Op::Variable,
+                &[11, 32, StorageClass::Function as u32, 9],
+            ));
+        } else {
+            w.extend(spv_inst(
+                Op::Variable,
+                &[12, 32, StorageClass::Function as u32, 10],
+            ));
+        }
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let res = std::panic::catch_unwind(|| compile_compute_shader(&w, "main"));
+        assert!(
+            res.is_ok(),
+            "mismatched OpVariable initializer must not panic"
+        );
+        assert!(
+            res.unwrap().is_err(),
+            "mismatched OpVariable initializer (test_slot={test_slot}) must be rejected"
+        );
+    }
+}

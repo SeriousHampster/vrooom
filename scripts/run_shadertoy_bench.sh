@@ -155,7 +155,7 @@ JIT_BIN=""
 if [[ "$RUN_JIT_MICROBENCH" -eq 1 ]]; then
     echo "[shadertoy_bench] Building vrooom-jit example shader_compile_bench (release)..." >&2
     cargo build --manifest-path "$ROOT/Cargo.toml" --release -p vrooom-jit --example shader_compile_bench >/dev/null
-    JIT_BIN="$ROOT/target/release/examples/shader_compile_bench"
+    JIT_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/examples/shader_compile_bench"
 fi
 
 # 2. Emit fullscreen triangle vertex shader
@@ -397,7 +397,8 @@ def maybe_save_png(ppm_path, png_path):
         img = Image.frombytes("RGB", (w, h), data)
         img.save(png_path)
     except Exception:
-        shutil.copyfile(ppm_path, png_path.replace(".png", ".ppm"))
+        ppm_dest = png_path[:-4] + ".ppm" if png_path.endswith(".png") else png_path + ".ppm"
+        shutil.copyfile(ppm_path, ppm_dest)
 
 have_spv_val = shutil.which("spirv-val") is not None
 drivers = ["vrooom", "lavapipe"] if driver_mode == "both" else [driver_mode]
@@ -550,4 +551,14 @@ else:
             else:
                 line += " FAIL | FAIL | - |"
         print(line)
+
+any_fail = False
+for row in rows:
+    for d in drivers:
+        if row["drv"].get(d) is None:
+            any_fail = True
+    if jit_bin and row["jit"] is None:
+        any_fail = True
+if any_fail:
+    sys.exit(1)
 PYEOF

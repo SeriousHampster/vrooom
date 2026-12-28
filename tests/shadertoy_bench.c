@@ -19,7 +19,6 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -257,6 +256,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     VkPhysicalDevice* pds = (VkPhysicalDevice*)malloc(sizeof(VkPhysicalDevice) * pd_count);
+    if (!pds) {
+        fprintf(stderr, "FAIL: out of memory allocating physical device list\n");
+        return 1;
+    }
     VK_CHECK(vkEnumeratePhysicalDevices(instance, &pd_count, pds));
     VkPhysicalDevice phys = pds[0];
     free(pds);
@@ -271,6 +274,10 @@ int main(int argc, char** argv) {
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, NULL);
     VkQueueFamilyProperties* qfs =
         (VkQueueFamilyProperties*)malloc(sizeof(VkQueueFamilyProperties) * qf_count);
+    if (!qfs) {
+        fprintf(stderr, "FAIL: out of memory allocating queue family list\n");
+        return 1;
+    }
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, qfs);
     uint32_t gfx_qf = UINT32_MAX;
     for (uint32_t i = 0; i < qf_count; i++) {
@@ -290,6 +297,10 @@ int main(int argc, char** argv) {
     VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, NULL, &ext_count, NULL));
     VkExtensionProperties* exts =
         (VkExtensionProperties*)malloc(sizeof(VkExtensionProperties) * (ext_count ? ext_count : 1));
+    if (!exts) {
+        fprintf(stderr, "FAIL: out of memory allocating extension list\n");
+        return 1;
+    }
     if (ext_count > 0) {
         VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, NULL, &ext_count, exts));
     }

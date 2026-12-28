@@ -1881,6 +1881,7 @@ fn compile_stage_internal(
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
         define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name)?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {

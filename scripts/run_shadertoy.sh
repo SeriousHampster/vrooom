@@ -464,11 +464,11 @@ GLSLEOF
         cd "$STAGE_DIR/shaders"
         glslangValidator -V100 src/main.vert -o spv/main.vert.spv >/dev/null
         glslangValidator -V100 src/buf.vert  -o spv/buf.vert.spv  >/dev/null
-        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/main.frag -o spv/main.frag.spv >/dev/null
-        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf.frag  -o spv/buf.frag.spv  >/dev/null
-        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf1.frag -o spv/buf1.frag.spv >/dev/null
-        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf2.frag -o spv/buf2.frag.spv >/dev/null
-        glslangValidator -V100 "${GLSL_DEFINES[@]}" src/buf3.frag -o spv/buf3.frag.spv >/dev/null
+        glslangValidator -V100 ${GLSL_DEFINES[@]+"${GLSL_DEFINES[@]}"} src/main.frag -o spv/main.frag.spv >/dev/null
+        glslangValidator -V100 ${GLSL_DEFINES[@]+"${GLSL_DEFINES[@]}"} src/buf.frag  -o spv/buf.frag.spv  >/dev/null
+        glslangValidator -V100 ${GLSL_DEFINES[@]+"${GLSL_DEFINES[@]}"} src/buf1.frag -o spv/buf1.frag.spv >/dev/null
+        glslangValidator -V100 ${GLSL_DEFINES[@]+"${GLSL_DEFINES[@]}"} src/buf2.frag -o spv/buf2.frag.spv >/dev/null
+        glslangValidator -V100 ${GLSL_DEFINES[@]+"${GLSL_DEFINES[@]}"} src/buf3.frag -o spv/buf3.frag.spv >/dev/null
         if [[ "$USE_SPIRV_OPT" -eq 1 ]]; then
             for spv in spv/main.frag.spv spv/buf.frag.spv spv/buf1.frag.spv spv/buf2.frag.spv spv/buf3.frag.spv; do
                 spirv-opt -O "$spv" -o "${spv}.opt"
@@ -638,12 +638,21 @@ run_for_driver() {
         else
             dest="$PWD/screenshot_${drv}.bmp"
         fi
+        mkdir -p "$(dirname "$dest")"
         if [[ "$want_png" -eq 1 ]]; then
-            python3 - "$run_dir/screenshot_0.bmp" "$dest" <<'PYEOF'
+            if ! python3 - "$run_dir/screenshot_0.bmp" "$dest" <<'PYEOF'
 import sys
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    sys.exit(2)
 Image.open(sys.argv[1]).save(sys.argv[2])
 PYEOF
+            then
+                dest="${dest%.png}.bmp"
+                cp "$run_dir/screenshot_0.bmp" "$dest"
+                echo "[run_shadertoy] WARNING: python3-pil not installed; saved BMP fallback: $dest" >&2
+            fi
         else
             cp "$run_dir/screenshot_0.bmp" "$dest"
         fi
@@ -700,40 +709,47 @@ if lvp_line or vrm_line or (lvp_shot and vrm_shot):
     if lvp_shot and vrm_shot and os.path.isfile(lvp_shot) and os.path.isfile(vrm_shot):
         def read_rgb(p):
             if p.endswith(".png"):
-                from PIL import Image
+                try:
+                    from PIL import Image
+                except ImportError:
+                    return None
                 im = Image.open(p).convert("RGB")
                 return im.width, im.height, im.tobytes(), 3
             d = open(p, "rb").read()
             off = struct.unpack_from("<I", d, 10)[0]
             bw, bh = struct.unpack_from("<ii", d, 18)
             return bw, abs(bh), d[off:], 4
-        w1, h1, p1, s1 = read_rgb(lvp_shot)
-        w2, h2, p2, s2 = read_rgb(vrm_shot)
-        if (w1, h1, s1, len(p1)) == (w2, h2, s2, len(p2)):
-            n = w1 * h1
-            diff = 0
-            max_d = 0
-            sum_d = 0
-            if s1 == 3:
-                for i in range(0, len(p1), 3):
-                    dr = abs(p1[i] - p2[i])
-                    dg = abs(p1[i+1] - p2[i+1])
-                    db = abs(p1[i+2] - p2[i+2])
-                    m = max(dr, dg, db)
-                    if m:
-                        diff += 1
-                        if m > max_d: max_d = m
-                        sum_d += dr + dg + db
-            else:
-                for i in range(0, len(p1), 4):
-                    dr = abs(p1[i+3] - p2[i+3])
-                    dg = abs(p1[i+2] - p2[i+2])
-                    db = abs(p1[i+1] - p2[i+1])
-                    m = max(dr, dg, db)
-                    if m:
-                        diff += 1
-                        if m > max_d: max_d = m
-                        sum_d += dr + dg + db
-            print(f"Pixels   : {diff}/{n} differ ({100.0*diff/n:.3f}%), max_diff={max_d}/255, mean_abs={sum_d/(n*3):.4f}/255")
+        r1, r2 = read_rgb(lvp_shot), read_rgb(vrm_shot)
+        if r1 is None or r2 is None:
+            print("Pixels   : (skipped PNG comparison; python3-pil not installed)")
+        else:
+            w1, h1, p1, s1 = r1
+            w2, h2, p2, s2 = r2
+            if (w1, h1, s1, len(p1)) == (w2, h2, s2, len(p2)):
+                n = w1 * h1
+                diff = 0
+                max_d = 0
+                sum_d = 0
+                if s1 == 3:
+                    for i in range(0, len(p1), 3):
+                        dr = abs(p1[i] - p2[i])
+                        dg = abs(p1[i+1] - p2[i+1])
+                        db = abs(p1[i+2] - p2[i+2])
+                        m = max(dr, dg, db)
+                        if m:
+                            diff += 1
+                            if m > max_d: max_d = m
+                            sum_d += dr + dg + db
+                else:
+                    for i in range(0, len(p1), 4):
+                        dr = abs(p1[i+3] - p2[i+3])
+                        dg = abs(p1[i+2] - p2[i+2])
+                        db = abs(p1[i+1] - p2[i+1])
+                        m = max(dr, dg, db)
+                        if m:
+                            diff += 1
+                            if m > max_d: max_d = m
+                            sum_d += dr + dg + db
+                print(f"Pixels   : {diff}/{n} differ ({100.0*diff/n:.3f}%), max_diff={max_d}/255, mean_abs={sum_d/(n*3):.4f}/255")
     print("=" * 78)
 PYEOF

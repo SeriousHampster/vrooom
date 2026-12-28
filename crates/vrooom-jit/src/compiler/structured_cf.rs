@@ -453,7 +453,7 @@ impl<'a> WaveLowerer<'a> {
                         return false;
                     }
                 }
-                Op::Bitcast => {
+                Op::Bitcast | Op::Select => {
                     if inst.result_type.is_some_and(|rt| {
                         matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
                     }) {
@@ -480,7 +480,6 @@ impl<'a> WaveLowerer<'a> {
                 | Op::LogicalOr
                 | Op::LogicalAnd
                 | Op::LogicalNot
-                | Op::Select
                 | Op::Any
                 | Op::All
                 | Op::IsNan
@@ -637,7 +636,9 @@ impl<'a> WaveLowerer<'a> {
                     let empty_then = *true_block == merge_block && *false_block != merge_block;
                     let arm_is_enclosing_target = |lbl: u32| -> bool {
                         loop_ctx.is_some_and(|lc| lbl == lc.merge_label || lbl == lc.continue_label)
-                            || switch_ctx.is_some_and(|sc| lbl == sc.merge_label)
+                            || switch_ctx.is_some_and(|sc| {
+                                lbl == sc.merge_label || sc.target_masks.contains_key(&lbl)
+                            })
                     };
                     let merge_has_phi = self
                         .blocks_by_label
@@ -2415,12 +2416,7 @@ impl<'a> WaveLowerer<'a> {
                         self.init_local_slot(*slot, comp_tys, lv.initializer)?;
                     }
                     LocalStorage::Vars(vars) => {
-                        if let Some(init_id) = lv.initializer {
-                            let init_comps = self.eval_val(init_id)?.as_components();
-                            for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                                self.fb.def_var(var, val);
-                            }
-                        }
+                        self.init_local_vars(vars, &comp_tys, lv.initializer, false)?;
                     }
                 }
                 storage

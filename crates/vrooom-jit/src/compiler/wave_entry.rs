@@ -1681,17 +1681,9 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.def_var(e_vars[i], z64);
                     }
                 }
-            } else if let Some(init_id) = init_opt {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                    self.fb.def_var(var, val);
-                }
             } else {
                 let comp_tys = self.type_component_types(self.local_var_tys[&lv_id]);
-                for (var, vty) in vars.into_iter().zip(comp_tys) {
-                    let z = self.zero_vec(vty);
-                    self.fb.def_var(var, z);
-                }
+                self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
         }
         let priv_inits: Vec<(u32, Option<u32>)> = self
@@ -1757,17 +1749,9 @@ impl<'a> WaveLowerer<'a> {
                         self.fb.def_var(e_vars[i], z64);
                     }
                 }
-            } else if let Some(init_id) = init_opt {
-                let init_comps = self.eval_val(init_id)?.as_components();
-                for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                    self.fb.def_var(var, val);
-                }
             } else {
                 let comp_tys = self.type_component_types(self.local_var_tys[&gv_id]);
-                for (var, vty) in vars.into_iter().zip(comp_tys) {
-                    let z = self.zero_vec(vty);
-                    self.fb.def_var(var, z);
-                }
+                self.init_local_vars(&vars, &comp_tys, init_opt, true)?;
             }
         }
         self.ptrs.clear();
@@ -3399,12 +3383,7 @@ impl<'a> WaveLowerer<'a> {
                     self.init_local_slot(*slot, comp_tys, lv.initializer)?;
                 }
                 LocalStorage::Vars(vars) => {
-                    if let Some(init_id) = lv.initializer {
-                        let init_comps = self.eval_val(init_id)?.as_components();
-                        for (&var, &val) in vars.iter().zip(init_comps.iter()) {
-                            self.fb.def_var(var, val);
-                        }
-                    }
+                    self.init_local_vars(vars, &comp_tys, lv.initializer, false)?;
                 }
             }
             self.local_vars.insert(lv.id, storage);

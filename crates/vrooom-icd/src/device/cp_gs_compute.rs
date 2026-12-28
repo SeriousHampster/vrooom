@@ -1539,74 +1539,72 @@ impl CpTokenSink<'_> {
                                 i += 6;
                             }
                         }
-                        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY => {
-                            if n >= 6 {
-                                let num_tris = (n - 4) / 2;
-                                for p in 0..num_tris {
-                                    let i = 2 * p;
-                                    let v0 = i;
-                                    let v2 = i + 2;
-                                    let v4 = i + 4;
-                                    let a01 = if p == 0 { 1 } else { i - 2 };
-                                    let a12 = if i + 7 < n { i + 6 } else { i + 5 };
-                                    let a20 = i + 3;
-                                    // Vulkan §21.1.12 Table "Triangle Strips With Adjacency".
-                                    let prim = if (p & 1) == 0 {
-                                        [
-                                            run_verts[v0],
-                                            run_verts[a01],
-                                            run_verts[v2],
-                                            run_verts[a12],
-                                            run_verts[v4],
-                                            run_verts[a20],
-                                        ]
-                                    } else {
-                                        [
-                                            run_verts[v2],
-                                            run_verts[a01],
-                                            run_verts[v0],
-                                            run_verts[a20],
-                                            run_verts[v4],
-                                            run_verts[a12],
-                                        ]
-                                    };
-                                    self.run_gs_on_primitive(
-                                        &prim,
-                                        $in_prim_id,
-                                        pipe,
-                                        gs,
-                                        desc_ptr_for_gs,
-                                        &mut out_verts,
-                                        &mut layer_slots,
-                                        &mut extra_layer_slots,
-                                        eff_rasterizer_discard,
-                                        eff_polygon_mode,
-                                        eff_depth_clamp_enable,
-                                        eff_line_width,
-                                        eff_depth_bias_enable,
-                                        eff_bias_const,
-                                        eff_bias_clamp,
-                                        eff_bias_slope,
-                                        eff_blend_constants,
-                                        eff_depth_test,
-                                        eff_depth_write,
-                                        eff_depth_cmp,
-                                        eff_stencil_test,
-                                        eff_stencil_front,
-                                        eff_stencil_back,
-                                        active_vps,
-                                        cull_mode,
-                                        front_face,
-                                        depth_res_r,
-                                        active_varyings,
-                                        clip_dist_count,
-                                        cull_dist_count,
-                                        wave_width,
-                                        clip_poly,
-                                        stats_on,
-                                    );
-                                    $in_prim_id = $in_prim_id.wrapping_add(1);
-                                }
+                        sys::VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY if n >= 6 => {
+                            let num_tris = (n - 4) / 2;
+                            for p in 0..num_tris {
+                                let i = 2 * p;
+                                let v0 = i;
+                                let v2 = i + 2;
+                                let v4 = i + 4;
+                                let a01 = if p == 0 { 1 } else { i - 2 };
+                                let a12 = if i + 7 < n { i + 6 } else { i + 5 };
+                                let a20 = i + 3;
+                                // Vulkan §21.1.12 Table "Triangle Strips With Adjacency".
+                                let prim = if (p & 1) == 0 {
+                                    [
+                                        run_verts[v0],
+                                        run_verts[a01],
+                                        run_verts[v2],
+                                        run_verts[a12],
+                                        run_verts[v4],
+                                        run_verts[a20],
+                                    ]
+                                } else {
+                                    [
+                                        run_verts[v2],
+                                        run_verts[a01],
+                                        run_verts[v0],
+                                        run_verts[a20],
+                                        run_verts[v4],
+                                        run_verts[a12],
+                                    ]
+                                };
+                                self.run_gs_on_primitive(
+                                    &prim,
+                                    $in_prim_id,
+                                    pipe,
+                                    gs,
+                                    desc_ptr_for_gs,
+                                    &mut out_verts,
+                                    &mut layer_slots,
+                                    &mut extra_layer_slots,
+                                    eff_rasterizer_discard,
+                                    eff_polygon_mode,
+                                    eff_depth_clamp_enable,
+                                    eff_line_width,
+                                    eff_depth_bias_enable,
+                                    eff_bias_const,
+                                    eff_bias_clamp,
+                                    eff_bias_slope,
+                                    eff_blend_constants,
+                                    eff_depth_test,
+                                    eff_depth_write,
+                                    eff_depth_cmp,
+                                    eff_stencil_test,
+                                    eff_stencil_front,
+                                    eff_stencil_back,
+                                    active_vps,
+                                    cull_mode,
+                                    front_face,
+                                    depth_res_r,
+                                    active_varyings,
+                                    clip_dist_count,
+                                    cull_dist_count,
+                                    wave_width,
+                                    clip_poly,
+                                    stats_on,
+                                );
+                                $in_prim_id = $in_prim_id.wrapping_add(1);
                             }
                         }
                         _ => {}

@@ -542,7 +542,7 @@ pub(super) fn decode_vertex_attr(
     );
     // Only missing components get the default alpha, even on a failed fetch.
     let mut out = [0.0; 4];
-    if !format_info(fmt).is_some_and(|info| info.component_count == 4) {
+    if format_info(fmt).is_none_or(|info| info.component_count != 4) {
         out[3] = if is_int { f32::from_bits(1) } else { 1.0 };
     }
     if vb.ptr.is_null() || off > vb.size {

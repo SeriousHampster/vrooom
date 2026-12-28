@@ -317,9 +317,11 @@ pub fn precheck_triangle(
     cull_mode: CullMode,
     front_face: FrontFace,
 ) -> Option<PrecheckedTri> {
-    if !(p0[3] > 0.0 && p1[3] > 0.0 && p2[3] > 0.0)
-        || !((p0[0] + p0[1] + p0[2]) + (p1[0] + p1[1] + p1[2]) + (p2[0] + p2[1] + p2[2]))
-            .is_finite()
+    if !(p0[3] > 0.0
+        && p1[3] > 0.0
+        && p2[3] > 0.0
+        && ((p0[0] + p0[1] + p0[2]) + (p1[0] + p1[1] + p1[2]) + (p2[0] + p2[1] + p2[2]))
+            .is_finite())
     {
         return None;
     }
@@ -945,17 +947,21 @@ impl TriangleSetup {
         active_varying_count: usize,
         opts: &RasterOptions,
     ) -> bool {
-        if !(v0.pos[3] > 0.0 && v1.pos[3] > 0.0 && v2.pos[3] > 0.0)
-            || !(v0.pos[3].is_finite() && v1.pos[3].is_finite() && v2.pos[3].is_finite())
-            || !v0.pos[0].is_finite()
-            || !v0.pos[1].is_finite()
-            || !v0.pos[2].is_finite()
-            || !v1.pos[0].is_finite()
-            || !v1.pos[1].is_finite()
-            || !v1.pos[2].is_finite()
-            || !v2.pos[0].is_finite()
-            || !v2.pos[1].is_finite()
-            || !v2.pos[2].is_finite()
+        if !(v0.pos[3] > 0.0
+            && v1.pos[3] > 0.0
+            && v2.pos[3] > 0.0
+            && v0.pos[3].is_finite()
+            && v1.pos[3].is_finite()
+            && v2.pos[3].is_finite()
+            && v0.pos[0].is_finite()
+            && v0.pos[1].is_finite()
+            && v0.pos[2].is_finite()
+            && v1.pos[0].is_finite()
+            && v1.pos[1].is_finite()
+            && v1.pos[2].is_finite()
+            && v2.pos[0].is_finite()
+            && v2.pos[1].is_finite()
+            && v2.pos[2].is_finite())
         {
             return false;
         }

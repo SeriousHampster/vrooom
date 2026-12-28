@@ -1663,9 +1663,9 @@ pub fn clear_color_image(img: &ImageState, p: &CmdClearColorImagePayload) {
                 else {
                     break;
                 };
-                if !z_off
+                if z_off
                     .checked_add(required_span)
-                    .is_some_and(|end| end <= img.bound_size as usize)
+                    .is_none_or(|end| end > img.bound_size as usize)
                 {
                     break;
                 }
@@ -1744,9 +1744,9 @@ pub fn clear_depth_stencil_image(img: &ImageState, p: &CmdClearDepthStencilImage
                 else {
                     break;
                 };
-                if !z_off
+                if z_off
                     .checked_add(required_span)
-                    .is_some_and(|end| end <= img.bound_size as usize)
+                    .is_none_or(|end| end > img.bound_size as usize)
                 {
                     break;
                 }

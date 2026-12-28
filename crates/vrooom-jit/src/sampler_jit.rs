@@ -393,7 +393,7 @@ impl SamplerHelperCache {
 /// Vulkan §16.9.1: explicit-LOD sampling without explicit gradients disables anisotropy.
 #[inline]
 fn effective_anisotropy(key: &SamplerCacheKey) -> bool {
-    key.anisotropy_enable && !(key.is_explicit_lod && !key.has_grad)
+    key.anisotropy_enable && (!key.is_explicit_lod || key.has_grad)
 }
 
 /// True when the texture view has only a single mip level, anisotropy is inactive, and

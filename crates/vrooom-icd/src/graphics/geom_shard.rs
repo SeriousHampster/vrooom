@@ -29,14 +29,14 @@ fn read_shard_index_raw(params: &GeomBatchParams, elem_idx: u64) -> (u32, bool) 
         (v as u32, params.prim_restart && v == u8::MAX)
     } else if params.ib_type == sys::VK_INDEX_TYPE_UINT16 as u32 {
         let off = elem_idx.saturating_mul(2);
-        if !off.checked_add(2).is_some_and(|e| e <= params.ib_size) {
+        if off.checked_add(2).is_none_or(|e| e > params.ib_size) {
             return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u16) };
         (v as u32, params.prim_restart && v == u16::MAX)
     } else {
         let off = elem_idx.saturating_mul(4);
-        if !off.checked_add(4).is_some_and(|e| e <= params.ib_size) {
+        if off.checked_add(4).is_none_or(|e| e > params.ib_size) {
             return (0, false);
         }
         let v = unsafe { core::ptr::read_unaligned(params.ib_ptr.add(off as usize) as *const u32) };

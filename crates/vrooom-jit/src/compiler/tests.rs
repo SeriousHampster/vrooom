@@ -8807,13 +8807,14 @@ mod copy_memory_sized {
             op(Op::FunctionEnd, &[]),
         ];
         // Too long to be inlined, so the pointer really goes through a return value.
+        // Start above %199 (GLSL.std.450 OpExtInstImport in Shader::words()).
         let mut long_helper = returns_its_argument.to_vec();
         long_helper.splice(
             3..3,
             (0..400).map(|i| {
                 op(
                     Op::IAdd,
-                    &[3, 130 + i, if i == 0 { 5 } else { 129 + i }, 25],
+                    &[3, 200 + i, if i == 0 { 5 } else { 199 + i }, 25],
                 )
             }),
         );

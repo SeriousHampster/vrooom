@@ -1510,8 +1510,8 @@ impl<'a> WaveLowerer<'a> {
                                 let q2_v = self.fb.ins().splat(types::F32X4, q2_s);
                                 let dq10_v = self.fb.ins().fsub(q1_v, q0_v);
                                 let dq20_v = self.fb.ins().fsub(q2_v, q0_v);
-                                let q_tmp = self.fb.ins().fma(b1, dq10_v, q0_v);
-                                let q = self.fb.ins().fma(b2, dq20_v, q_tmp);
+                                let q_tmp = self.fast_fma(b1, dq10_v, q0_v);
+                                let q = self.fast_fma(b2, dq20_v, q_tmp);
                                 let abs_q = self.fb.ins().fabs(q);
                                 let eps = self.splat_f32(1e-20);
                                 let one_v = self.splat_f32(1.0);
@@ -1828,15 +1828,8 @@ impl<'a> WaveLowerer<'a> {
         // If fragment shader used discard/OpKill, clear discarded lane bits in ctx.live_mask.
         if self.stage == CompileStage::Fragment && self.uses_discard {
             let surv = self.fb.use_var(self.fs_live_mask_var.unwrap());
-            let mut surv_nib = self.fb.ins().iconst(types::I64, 0);
-            for lane in 0..4u8 {
-                let lv = self.fb.ins().extractlane(surv, lane);
-                let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, lv, 0);
-                let bit = self.fb.ins().iconst(types::I64, 1i64 << lane);
-                let zero64 = self.fb.ins().iconst(types::I64, 0);
-                let add = self.fb.ins().select(on, bit, zero64);
-                surv_nib = self.fb.ins().bor(surv_nib, add);
-            }
+            let surv_hb = self.fb.ins().vhigh_bits(types::I8, surv);
+            let surv_nib = self.fb.ins().uextend(types::I64, surv_hb);
             let clear_mask_nibble = self.fb.ins().iconst(types::I64, 0xF);
             let shifted_clear = self.fb.ins().ishl(clear_mask_nibble, shift_i64);
             let keep_other = self.fb.ins().bnot(shifted_clear);
@@ -2275,10 +2268,10 @@ impl<'a> WaveLowerer<'a> {
             let db1_dy_v = self.fb.ins().splat(types::F32X4, db1_dy_s);
             let db2_dx_v = self.fb.ins().splat(types::F32X4, db2_dx_s);
             let db2_dy_v = self.fb.ins().splat(types::F32X4, db2_dy_s);
-            let b1_t = self.fb.ins().fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
-            let b1 = self.fb.ins().fma(oy_v, db1_dy_v, b1_t);
-            let b2_t = self.fb.ins().fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
-            let b2 = self.fb.ins().fma(oy_v, db2_dy_v, b2_t);
+            let b1_t = self.fast_fma(ox_v, db1_dx_v, self.fs_b1_quad0_v);
+            let b1 = self.fast_fma(oy_v, db1_dy_v, b1_t);
+            let b2_t = self.fast_fma(ox_v, db2_dx_v, self.fs_b2_quad0_v);
+            let b2 = self.fast_fma(oy_v, db2_dy_v, b2_t);
             self.fs_b1_v = b1;
             self.fs_b2_v = b2;
             self.fs_bary_inited = true;
@@ -2340,8 +2333,8 @@ impl<'a> WaveLowerer<'a> {
                     let q2_v = self.fb.ins().splat(types::F32X4, q2_s);
                     let dq10_v = self.fb.ins().fsub(q1_v, q0_v);
                     let dq20_v = self.fb.ins().fsub(q2_v, q0_v);
-                    let q_tmp = self.fb.ins().fma(b1, dq10_v, q0_v);
-                    let q = self.fb.ins().fma(b2, dq20_v, q_tmp);
+                    let q_tmp = self.fast_fma(b1, dq10_v, q0_v);
+                    let q = self.fast_fma(b2, dq20_v, q_tmp);
                     let abs_q = self.fb.ins().fabs(q);
                     let eps = self.splat_f32(1e-20);
                     let one_v = self.splat_f32(1.0);
@@ -2383,8 +2376,8 @@ impl<'a> WaveLowerer<'a> {
         let ro_flags = MemFlagsData::trusted().with_readonly().with_can_move();
         let cx_v = self.fb.ins().fadd(self.fs_cx_quad0_v, ox_v);
         let cy_v = self.fb.ins().fadd(self.fs_cy_quad0_v, oy_v);
-        let z_tmp = self.fb.ins().fma(cx_v, self.fs_dz_dx_v, self.fs_z_org_v);
-        let frag_z_raw = self.fb.ins().fma(cy_v, self.fs_dz_dy_v, z_tmp);
+        let z_tmp = self.fast_fma(cx_v, self.fs_dz_dx_v, self.fs_z_org_v);
+        let frag_z_raw = self.fast_fma(cy_v, self.fs_dz_dy_v, z_tmp);
         let zmin_s = self.fb.ins().load(
             types::F32,
             ro_flags,

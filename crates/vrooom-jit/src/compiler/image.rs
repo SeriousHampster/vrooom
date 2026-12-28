@@ -2993,7 +2993,7 @@ impl<'a> WaveLowerer<'a> {
             let half = this.splat_f32(0.5);
             let c0 = this.fb.ins().fmax(v, z);
             let c = this.fb.ins().fmin(c0, one);
-            let sc = this.fb.ins().fma(c, s255, half);
+            let sc = this.fast_fma(c, s255, half);
             this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
         };
 
@@ -3102,7 +3102,7 @@ impl<'a> WaveLowerer<'a> {
                 let cl = |this: &mut Self, v: Value, scale: Value| -> Value {
                     let c0 = this.fb.ins().fmax(v, z);
                     let c = this.fb.ins().fmin(c0, one);
-                    let sc = this.fb.ins().fma(c, scale, half);
+                    let sc = this.fast_fma(c, scale, half);
                     this.fb.ins().fcvt_to_uint_sat(types::I32X4, sc)
                 };
                 let r10 = cl(s, rgba[0], s1023);

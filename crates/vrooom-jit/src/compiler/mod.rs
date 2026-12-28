@@ -76,15 +76,12 @@ use std::mem::offset_of;
 use std::sync::{Arc, Mutex};
 
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
-use cranelift_codegen::dominator_tree::DominatorTree;
-use cranelift_codegen::flowgraph::ControlFlowGraph;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     types, AbiParam, Block, ConstantData, FuncRef, GlobalValueData, InstBuilder, InstructionData,
     MemFlagsData, Opcode, SigRef, Signature, StackSlot, StackSlotData, StackSlotKind, Value,
     ValueDef,
 };
-use cranelift_codegen::loop_analysis::LoopAnalysis;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleError, ModuleReloc};
@@ -850,6 +847,63 @@ fn extract_xfb_layout(spv: &SpirvModule, ep: &vrooom_spirv::EntryPoint) -> XfbLa
 struct AlignedZeroPage([u8; 4096]);
 static ZERO_UBO_PAGE: AlignedZeroPage = AlignedZeroPage([0u8; 4096]);
 
+/// Maximum Cranelift SSA value count for which we keep a `(Context, FunctionBuilderContext)`
+/// cached in thread-local storage; compilations exceeding this drop their buffers afterward so
+/// huge shaders never pin `regalloc2::Ctx` RSS.
+const MAX_TLS_CLIF_REUSE_VALUES: usize = 32_768;
+
+thread_local! {
+    static TLS_CLIF_SCRATCH: std::cell::RefCell<
+        Option<(cranelift_codegen::Context, FunctionBuilderContext)>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+fn take_clif_scratch() -> (cranelift_codegen::Context, FunctionBuilderContext) {
+    TLS_CLIF_SCRATCH.with(|cell| {
+        cell.borrow_mut().take().unwrap_or_else(|| {
+            (
+                cranelift_codegen::Context::new(),
+                FunctionBuilderContext::new(),
+            )
+        })
+    })
+}
+
+fn return_clif_scratch(
+    mut ctx: cranelift_codegen::Context,
+    fb_ctx: FunctionBuilderContext,
+    peak_values: usize,
+) {
+    if peak_values > MAX_TLS_CLIF_REUSE_VALUES {
+        drop(ctx);
+        drop(fb_ctx);
+        return;
+    }
+    ctx.clear();
+    TLS_CLIF_SCRATCH.with(|cell| {
+        *cell.borrow_mut() = Some((ctx, fb_ctx));
+    });
+}
+
+fn isa_has_hw_fma(isa: &dyn cranelift_codegen::isa::TargetIsa) -> bool {
+    if cfg!(target_arch = "aarch64") {
+        return true;
+    }
+    if cfg!(target_arch = "x86_64") {
+        let mut has_avx = false;
+        let mut has_fma = false;
+        for f in isa.isa_flags() {
+            if f.name == "has_avx" && f.as_bool() == Some(true) {
+                has_avx = true;
+            } else if f.name == "has_fma" && f.as_bool() == Some(true) {
+                has_fma = true;
+            }
+        }
+        return has_avx && has_fma;
+    }
+    false
+}
+
 /// Cranelift's `remat.isle` does not mark `vconst` as rematerializable, so egraph LICM hoists
 /// every 128-bit vector constant out of the strip loop into `entry_blk`, exhausting vector
 /// registers and turning uses into stack spill reloads. Running `ctx.optimize` first preserves
@@ -885,12 +939,10 @@ fn demote_loop_hoisted_vconsts(
         return Ok(());
     };
 
-    let mut cfg = ControlFlowGraph::new();
-    cfg.compute(&ctx.func);
-    let mut domtree = DominatorTree::new();
-    domtree.compute(&ctx.func, &cfg);
-    let mut loops = LoopAnalysis::new();
-    loops.compute(&ctx.func, &cfg, &domtree);
+    // `ctx.optimize` already recomputed `ctx.cfg` and `ctx.domtree` at the end of `egraph_pass`;
+    // reuse them directly and populate `ctx.loop_analysis` in-place (zero extra allocations).
+    ctx.compute_loop_analysis();
+    let loops = &ctx.loop_analysis;
 
     let mut vconst_bytes: HashMap<Value, (usize, types::Type, [u8; 16])> = HashMap::new();
     for blk in ctx.func.layout.blocks() {
@@ -967,6 +1019,7 @@ fn demote_loop_hoisted_vconsts(
             args: [lhs, inv_v],
         };
     }
+    let loops = &ctx.loop_analysis;
 
     // Also collect loop-invariant `splat(load(readonly + notrap, base, off))` values (e.g.
     // `TriangleSetup.varyings`, `db1_dx..db2_dy`, UBO uniforms, push constants) that Cranelift's
@@ -1162,7 +1215,12 @@ fn demote_loop_hoisted_vconsts(
                 }
                 let rv = ctx.func.dfg.resolve_aliases(arg);
                 if let Some(&(def_lvl, ty, bytes)) = vconst_bytes.get(&rv) {
+                    // Never demote all-zero (`vxorps`/`movi #0`) or all-ones (`vpcmpeqd`/`movi #-1`)
+                    // constants to memory loads — hardware materializes them in 0-1 cycles with
+                    // zero memory traffic.
                     if def_lvl < use_lvl
+                        && bytes != [0u8; 16]
+                        && bytes != [0xFFu8; 16]
                         && matches!(ctx.func.dfg.value_def(rv), ValueDef::Result(_, 0))
                     {
                         loop_distinct.entry(lp).or_default().insert(rv);
@@ -1517,7 +1575,9 @@ fn compile_stage_internal(
         .declare_function(export_name, Linkage::Export, &sig)
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
 
-    let mut ctx = jit_module.make_context();
+    let has_hw_fma = isa_has_hw_fma(jit_module.isa());
+    let (mut ctx, mut fb_ctx) = take_clif_scratch();
+    let mut peak_clif_values: usize = 0;
 
     // Plan and pre-compile pure multi-called helper functions once into the same `JITModule`
     // using `CallConv::Tail` (up to 8 SIMD register args/returns on both x86-64 and AArch64).
@@ -1568,7 +1628,6 @@ fn compile_stage_internal(
             ctx.set_disasm(true);
         }
         {
-            let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
             let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1595,6 +1654,7 @@ fn compile_stage_internal(
                 outlined_plan.clone(),
                 h_refs,
                 true,
+                has_hw_fma,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -1609,6 +1669,7 @@ fn compile_stage_internal(
             }
             lowerer.fb.finalize(target_cfg);
         }
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
         define_optimized_function(&mut jit_module, h_clif_id, &mut ctx, ptr_ty, &hname)?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
@@ -1640,7 +1701,6 @@ fn compile_stage_internal(
         spill_frame_bytes,
         sample_sites,
     ) = {
-        let mut fb_ctx = FunctionBuilderContext::new();
         let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
         let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
         let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1665,6 +1725,7 @@ fn compile_stage_internal(
             outlined_plan.clone(),
             h_refs,
             false,
+            has_hw_fma,
         );
         let prof = compile_profile_enabled();
         let t_lower = prof.then(std::time::Instant::now);
@@ -1745,6 +1806,7 @@ fn compile_stage_internal(
     if dump_asm {
         ctx.set_disasm(true);
     }
+    peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
     define_optimized_function(&mut jit_module, clif_func_id, &mut ctx, ptr_ty, export_name)?;
     if dump_asm {
         if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
@@ -1768,7 +1830,6 @@ fn compile_stage_internal(
             ctx.set_disasm(true);
         }
         {
-            let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
             let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1792,6 +1853,7 @@ fn compile_stage_internal(
                 outlined_plan.clone(),
                 h_refs,
                 false,
+                has_hw_fma,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -1847,7 +1909,6 @@ fn compile_stage_internal(
             ctx.set_disasm(true);
         }
         {
-            let mut fb_ctx = FunctionBuilderContext::new();
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
             let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1871,6 +1932,7 @@ fn compile_stage_internal(
                 outlined_plan.clone(),
                 h_refs,
                 false,
+                has_hw_fma,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -1898,6 +1960,7 @@ fn compile_stage_internal(
             debug_assert_eq!(lowerer.sample_sites.len(), sample_sites.len());
             lowerer.fb.finalize(target_cfg);
         }
+        peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
         define_optimized_function(&mut jit_module, fid, &mut ctx, ptr_ty, &fast_name)?;
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
@@ -1910,6 +1973,7 @@ fn compile_stage_internal(
         None
     };
 
+    return_clif_scratch(ctx, fb_ctx, peak_clif_values);
     jit_module.finalize_definitions().map_err(map_module_err)?;
 
     let code_ptr = jit_module.get_finalized_function(clif_func_id);

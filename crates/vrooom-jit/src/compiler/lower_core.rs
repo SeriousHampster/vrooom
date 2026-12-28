@@ -710,6 +710,8 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) outlined_plan: Arc<OutlinedHelperPlan>,
     pub(super) outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
     pub(super) is_outlined_helper: bool,
+    pub(super) has_hw_fma: bool,
+    pub(super) block_const_cache: HashMap<(Block, types::Type, u32), Value>,
     pub(super) ray_query_vars: HashMap<u32, (RayQueryStorage, usize, u32)>,
     pub(super) ray_query_storage_bytes: u32,
     pub(super) rq_scratch_slot: Option<StackSlot>,
@@ -976,6 +978,7 @@ impl<'a> WaveLowerer<'a> {
         outlined_plan: Arc<OutlinedHelperPlan>,
         outlined_func_refs: HashMap<u32, cranelift_codegen::ir::FuncRef>,
         is_outlined_helper: bool,
+        has_hw_fma: bool,
     ) -> Self {
         let blocks_by_label = func.blocks.iter().map(|b| (b.label_id, b)).collect();
         let subgroup_size = if stage == CompileStage::Compute {
@@ -1230,6 +1233,8 @@ impl<'a> WaveLowerer<'a> {
             outlined_plan,
             outlined_func_refs,
             is_outlined_helper,
+            has_hw_fma,
+            block_const_cache: HashMap::new(),
             ray_query_vars: HashMap::new(),
             ray_query_storage_bytes: 0,
             rq_scratch_slot: None,
@@ -1346,6 +1351,16 @@ impl<'a> WaveLowerer<'a> {
             self.fb.switch_to_block(done_blk);
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    pub(super) fn fast_fma(&mut self, a: Value, b: Value, c: Value) -> Value {
+        if self.has_hw_fma {
+            self.fb.ins().fma(a, b, c)
+        } else {
+            let prod = self.fb.ins().fmul(a, b);
+            self.fb.ins().fadd(prod, c)
+        }
     }
 
     #[inline(always)]
@@ -1774,16 +1789,8 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_active_exec_mask_u32(&mut self) -> Value {
         let active_v = self.fb.use_var(self.exec_mask_var);
-        let mut mask_i32 = self.fb.ins().iconst(types::I32, 0);
-        let zero32 = self.fb.ins().iconst(types::I32, 0);
-        for lane in 0..4u8 {
-            let lv = self.fb.ins().extractlane(active_v, lane);
-            let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, lv, 0);
-            let bit = self.fb.ins().iconst(types::I32, 1i64 << lane);
-            let add = self.fb.ins().select(on, bit, zero32);
-            mask_i32 = self.fb.ins().bor(mask_i32, add);
-        }
-        mask_i32
+        let hb = self.fb.ins().vhigh_bits(types::I8, active_v);
+        self.fb.ins().uextend(types::I32, hb)
     }
 
     pub(super) fn resolve_ray_query_ptr(
@@ -2161,10 +2168,44 @@ impl<'a> WaveLowerer<'a> {
         }
     }
 
+    #[inline]
+    fn emit_cached_vconst_u32(&mut self, vty: types::Type, lane_bits: u32) -> Value {
+        if let Some(blk) = self.fb.current_block() {
+            if let Some(&v) = self.block_const_cache.get(&(blk, vty, lane_bits)) {
+                return v;
+            }
+            let b = lane_bits.to_le_bytes();
+            let raw = [
+                b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1],
+                b[2], b[3],
+            ];
+            let handle = self
+                .fb
+                .func
+                .dfg
+                .constants
+                .insert(ConstantData::from(raw.as_slice()));
+            let v = self.fb.ins().vconst(vty, handle);
+            self.block_const_cache.insert((blk, vty, lane_bits), v);
+            return v;
+        }
+        let b = lane_bits.to_le_bytes();
+        let raw = [
+            b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3], b[0], b[1],
+            b[2], b[3],
+        ];
+        let handle = self
+            .fb
+            .func
+            .dfg
+            .constants
+            .insert(ConstantData::from(raw.as_slice()));
+        self.fb.ins().vconst(vty, handle)
+    }
+
     pub(super) fn zero_vec(&mut self, vty: types::Type) -> Value {
         if vty == types::F32X4 {
-            let z = self.fb.ins().f32const(0.0);
-            self.fb.ins().splat(types::F32X4, z)
+            self.emit_cached_vconst_u32(types::F32X4, 0)
         } else if vty == types::I64 {
             self.fb.ins().iconst(types::I64, 0)
         } else if vty == types::F64 {
@@ -2176,19 +2217,16 @@ impl<'a> WaveLowerer<'a> {
         } else if vty == types::F32 {
             self.fb.ins().f32const(0.0)
         } else {
-            let z = self.fb.ins().iconst(types::I32, 0);
-            self.fb.ins().splat(types::I32X4, z)
+            self.emit_cached_vconst_u32(types::I32X4, 0)
         }
     }
 
     pub(super) fn splat_i32(&mut self, v: i32) -> Value {
-        let s = self.fb.ins().iconst(types::I32, v as i64);
-        self.fb.ins().splat(types::I32X4, s)
+        self.emit_cached_vconst_u32(types::I32X4, v as u32)
     }
 
     pub(super) fn splat_f32(&mut self, v: f32) -> Value {
-        let s = self.fb.ins().f32const(v);
-        self.fb.ins().splat(types::F32X4, s)
+        self.emit_cached_vconst_u32(types::F32X4, v.to_bits())
     }
 
     pub(super) fn splat_i64_lanes(&mut self, v: i64) -> [Value; 4] {

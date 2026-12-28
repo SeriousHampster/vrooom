@@ -11104,3 +11104,160 @@ fn local_stack_slot_dynamic_array_lane_isolation_and_oob() {
     assert_eq!(out[6], [0.0, 36.0, 0.0, 0.0]);
     assert_eq!(out[7], [0.0, 37.0, 0.0, 0.0]);
 }
+
+#[test]
+fn branchless_if_conversion_uniform_load_and_quad_deriv_shuffle() {
+    // 1. Compute shader exercising 1-arm empty-else branchless if-conversion, 2-arm tiny diamond
+    //    branchless if-conversion, 2-block empty-else with side effects, and runtime-uniform
+    //    SSBO offset loading (`buf[u_idx]`).
+    let spv_comp = compile_glsl(
+        "comp",
+        r#"
+        #version 450
+        layout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;
+        layout(set = 0, binding = 0) readonly buffer InBuf { float data[]; };
+        layout(set = 0, binding = 1) buffer OutBuf { vec4 out_vals[]; };
+        layout(push_constant) uniform PC { uint u_idx; } pc;
+
+        void main() {
+            uint id = gl_GlobalInvocationID.x;
+            float base = data[pc.u_idx]; // runtime-uniform dynamic offset!
+            float x = float(id) - 3.5;
+
+            // Tier 1a: 1-arm empty-else pure local selection (branchless if-conversion)
+            float min_v = 10.0;
+            float tag = -1.0;
+            if (x < 0.0) {
+                min_v = -x;
+                tag = 1.0;
+            }
+
+            // Tier 1b: 2-arm tiny pure diamond (branchless if-conversion)
+            float branch_v = 0.0;
+            if ((id & 1u) == 0u) {
+                branch_v = base + float(id);
+            } else {
+                branch_v = base - float(id);
+            }
+
+            // Tier 2: 2-block empty-else with non-local side effect (SSBO store)
+            out_vals[id] = vec4(min_v, tag, branch_v, 0.0);
+            if (id >= 4u) {
+                out_vals[id].w = 42.0;
+            }
+        }
+        "#,
+    );
+    let compiled = compile_compute_shader(&spv_comp, "main").expect("compile comp failed");
+    let mut data: [f32; 8] = [1.0, 2.0, 3.0, 100.0, 5.0, 6.0, 7.0, 8.0];
+    let mut out = [[0.0f32; 4]; 8];
+    let u_idx: u32 = 3; // data[3] == 100.0
+    let mut desc = DescriptorTable::default();
+    desc.buffers[0][0] = DescriptorBufferBinding {
+        ptr: data.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&data) as u64,
+    };
+    desc.buffers[0][1] = DescriptorBufferBinding {
+        ptr: out.as_mut_ptr() as *mut u8,
+        size: core::mem::size_of_val(&out) as u64,
+    };
+    let mut ctx = ComputeWaveContext {
+        wave_width: 8,
+        local_linear_base: 0,
+        exec_mask: 0xFF,
+        workgroup_id: [0, 0, 0],
+        _pad0: 0,
+        num_workgroups: [1, 1, 1],
+        _pad1: 0,
+        local_size: [8, 1, 1],
+        _pad2: 0,
+        descriptors: &desc,
+        push_constants: (&u_idx as *const u32) as *const u8,
+        push_constants_size: 4,
+        resume_phase: 0,
+        workgroup_mem: core::ptr::null_mut(),
+        workgroup_mem_size: 0,
+        spill_stride: 0,
+        spill_ptr: core::ptr::null_mut(),
+        sg_scratch_write: core::ptr::null_mut(),
+        sg_scratch_read: core::ptr::null(),
+    };
+    unsafe { (compiled.entry_fn)(&mut ctx) };
+
+    for id in 0..8usize {
+        let x = (id as f32) - 3.5;
+        let exp_min = if x < 0.0 { -x } else { 10.0 };
+        let exp_tag = if x < 0.0 { 1.0 } else { -1.0 };
+        let exp_b = if (id & 1) == 0 {
+            100.0 + id as f32
+        } else {
+            100.0 - id as f32
+        };
+        let exp_w = if id >= 4 { 42.0 } else { 0.0 };
+        assert_eq!(
+            out[id],
+            [exp_min, exp_tag, exp_b, exp_w],
+            "lane {id} mismatch"
+        );
+    }
+
+    // 2. Fragment shader exercising `shuffle`-based `dFdx`/`dFdy`/`fwidth` and `vhigh_bits`
+    //    discard mask compaction across a 2×2 quad.
+    let spv_frag = compile_glsl(
+        "frag",
+        r#"
+        #version 450
+        layout(location = 0) out vec4 fragColor;
+        void main() {
+            // Non-linear function across 2x2 quad: f(x, y) = 2*x + 5*y
+            float v = 2.0 * gl_FragCoord.x + 5.0 * gl_FragCoord.y;
+            float dx = dFdx(v);
+            float dy = dFdy(v);
+            float fw = fwidth(v);
+            if (gl_FragCoord.x > 1.0 && gl_FragCoord.y < 1.0) {
+                discard;
+            }
+            fragColor = vec4(dx, dy, fw, 1.0);
+        }
+        "#,
+    );
+    let fs = compile_fragment_shader(&spv_frag, "main").expect("compile frag failed");
+    assert!(fs.uses_discard);
+    let tri = vrooom_rast::TriangleSetup::default();
+    let mut out_color = vec![0.0f32; 4 * 64];
+    let mut out_depth = [0.0f32; 64];
+    let desc_f = DescriptorTable::default();
+    let mut fctx = FragmentWaveContext {
+        wave_width: 4,
+        quad_base: 0,
+        tile_px_x: 0,
+        tile_px_y: 0,
+        exec_mask: 0xF,
+        live_mask: 0xF,
+        tri: &tri,
+        z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+        out_color: out_color.as_mut_ptr(),
+        out_depth: out_depth.as_mut_ptr(),
+        descriptors: &desc_f,
+        push_constants: core::ptr::null(),
+        push_constants_size: 0,
+        flags: 0,
+        ..Default::default()
+    };
+    unsafe { (fs.entry_fn)(&mut fctx) };
+    // Quad pixels are (0.5, 0.5), (1.5, 0.5), (0.5, 1.5), (1.5, 1.5).
+    // Lane 1 (1.5, 0.5) discarded -> live_mask == 0b1101 (0xD).
+    assert_eq!(fctx.live_mask, 0xD, "vhigh_bits discard mask mismatch");
+    // dFdx = 2.0, dFdy = 5.0, fwidth = 7.0 on surviving lanes 0, 2, 3.
+    for lane in [0usize, 2, 3] {
+        assert!((out_color[lane] - 2.0).abs() < 1e-4, "dFdx lane {lane}");
+        assert!(
+            (out_color[64 + lane] - 5.0).abs() < 1e-4,
+            "dFdy lane {lane}"
+        );
+        assert!(
+            (out_color[2 * 64 + lane] - 7.0).abs() < 1e-4,
+            "fwidth lane {lane}"
+        );
+    }
+}

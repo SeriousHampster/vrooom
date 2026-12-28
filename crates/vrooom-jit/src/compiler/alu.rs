@@ -27,23 +27,38 @@ use super::*;
 
 impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_quad_deriv(&mut self, v: Value, is_y: bool) -> Value {
-        let l0 = self.fb.ins().extractlane(v, 0);
-        let l1 = self.fb.ins().extractlane(v, 1);
-        let l2 = self.fb.ins().extractlane(v, 2);
-        let l3 = self.fb.ins().extractlane(v, 3);
-        let (d0, d1, d2, d3) = if !is_y {
-            let top = self.fb.ins().fsub(l1, l0);
-            let bot = self.fb.ins().fsub(l3, l2);
-            (top, top, bot, bot)
+        let (hi_bytes, lo_bytes): ([u8; 16], [u8; 16]) = if !is_y {
+            // dFdx: [l1-l0, l1-l0, l3-l2, l3-l2]
+            (
+                [4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15],
+                [0, 1, 2, 3, 0, 1, 2, 3, 8, 9, 10, 11, 8, 9, 10, 11],
+            )
         } else {
-            let left = self.fb.ins().fsub(l2, l0);
-            let right = self.fb.ins().fsub(l3, l1);
-            (left, right, left, right)
+            // dFdy: [l2-l0, l3-l1, l2-l0, l3-l1]
+            (
+                [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15],
+                [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7],
+            )
         };
-        let mut out = self.fb.ins().splat(types::F32X4, d0);
-        out = self.fb.ins().insertlane(out, d1, 1);
-        out = self.fb.ins().insertlane(out, d2, 2);
-        self.fb.ins().insertlane(out, d3, 3)
+        let hi_imm = self
+            .fb
+            .func
+            .dfg
+            .immediates
+            .push(ConstantData::from(hi_bytes.as_slice()));
+        let lo_imm = self
+            .fb
+            .func
+            .dfg
+            .immediates
+            .push(ConstantData::from(lo_bytes.as_slice()));
+        let le = MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little);
+        let raw = self.fb.ins().bitcast(types::I8X16, le, v);
+        let hi_b = self.fb.ins().shuffle(raw, raw, hi_imm);
+        let lo_b = self.fb.ins().shuffle(raw, raw, lo_imm);
+        let hi = self.fb.ins().bitcast(types::F32X4, le, hi_b);
+        let lo = self.fb.ins().bitcast(types::F32X4, le, lo_b);
+        self.fb.ins().fsub(hi, lo)
     }
 
     /// Try to extract a compile-time uniform `f32` scalar constant from a SPIR-V ID
@@ -92,18 +107,18 @@ impl<'a> WaveLowerer<'a> {
         // Cody-Waite split of -pi/2 so FMA preserves accuracy across large angles.
         let neg_pi2_hi = self.splat_f32(-f32::from_bits(0x3FC9_0FDA));
         let neg_pi2_lo = self.splat_f32(-f32::from_bits(0x33A2_2168));
-        let r0 = self.fb.ins().fma(k_f, neg_pi2_hi, x);
-        let r = self.fb.ins().fma(k_f, neg_pi2_lo, r0);
+        let r0 = self.fast_fma(k_f, neg_pi2_hi, x);
+        let r = self.fast_fma(k_f, neg_pi2_lo, r0);
         let r2 = self.fb.ins().fmul(r, r);
 
         // sin(r) ≈ r + r^3 * (-1/6 + r^2 * (1/120 + r^2 * (-1/5040)))
         let s3 = self.splat_f32(-1.9515295891e-4);
         let s2 = self.splat_f32(8.3321608736e-3);
         let s1 = self.splat_f32(-1.6666654611e-1);
-        let sp = self.fb.ins().fma(r2, s3, s2);
-        let sp = self.fb.ins().fma(r2, sp, s1);
+        let sp = self.fast_fma(r2, s3, s2);
+        let sp = self.fast_fma(r2, sp, s1);
         let r3 = self.fb.ins().fmul(r, r2);
-        let s_val = self.fb.ins().fma(r3, sp, r);
+        let s_val = self.fast_fma(r3, sp, r);
 
         // cos(r) ≈ 1 + r^2 * (-0.5 + r^2 * (1/24 + r^2 * (-1/720 + r^2 * 1/40320)))
         let c4 = self.splat_f32(2.4433157118e-5);
@@ -111,10 +126,10 @@ impl<'a> WaveLowerer<'a> {
         let c2 = self.splat_f32(4.1666645683e-2);
         let c1 = self.splat_f32(-0.5);
         let one = self.splat_f32(1.0);
-        let cp = self.fb.ins().fma(r2, c4, c3);
-        let cp = self.fb.ins().fma(r2, cp, c2);
-        let cp = self.fb.ins().fma(r2, cp, c1);
-        let c_val = self.fb.ins().fma(r2, cp, one);
+        let cp = self.fast_fma(r2, c4, c3);
+        let cp = self.fast_fma(r2, cp, c2);
+        let cp = self.fast_fma(r2, cp, c1);
+        let c_val = self.fast_fma(r2, cp, one);
 
         let one_i = self.splat_i32(1);
         let two_i = self.splat_i32(2);
@@ -176,11 +191,11 @@ impl<'a> WaveLowerer<'a> {
         let c7 = self.splat_f32(-17.0 / 315.0);
         let c5 = self.splat_f32(2.0 / 15.0);
         let c3 = self.splat_f32(-1.0 / 3.0);
-        let p = self.fb.ins().fma(x2, c9, c7);
-        let p = self.fb.ins().fma(x2, p, c5);
-        let p = self.fb.ins().fma(x2, p, c3);
+        let p = self.fast_fma(x2, c9, c7);
+        let p = self.fast_fma(x2, p, c5);
+        let p = self.fast_fma(x2, p, c3);
         let x3 = self.fb.ins().fmul(abs_x, x2);
-        let small_mag = self.fb.ins().fma(x3, p, abs_x);
+        let small_mag = self.fast_fma(x3, p, abs_x);
 
         // Exponential rational path for |x| in [0.35, 9.011):
         let neg_two_log2e = self.splat_f32(-2.0 * core::f32::consts::LOG2_E);
@@ -240,11 +255,11 @@ impl<'a> WaveLowerer<'a> {
         let c2 = self.splat_f32(2.401_644_3e-1);
         let c1 = self.splat_f32(6.931_513e-1);
         let c0 = self.splat_f32(1.0);
-        let p = self.fb.ins().fma(f, c5, c4);
-        let p = self.fb.ins().fma(f, p, c3);
-        let p = self.fb.ins().fma(f, p, c2);
-        let p = self.fb.ins().fma(f, p, c1);
-        let p = self.fb.ins().fma(f, p, c0);
+        let p = self.fast_fma(f, c5, c4);
+        let p = self.fast_fma(f, p, c3);
+        let p = self.fast_fma(f, p, c2);
+        let p = self.fast_fma(f, p, c1);
+        let p = self.fast_fma(f, p, c0);
 
         // `n_f` is an exact integer in [-126, 127], so adding (1.5 * 2^23 + 127) places the
         // biased IEEE-754 exponent directly in bits 0..8 (exact, 2 insns instead of ~13).
@@ -310,15 +325,15 @@ impl<'a> WaveLowerer<'a> {
         let c2 = self.splat_f32(0.4809107482433319);
         let c1 = self.splat_f32(-0.721347451210022);
         let c0 = self.splat_f32(1.4426950216293335);
-        let p = self.fb.ins().fma(u, c8, c7);
-        let p = self.fb.ins().fma(u, p, c6);
-        let p = self.fb.ins().fma(u, p, c5);
-        let p = self.fb.ins().fma(u, p, c4);
-        let p = self.fb.ins().fma(u, p, c3);
-        let p = self.fb.ins().fma(u, p, c2);
-        let p = self.fb.ins().fma(u, p, c1);
-        let p = self.fb.ins().fma(u, p, c0);
-        let res = self.fb.ins().fma(u, p, e);
+        let p = self.fast_fma(u, c8, c7);
+        let p = self.fast_fma(u, p, c6);
+        let p = self.fast_fma(u, p, c5);
+        let p = self.fast_fma(u, p, c4);
+        let p = self.fast_fma(u, p, c3);
+        let p = self.fast_fma(u, p, c2);
+        let p = self.fast_fma(u, p, c1);
+        let p = self.fast_fma(u, p, c0);
+        let res = self.fast_fma(u, p, e);
         let inf = self.splat_f32(f32::INFINITY);
         let is_inf = self.fb.ins().fcmp(FloatCC::Equal, x, inf);
         self.masked_select(is_inf, inf, res)
@@ -1225,7 +1240,7 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
-                    sum = self.fb.ins().fma(v, v, sum);
+                    sum = self.fast_fma(v, v, sum);
                 }
                 SimdVal::Scalar(self.fb.ins().sqrt(sum))
             }
@@ -1241,7 +1256,7 @@ impl<'a> WaveLowerer<'a> {
                 let mut sum = self.fb.ins().fmul(d0, d0);
                 for i in 1..a.len() {
                     let di = self.fb.ins().fsub(a[i], b[i]);
-                    sum = self.fb.ins().fma(di, di, sum);
+                    sum = self.fast_fma(di, di, sum);
                 }
                 SimdVal::Scalar(self.fb.ins().sqrt(sum))
             }
@@ -1273,7 +1288,7 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let mut sum = self.fb.ins().fmul(a[0], a[0]);
                 for &v in &a[1..] {
-                    sum = self.fb.ins().fma(v, v, sum);
+                    sum = self.fast_fma(v, v, sum);
                 }
                 let len = self.fb.ins().sqrt(sum);
                 let one = self.splat_f32(1.0);
@@ -1296,7 +1311,7 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let mut dot = self.fb.ins().fmul(nref[0], iv[0]);
                 for k in 1..nref.len() {
-                    dot = self.fb.ins().fma(nref[k], iv[k], dot);
+                    dot = self.fast_fma(nref[k], iv[k], dot);
                 }
                 let zero = self.splat_f32(0.0);
                 let lt = self.fb.ins().fcmp(FloatCC::LessThan, dot, zero);
@@ -1323,7 +1338,7 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let mut dot = self.fb.ins().fmul(n[0], iv[0]);
                 for k in 1..n.len() {
-                    dot = self.fb.ins().fma(n[k], iv[k], dot);
+                    dot = self.fast_fma(n[k], iv[k], dot);
                 }
                 let two = self.splat_f32(2.0);
                 let two_dot = self.fb.ins().fmul(two, dot);
@@ -1352,7 +1367,7 @@ impl<'a> WaveLowerer<'a> {
                 let eta = self.eval_val(args[2])?.as_scalar()?;
                 let mut dot = self.fb.ins().fmul(n[0], iv[0]);
                 for k in 1..n.len() {
-                    dot = self.fb.ins().fma(n[k], iv[k], dot);
+                    dot = self.fast_fma(n[k], iv[k], dot);
                 }
                 let one = self.splat_f32(1.0);
                 let zero = self.splat_f32(0.0);
@@ -1397,9 +1412,9 @@ impl<'a> WaveLowerer<'a> {
                         let c2 = self.emit_cof4(&m, 0, 2);
                         let c3 = self.emit_cof4(&m, 0, 3);
                         let mut d = self.fb.ins().fmul(m[0], c0);
-                        d = self.fb.ins().fma(m[1], c1, d);
-                        d = self.fb.ins().fma(m[2], c2, d);
-                        self.fb.ins().fma(m[3], c3, d)
+                        d = self.fast_fma(m[1], c1, d);
+                        d = self.fast_fma(m[2], c2, d);
+                        self.fast_fma(m[3], c3, d)
                     }
                     n => {
                         return Err(CompileError::Unsupported(format!(
@@ -1480,9 +1495,9 @@ impl<'a> WaveLowerer<'a> {
                             }
                         }
                         let mut det = self.fb.ins().fmul(m[0], cofs[0]);
-                        det = self.fb.ins().fma(m[1], cofs[1], det);
-                        det = self.fb.ins().fma(m[2], cofs[2], det);
-                        det = self.fb.ins().fma(m[3], cofs[3], det);
+                        det = self.fast_fma(m[1], cofs[1], det);
+                        det = self.fast_fma(m[2], cofs[2], det);
+                        det = self.fast_fma(m[3], cofs[3], det);
                         let inv_det = self.fb.ins().fdiv(one, det);
                         let mut inv = Vec::with_capacity(16);
                         for c in 0..4 {
@@ -2949,7 +2964,7 @@ impl<'a> WaveLowerer<'a> {
                 for r in 0..rows {
                     let mut acc = self.fb.ins().fmul(m[r], v[0]);
                     for c in 1..cols {
-                        acc = self.fb.ins().fma(m[c * rows + r], v[c], acc);
+                        acc = self.fast_fma(m[c * rows + r], v[c], acc);
                     }
                     out.push(acc);
                 }
@@ -2972,7 +2987,7 @@ impl<'a> WaveLowerer<'a> {
                 for c in 0..cols {
                     let mut acc = self.fb.ins().fmul(v[0], m[c * rows]);
                     for r in 1..rows {
-                        acc = self.fb.ins().fma(v[r], m[c * rows + r], acc);
+                        acc = self.fast_fma(v[r], m[c * rows + r], acc);
                     }
                     out.push(acc);
                 }
@@ -3007,10 +3022,7 @@ impl<'a> WaveLowerer<'a> {
                     for ra in 0..rows_a {
                         let mut acc = self.fb.ins().fmul(a[ra], b[cb * k_dim]);
                         for k in 1..k_dim {
-                            acc = self
-                                .fb
-                                .ins()
-                                .fma(a[k * rows_a + ra], b[cb * k_dim + k], acc);
+                            acc = self.fast_fma(a[k * rows_a + ra], b[cb * k_dim + k], acc);
                         }
                         out.push(acc);
                     }
@@ -3118,7 +3130,7 @@ impl<'a> WaveLowerer<'a> {
                 }
                 let mut acc = self.fb.ins().fmul(a[0], b[0]);
                 for (&x, &y) in a[1..].iter().zip(b[1..].iter()) {
-                    acc = self.fb.ins().fma(x, y, acc);
+                    acc = self.fast_fma(x, y, acc);
                 }
                 let r = self.maybe_round_f16(SimdVal::Scalar(acc), rt);
                 self.define_ssa(rid, rt, r);

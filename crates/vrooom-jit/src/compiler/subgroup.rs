@@ -42,15 +42,10 @@ impl<'a> WaveLowerer<'a> {
     /// and store it into `sg_scratch.strip_pred[cur_strip]`.
     fn emit_sg_store_pred_mask(&mut self, pred: Value) {
         let active_bits = self.emit_active_bitmask_i32();
-        let zero = self.fb.ins().iconst(types::I32, 0);
-        let mut pred_bits = zero;
-        for lane in 0..4u8 {
-            let p = self.fb.ins().extractlane(pred, lane);
-            let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, p, 0);
-            let b = self.fb.ins().iconst(types::I32, 1i64 << lane);
-            let add = self.fb.ins().select(on, b, zero);
-            pred_bits = self.fb.ins().bor(pred_bits, add);
-        }
+        let zero_v = self.zero_vec(types::I32X4);
+        let nz = self.fb.ins().icmp(IntCC::NotEqual, pred, zero_v);
+        let pred_hb = self.fb.ins().vhigh_bits(types::I8, nz);
+        let pred_bits = self.fb.ins().uextend(types::I32, pred_hb);
         let masked = self.fb.ins().band(pred_bits, active_bits);
         let m64 = self.fb.ins().uextend(types::I64, masked);
         let cur_strip = self

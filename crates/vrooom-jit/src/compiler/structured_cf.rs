@@ -346,6 +346,207 @@ impl<'a> WaveLowerer<'a> {
         self.emit_region(arm_block, stop_target, loop_ctx, switch_ctx)
     }
 
+    /// Returns `true` when `arm_lbl` is a single straight-line block exiting directly to
+    /// `merge_block` containing only a small sequence of trap-free, lane-independent ALU and
+    /// `Function`/`Private` local-variable ops (no calls, divisions, barriers, kills, global
+    /// memory ops, derivatives, or `OpPhi`s), making branchless predicated execution in the
+    /// caller's Cranelift block both 100% sound and faster than emitting CFG branches.
+    fn can_if_convert_selection_arm(
+        &self,
+        arm_lbl: u32,
+        merge_block: u32,
+        max_insts: usize,
+    ) -> bool {
+        if self.has_barrier_coroutine
+            || arm_lbl == merge_block
+            || self.region_active.contains(&arm_lbl)
+        {
+            return false;
+        }
+        let Some(&arm_blk) = self.blocks_by_label.get(&arm_lbl) else {
+            return false;
+        };
+        if arm_blk.merge.is_some()
+            || arm_blk.instructions.len() > max_insts
+            || !matches!(arm_blk.terminator, BlockTerminator::Branch(t) if t == merge_block)
+        {
+            return false;
+        }
+        let mut arm_local_ptrs: HashSet<u32> = HashSet::new();
+        let is_safe_local_ptr = |id: u32, local_ptrs: &HashSet<u32>| -> bool {
+            if local_ptrs.contains(&id) {
+                return true;
+            }
+            if self.local_vars.contains_key(&id) {
+                return !self.local_ptr_bounds.contains_key(&id)
+                    && !self
+                        .local_var_tys
+                        .get(&id)
+                        .is_some_and(|&t| self.type_contains_non_bda_ptr(t));
+            }
+            matches!(
+                self.ptrs.get(&id),
+                Some(PtrVal::Local {
+                    pointee_ty,
+                    ptr_bounds: None,
+                    ..
+                }) if !self.type_contains_non_bda_ptr(*pointee_ty)
+            )
+        };
+        for inst in &arm_blk.instructions {
+            match inst.op {
+                Op::Nop | Op::Undef => {}
+                Op::CopyObject => {
+                    if let Some(rt) = inst.result_type {
+                        if matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. })) {
+                            let Some(&base) = inst.operands.get(2) else {
+                                return false;
+                            };
+                            if !is_safe_local_ptr(base, &arm_local_ptrs) {
+                                return false;
+                            }
+                            if let Some(rid) = inst.result_id {
+                                arm_local_ptrs.insert(rid);
+                            }
+                        }
+                    }
+                }
+                Op::AccessChain | Op::InBoundsAccessChain => {
+                    let Some(&base) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    if !is_safe_local_ptr(base, &arm_local_ptrs) {
+                        return false;
+                    }
+                    if let Some(rt) = inst.result_type {
+                        if let Some(SpirvType::Pointer { pointee_ty, .. }) = self.spv.types.get(&rt)
+                        {
+                            if self.type_contains_non_bda_ptr(*pointee_ty) {
+                                return false;
+                            }
+                        }
+                    }
+                    if let Some(rid) = inst.result_id {
+                        arm_local_ptrs.insert(rid);
+                    }
+                }
+                Op::Load => {
+                    let Some(&ptr_id) = inst.operands.get(2) else {
+                        return false;
+                    };
+                    // Reject Vulkan Memory Model fences/volatile loads.
+                    if inst.operands.get(3).is_some_and(|&m| (m & 0x11) != 0) {
+                        return false;
+                    }
+                    if !is_safe_local_ptr(ptr_id, &arm_local_ptrs) {
+                        return false;
+                    }
+                }
+                Op::Store => {
+                    let Some(&ptr_id) = inst.operands.first() else {
+                        return false;
+                    };
+                    if inst.operands.get(2).is_some_and(|&m| (m & 0x09) != 0) {
+                        return false;
+                    }
+                    if !is_safe_local_ptr(ptr_id, &arm_local_ptrs) {
+                        return false;
+                    }
+                }
+                Op::Bitcast => {
+                    if inst.result_type.is_some_and(|rt| {
+                        matches!(self.spv.types.get(&rt), Some(SpirvType::Pointer { .. }))
+                    }) {
+                        return false;
+                    }
+                }
+                Op::FNegate
+                | Op::FAdd
+                | Op::FSub
+                | Op::FMul
+                | Op::SNegate
+                | Op::IAdd
+                | Op::ISub
+                | Op::IMul
+                | Op::ShiftRightLogical
+                | Op::ShiftRightArithmetic
+                | Op::ShiftLeftLogical
+                | Op::BitwiseOr
+                | Op::BitwiseXor
+                | Op::BitwiseAnd
+                | Op::Not
+                | Op::LogicalEqual
+                | Op::LogicalNotEqual
+                | Op::LogicalOr
+                | Op::LogicalAnd
+                | Op::LogicalNot
+                | Op::Select
+                | Op::Any
+                | Op::All
+                | Op::IsNan
+                | Op::IsInf
+                | Op::IsFinite
+                | Op::IsNormal
+                | Op::SignBitSet
+                | Op::LessOrGreater
+                | Op::Ordered
+                | Op::Unordered
+                | Op::IEqual
+                | Op::INotEqual
+                | Op::UGreaterThan
+                | Op::SGreaterThan
+                | Op::UGreaterThanEqual
+                | Op::SGreaterThanEqual
+                | Op::ULessThan
+                | Op::SLessThan
+                | Op::ULessThanEqual
+                | Op::SLessThanEqual
+                | Op::FOrdEqual
+                | Op::FUnordEqual
+                | Op::FOrdNotEqual
+                | Op::FUnordNotEqual
+                | Op::FOrdLessThan
+                | Op::FUnordLessThan
+                | Op::FOrdGreaterThan
+                | Op::FUnordGreaterThan
+                | Op::FOrdLessThanEqual
+                | Op::FUnordLessThanEqual
+                | Op::FOrdGreaterThanEqual
+                | Op::FUnordGreaterThanEqual
+                | Op::ConvertFToU
+                | Op::ConvertFToS
+                | Op::ConvertSToF
+                | Op::ConvertUToF
+                | Op::UConvert
+                | Op::SConvert
+                | Op::FConvert
+                | Op::QuantizeToF16
+                | Op::CompositeConstruct
+                | Op::CompositeExtract
+                | Op::CompositeInsert
+                | Op::VectorShuffle
+                | Op::VectorTimesScalar
+                | Op::MatrixTimesScalar
+                | Op::VectorTimesMatrix
+                | Op::MatrixTimesVector
+                | Op::Dot => {}
+                Op::ExtInst => {
+                    // Only cheap trap-free, lane-independent GLSL.std.450 ops (no transcendentals,
+                    // no sqrt/div, no InterpolateAt*, no Modf/Frexp pointer writes).
+                    let ext_set = inst.operands.get(2).copied().unwrap_or(0);
+                    let ext_op = inst.operands.get(3).copied().unwrap_or(0);
+                    if self.spv.glsl_std_450_id != Some(ext_set)
+                        || !matches!(ext_op, 1..=10 | 37..=46 | 48..=50 | 79..=81)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn emit_region(
         &mut self,
         start_label: u32,
@@ -430,9 +631,231 @@ impl<'a> WaveLowerer<'a> {
                         && self
                             .region_has_subgroup_sync(&[*true_block, *false_block], &[merge_block]);
                     let saved_mask = self.fb.use_var(self.exec_mask_var);
+                    let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
+
+                    let empty_else = *false_block == merge_block && *true_block != merge_block;
+                    let empty_then = *true_block == merge_block && *false_block != merge_block;
+                    let arm_is_enclosing_target = |lbl: u32| -> bool {
+                        loop_ctx.is_some_and(|lc| lbl == lc.merge_label || lbl == lc.continue_label)
+                            || switch_ctx.is_some_and(|sc| lbl == sc.merge_label)
+                    };
+                    let merge_has_phi = self
+                        .blocks_by_label
+                        .get(&merge_block)
+                        .is_some_and(|mb| mb.instructions.first().is_some_and(|i| i.op == Op::Phi));
+
+                    // Tier 1a: Branchless predicated if-conversion for tiny pure 1-arm selections
+                    // (0 extra Cranelift blocks — collapses straight-line `if (cond) { x = ...; }`
+                    // ladders like 432-stage shader chains into a single basic block!).
+                    let single_arm_ifconv = if !sync_sel && (empty_else || empty_then) {
+                        let arm_lbl = if empty_else {
+                            *true_block
+                        } else {
+                            *false_block
+                        };
+                        if !arm_is_enclosing_target(arm_lbl)
+                            && self.can_if_convert_selection_arm(arm_lbl, merge_block, 16)
+                        {
+                            Some((arm_lbl, empty_else))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    // Tier 1b: Branchless predicated if-conversion for tiny pure 2-arm diamonds
+                    // (`if (cond) { ... } else { ... }` with <= 16 total trap-free local/ALU ops).
+                    let two_arm_ifconv = !sync_sel
+                        && !empty_else
+                        && !empty_then
+                        && *true_block != *false_block
+                        && !arm_is_enclosing_target(*true_block)
+                        && !arm_is_enclosing_target(*false_block)
+                        && self.can_if_convert_selection_arm(*true_block, merge_block, 12)
+                        && self.can_if_convert_selection_arm(*false_block, merge_block, 12)
+                        && (self.blocks_by_label[true_block].instructions.len()
+                            + self.blocks_by_label[false_block].instructions.len()
+                            <= 16);
+
+                    if let Some((arm_lbl, is_then)) = single_arm_ifconv {
+                        let arm_mask = if is_then {
+                            self.fb.ins().band(saved_mask, cond_v)
+                        } else {
+                            let not_c = self.fb.ins().bnot(cond_v);
+                            self.fb.ins().band(saved_mask, not_c)
+                        };
+                        if merge_has_phi {
+                            let empty_mask = if is_then {
+                                let not_c = self.fb.ins().bnot(cond_v);
+                                self.fb.ins().band(saved_mask, not_c)
+                            } else {
+                                self.fb.ins().band(saved_mask, cond_v)
+                            };
+                            self.fb.def_var(self.exec_mask_var, empty_mask);
+                            self.update_target_phis(cur_label, merge_block)?;
+                        }
+                        self.emitted_blocks = self.emitted_blocks.saturating_add(1);
+                        let saved_cf = self.cf_depth;
+                        self.cf_depth = saved_cf + 1;
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, arm_mask);
+                        let &arm_blk = &self.blocks_by_label[&arm_lbl];
+                        let mut arm_err = Ok(());
+                        for inst in &arm_blk.instructions {
+                            if let Err(e) = self.emit_inst(inst) {
+                                arm_err = Err(e);
+                                break;
+                            }
+                        }
+                        if arm_err.is_ok() && merge_has_phi {
+                            arm_err = self.update_target_phis(arm_lbl, merge_block);
+                        }
+                        self.pop_cf_arm();
+                        self.cf_depth = saved_cf;
+                        self.fb.def_var(self.exec_mask_var, saved_mask);
+                        arm_err?;
+                        cur_label = merge_block;
+                        continue;
+                    }
+
+                    if two_arm_ifconv {
+                        let then_mask = self.fb.ins().band(saved_mask, cond_v);
+                        let not_cond = self.fb.ins().bnot(cond_v);
+                        let else_mask = self.fb.ins().band(saved_mask, not_cond);
+                        self.emitted_blocks = self.emitted_blocks.saturating_add(2);
+                        let saved_cf = self.cf_depth;
+                        self.cf_depth = saved_cf + 1;
+
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, then_mask);
+                        let &then_blk = &self.blocks_by_label[true_block];
+                        let mut err = Ok(());
+                        for inst in &then_blk.instructions {
+                            if let Err(e) = self.emit_inst(inst) {
+                                err = Err(e);
+                                break;
+                            }
+                        }
+                        if err.is_ok() && merge_has_phi {
+                            err = self.update_target_phis(*true_block, merge_block);
+                        }
+                        self.pop_cf_arm();
+
+                        if err.is_ok() {
+                            self.push_cf_arm();
+                            self.fb.def_var(self.exec_mask_var, else_mask);
+                            let &else_blk = &self.blocks_by_label[false_block];
+                            for inst in &else_blk.instructions {
+                                if let Err(e) = self.emit_inst(inst) {
+                                    err = Err(e);
+                                    break;
+                                }
+                            }
+                            if err.is_ok() && merge_has_phi {
+                                err = self.update_target_phis(*false_block, merge_block);
+                            }
+                            self.pop_cf_arm();
+                        }
+
+                        self.cf_depth = saved_cf;
+                        self.fb.def_var(self.exec_mask_var, saved_mask);
+                        err?;
+                        cur_label = merge_block;
+                        continue;
+                    }
+
+                    // Tier 2: 2-block empty-arm `Selection` (`if (cond) { ... }` with no `else`,
+                    // or inverted): drops `clif_check_else`, `clif_else`, and `else_mask_var`.
+                    if !sync_sel && (empty_else || empty_then) {
+                        let (saved_mask_var, sm_idx) =
+                            self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
+                        let (arm_block, arm_mask) = if empty_else {
+                            if merge_has_phi {
+                                let not_c = self.fb.ins().bnot(cond_v);
+                                let empty_m = self.fb.ins().band(saved_mask, not_c);
+                                self.fb.def_var(self.exec_mask_var, empty_m);
+                                self.update_target_phis(cur_label, merge_block)?;
+                            }
+                            (*true_block, self.fb.ins().band(saved_mask, cond_v))
+                        } else {
+                            if merge_has_phi {
+                                let empty_m = self.fb.ins().band(saved_mask, cond_v);
+                                self.fb.def_var(self.exec_mask_var, empty_m);
+                                self.update_target_phis(cur_label, merge_block)?;
+                            }
+                            let not_c = self.fb.ins().bnot(cond_v);
+                            (*false_block, self.fb.ins().band(saved_mask, not_c))
+                        };
+
+                        let clif_arm = self.fb.create_block();
+                        let clif_merge = self.fb.create_block();
+                        let any_arm = self.fb.ins().vany_true(arm_mask);
+                        self.fb.ins().brif(any_arm, clif_arm, &[], clif_merge, &[]);
+
+                        self.fb.switch_to_block(clif_arm);
+                        self.maybe_seal(clif_arm);
+                        self.push_cf_arm();
+                        self.fb.def_var(self.exec_mask_var, arm_mask);
+                        self.update_target_phis(cur_label, arm_block)?;
+                        let saved_cf = self.cf_depth;
+                        let saved_early_events = self.early_exit_events;
+                        let saved_blen = self.cf_boundary_labels.len();
+                        self.cf_boundary_labels.push(merge_block);
+                        self.cf_depth = saved_cf + 1;
+                        self.emit_branch_arm(arm_block, Some(merge_block), loop_ctx, switch_ctx)?;
+                        self.pop_cf_arm();
+                        self.cf_depth = saved_cf;
+                        self.cf_boundary_labels.truncate(saved_blen);
+                        self.fb.ins().jump(clif_merge, &[]);
+
+                        self.fb.switch_to_block(clif_merge);
+                        self.maybe_seal(clif_merge);
+                        if self.barriers.len() > bar_start {
+                            self.live_bar_epoch = self.live_bar_epoch.saturating_add(1);
+                        }
+                        let alive = self.fb.use_var(self.alive_mask_var);
+                        let sm_val = self.fb.use_var(saved_mask_var);
+                        let mut restored = self.fb.ins().band(sm_val, alive);
+                        if let Some(lc) = loop_ctx {
+                            let la = self.fb.use_var(lc.loop_active_var);
+                            let lcont = self.fb.use_var(lc.loop_cont_var);
+                            let not_cont = self.fb.ins().bnot(lcont);
+                            let active_not_cont = self.fb.ins().band(la, not_cont);
+                            restored = self.fb.ins().band(restored, active_not_cont);
+                        }
+                        if let Some(sc) = switch_ctx {
+                            let sa = self.fb.use_var(sc.active_var);
+                            restored = self.fb.ins().band(restored, sa);
+                        }
+                        self.fb.def_var(self.exec_mask_var, restored);
+                        self.close_scoped_vars(&[sm_idx], bar_start);
+                        if self.early_exit_events != saved_early_events {
+                            let safe_barrier_exit = !self.has_barrier_coroutine
+                                || (!self.has_cross_strip_subgroup_ops
+                                    && self.barriers.len() >= self.total_barriers_in_func
+                                    && loop_ctx.is_none());
+                            if safe_barrier_exit {
+                                let exit_target = if self.call_depth == 0 {
+                                    self.main_early_exit_blk
+                                } else {
+                                    self.fn_early_exit_stack.last().copied().flatten()
+                                };
+                                if let Some(exit_b) = exit_target {
+                                    let any_alive = self.fb.ins().vany_true(alive);
+                                    let clif_cont = self.fb.create_block();
+                                    self.fb.ins().brif(any_alive, clif_cont, &[], exit_b, &[]);
+                                    self.fb.switch_to_block(clif_cont);
+                                    self.maybe_seal(clif_cont);
+                                }
+                            }
+                        }
+                        cur_label = merge_block;
+                        continue;
+                    }
+
                     let (saved_mask_var, sm_idx) =
                         self.new_scoped_tracked_var(types::I32X4, saved_mask, bar_start);
-                    let cond_v = self.eval_val(*cond_id)?.as_scalar()?;
                     let then_mask = self.fb.ins().band(saved_mask, cond_v);
                     let not_cond = self.fb.ins().bnot(cond_v);
                     let else_mask = self.fb.ins().band(saved_mask, not_cond);

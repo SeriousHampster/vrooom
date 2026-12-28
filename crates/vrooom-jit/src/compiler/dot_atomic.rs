@@ -411,16 +411,8 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_active_bitmask_i32(&mut self) -> Value {
         let mask = self.fb.use_var(self.exec_mask_var);
-        let zero = self.fb.ins().iconst(types::I32, 0);
-        let mut bits = zero;
-        for lane in 0..4u8 {
-            let m = self.fb.ins().extractlane(mask, lane);
-            let on = self.fb.ins().icmp_imm_u(IntCC::NotEqual, m, 0);
-            let b = self.fb.ins().iconst(types::I32, 1i64 << lane);
-            let add = self.fb.ins().select(on, b, zero);
-            bits = self.fb.ins().bor(bits, add);
-        }
-        bits
+        let hb = self.fb.ins().vhigh_bits(types::I8, mask);
+        self.fb.ins().uextend(types::I32, hb)
     }
 
     pub(super) fn emit_first_active_lane_i32(&mut self) -> Value {

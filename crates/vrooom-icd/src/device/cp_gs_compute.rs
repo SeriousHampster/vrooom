@@ -2141,7 +2141,7 @@ impl CpTokenSink<'_> {
             if shader.has_mem_writes && ((c_owner | d_owner | h_owner) != 0 || sd_any || st_any) {
                 let check_img = |img: &DescriptorImageBinding| {
                     let ip = img.ptr as usize;
-                    if ip != 0 && img.write_texel_fn.is_some() {
+                    if ip != 0 && vrooom_jit::has_write_texel(img) {
                         if ip == c_owner {
                             self.shared.graphics_arena.color_packed.invalidate_all();
                         }

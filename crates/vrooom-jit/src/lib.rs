@@ -58,8 +58,9 @@ pub use sampler_jit::{
 };
 pub use shared_cache::{SharedCachePool, SHARED_CHUNK_BYTES};
 pub use texture::{
-    f16_to_f32_bits, f32_to_f16_bits, linear_to_srgb_u8, resolve_texel_read_fn,
-    resolve_texel_read_fn_with_aspect, resolve_texel_write_fn, srgb_u8_to_linear,
+    f16_to_f32_bits, f32_to_f16_bits, has_write_texel, linear_to_srgb_u8, resolve_fmt_codec_id,
+    resolve_texel_read_fn, resolve_texel_read_fn_with_aspect, resolve_texel_write_fn,
+    srgb_u8_to_linear,
 };
 
 use vrooom_spirv::{SpirvDecodeError, SpirvModuleView};

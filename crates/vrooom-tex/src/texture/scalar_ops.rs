@@ -64,12 +64,12 @@ pub(super) unsafe fn sample_level_2d(
     dref: Option<f32>,
     is_1d: bool,
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
     let mh = if is_1d {
         1
     } else {
-        mip_dim(img.height, abs_mip) as i32
+        mip_dim(img.height, rel_mip) as i32
     };
     let (fu, fv) = if samp.unnormalized != 0 {
         (u + ox as f32, if is_1d { 0.5 } else { v + oy as f32 })
@@ -154,14 +154,14 @@ pub(super) unsafe fn sample_level_cube_seamless(
     linear: bool,
     dref: Option<f32>,
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let size = mip_dim(img.width, abs_mip).min(mip_dim(img.height, abs_mip)) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let size = mip_dim(img.width, rel_mip).min(mip_dim(img.height, rel_mip)) as i32;
     let fu = u * (size as f32);
     let fv = v * (size as f32);
 
     let read_fn = get_texel_read_fn(img);
     let is_int = is_integer_image(img);
-    let max_layer = img.layer_count.max(1) - 1;
+    let max_layer = (img.layer_count as u32).max(1) - 1;
     let face = layer % 6;
     let cube_base_layer = layer - face;
 
@@ -247,10 +247,10 @@ pub(super) unsafe fn sample_level_3d(
     oz: i32,
     linear: bool,
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let md = mip_dim(img.depth, abs_mip) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let md = mip_dim(img.depth, rel_mip) as i32;
 
     let (fu, fv, fw) = if samp.unnormalized != 0 {
         (u + ox as f32, v + oy as f32, w + oz as f32)
@@ -333,6 +333,7 @@ static DEFAULT_SAMPLER_BINDING: DescriptorSamplerBinding = DescriptorSamplerBind
     ycbcr_chroma_filter: 0,
     ycbcr_force_explicit: 0,
     border_swizzle_enable: 0,
+    _pad0: [0; 2],
     ycbcr_components: [0; 4],
     border_swizzle: [0; 4],
     custom_border: [0; 4],
@@ -550,7 +551,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_grad
         && !has_min_lod
         && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+        && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
@@ -567,7 +568,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
     {
-        let max_mip_idx = img.mip_count.max(1) - 1;
+        let max_mip_idx = (img.mip_count as u32).max(1) - 1;
         if RECORD_HIST {
             crate::hist::record_quad_sample(crate::hist::SamplePath::QuadFast, img, samp, flags);
         }
@@ -581,16 +582,16 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
             for lane in 0..4 {
                 let clamped = (extra[lane] + lod_bias).clamp(min_clamped, max_lod);
                 let rel_mip = nearest_mip_from_lod(clamped, max_mip_idx);
-                let abs_mip = (img.base_mip + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
-                let mw = mip_dim(img.width, abs_mip) as i32;
-                let mh = mip_dim(img.height, abs_mip) as i32;
-                let stride = img.mip_strides[abs_mip as usize] as usize;
+                let eff_mip = (img.base_mip as u32 + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
+                let mw = mip_dim(img.width, eff_mip) as i32;
+                let mh = mip_dim(img.height, eff_mip) as i32;
+                let stride = img.mip_stride(eff_mip) as usize;
                 let ix = fast_floor_i32(u_in[lane] * (mw as f32));
                 let iy = fast_floor_i32(v_in[lane] * (mh as f32));
                 let cx = ix.clamp(0, mw - 1) as usize;
                 let cy = iy.clamp(0, mh - 1) as usize;
                 let off = layer_off
-                    .saturating_add(img.mip_offsets[abs_mip as usize])
+                    .saturating_add(img.mip_offset(eff_mip))
                     .saturating_add((cy as u64).saturating_mul(stride as u64))
                     .saturating_add((cx * 4) as u64);
                 if off.checked_add(4).is_some_and(|e| e <= img.size) {
@@ -676,7 +677,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         }
     }
 
-    let max_layer = img.layer_count.max(1) - 1;
+    let max_layer = (img.layer_count as u32).max(1) - 1;
     let mut u = [0.0f32; 4];
     let mut v = [0.0f32; 4];
     let mut layers = [0u32; 4];
@@ -712,18 +713,18 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         }
     }
 
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
     let base_h = if is_1d {
         1.0
     } else {
-        mip_dim(img.height, img.base_mip) as f32
+        mip_dim(img.height, img.base_mip as u32) as f32
     };
     let base_d = if is_3d {
-        mip_dim(img.depth, img.base_mip) as f32
+        mip_dim(img.depth, img.base_mip as u32) as f32
     } else {
         1.0
     };
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     let max_mip_f = max_mip_idx as f32;
     let samp_min_lod = samp.min_lod;
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
@@ -817,7 +818,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !(samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0)
         && samp.ycbcr_enable == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+        && img.plane0_pixel_stride <= img.bpp
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
         && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
@@ -1095,7 +1096,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_offset
         && samp.unnormalized == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+        && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
@@ -1288,9 +1289,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 if use_ycbcr {
                     let read_fn = get_texel_read_fn(img);
                     let is_int = is_integer_image(img);
-                    let abs_mip = (img.base_mip + m).min((MAX_MIP_LEVELS - 1) as u32);
-                    let mw = mip_dim(img.width, abs_mip) as i32;
-                    let mh = mip_dim(img.height, abs_mip) as i32;
+                    let eff_mip = (img.base_mip as u32 + m).min((MAX_MIP_LEVELS - 1) as u32);
+                    let mw = mip_dim(img.width, eff_mip) as i32;
+                    let mh = mip_dim(img.height, eff_mip) as i32;
                     crate::ycbcr::sample_ycbcr_2d(
                         img,
                         samp,
@@ -1462,9 +1463,9 @@ pub extern "C" fn vrooom_image_gather_quad(
         }
     }
 
-    let max_layer = img.layer_count.max(1) - 1;
-    let mw = mip_dim(img.width, img.base_mip) as i32;
-    let mh = mip_dim(img.height, img.base_mip) as i32;
+    let max_layer = (img.layer_count as u32).max(1) - 1;
+    let mw = mip_dim(img.width, img.base_mip as u32) as i32;
+    let mh = mip_dim(img.height, img.base_mip as u32) as i32;
 
     // Fast path for linear 2D CLAMP_TO_EDGE gather on R8_UNORM / R16G16_SFLOAT / RGBA8 / BGRA8
     // (eliminates 16 indirect `read_fn` calls + wrap switches per quad in XeGTAO SSAO & filters!).
@@ -1475,7 +1476,7 @@ pub extern "C" fn vrooom_image_gather_quad(
         && !has_dyn_offset
         && !has_dyn_comp
         && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+        && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && samp.unnormalized == 0
         && samp.address_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
@@ -1493,12 +1494,12 @@ pub extern "C" fn vrooom_image_gather_quad(
                 | VK_FORMAT_B8G8R8A8_UNORM
         )
     {
-        let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
-        let stride = img.mip_strides[abs_mip as usize] as usize;
+        let rel_mip = (img.base_mip as u32).min((MAX_MIP_LEVELS - 1) as u32);
+        let stride = img.mip_stride(rel_mip) as usize;
         let bpp = img.bpp as usize;
         let base_off_u64 = (img.base_layer as u64)
             .saturating_mul(img.layer_stride)
-            .saturating_add(img.mip_offsets[abs_mip as usize]);
+            .saturating_add(img.mip_offset(rel_mip));
         let plane_end = base_off_u64
             .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
             .saturating_add((mw as u64).saturating_mul(bpp as u64));
@@ -1834,18 +1835,18 @@ pub extern "C" fn vrooom_image_query_lod_quad(
     let is_cube =
         img.view_type == VK_IMAGE_VIEW_TYPE_CUBE || img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
 
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
     let base_h = if is_1d {
         0.0
     } else {
-        mip_dim(img.height, img.base_mip) as f32
+        mip_dim(img.height, img.base_mip as u32) as f32
     };
     let base_d = if is_3d {
-        mip_dim(img.depth, img.base_mip) as f32
+        mip_dim(img.depth, img.base_mip as u32) as f32
     } else {
         0.0
     };
-    let max_mip = (img.mip_count.max(1) - 1) as f32;
+    let max_mip = ((img.mip_count as u32).max(1) - 1) as f32;
     let samp_min_lod = samp.min_lod;
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
 
@@ -1951,7 +1952,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
     let uniform_layer = if !is_arrayed {
         Some(0u32)
     } else if extra[0] >= 0
-        && (extra[0] as u32) < img.layer_count.max(1)
+        && (extra[0] as u32) < (img.layer_count as u32).max(1)
         && extra[1] == extra[0]
         && extra[2] == extra[0]
         && extra[3] == extra[0]
@@ -1979,7 +1980,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
     let msaa_uniform_sample = has_sample
         && img.samples > 1
         && sample_lanes[0] >= 0
-        && (sample_lanes[0] as u32) < img.samples
+        && (sample_lanes[0] as u32) < (img.samples as u32)
         && sample_lanes[1] == sample_lanes[0]
         && sample_lanes[2] == sample_lanes[0]
         && sample_lanes[3] == sample_lanes[0];
@@ -1999,7 +2000,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
             [extra[0], extra[1], extra[2], extra[3]]
         };
         if lod_lanes[0] >= 0
-            && (lod_lanes[0] as u32) < img.mip_count.max(1)
+            && (lod_lanes[0] as u32) < (img.mip_count as u32).max(1)
             && lod_lanes[1] == lod_lanes[0]
             && lod_lanes[2] == lod_lanes[0]
             && lod_lanes[3] == lod_lanes[0]
@@ -2011,14 +2012,14 @@ pub extern "C" fn vrooom_image_fetch_quad(
     } else {
         None
     };
-    let stencil_only = (img.aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
-        && (img.aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) == 0;
+    let stencil_only = (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_DEPTH_BIT) == 0;
     if let (Some(layer_idx), Some(lod_idx)) = (uniform_layer, uniform_lod) {
         if !is_buf
             && !is_1d
             && !is_3d
             && img.layout_kind == IMG_LAYOUT_LINEAR
-            && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+            && img.plane0_pixel_stride <= img.bpp
             && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
             && ((!has_sample && img.samples <= 1) || msaa_uniform_sample)
             && is_identity_swizzle(img.swizzle)
@@ -2047,19 +2048,19 @@ pub extern "C" fn vrooom_image_fetch_quad(
                             | VK_FORMAT_X8_D24_UNORM_PACK32
                     )))
         {
-            let abs_mip = (img.base_mip + lod_idx).min((MAX_MIP_LEVELS - 1) as u32);
-            let mw = mip_dim(img.width, abs_mip) as i32;
-            let mh = mip_dim(img.height, abs_mip) as i32;
-            let stride = img.mip_strides[abs_mip as usize] as usize;
+            let rel_mip = (img.base_mip as u32 + lod_idx).min((MAX_MIP_LEVELS - 1) as u32);
+            let mw = mip_dim(img.width, rel_mip) as i32;
+            let mh = mip_dim(img.height, rel_mip) as i32;
+            let stride = img.mip_stride(rel_mip) as usize;
             let sample_off = if msaa_uniform_sample {
-                (sample_lanes[0] as u64).saturating_mul(img.sample_stride)
+                (sample_lanes[0] as u64).saturating_mul(img.sample_stride())
             } else {
                 0
             };
-            let base_off_u64 = ((img.base_layer + layer_idx) as u64)
+            let base_off_u64 = ((img.base_layer as u32 + layer_idx) as u64)
                 .saturating_mul(img.layer_stride)
                 .saturating_add(sample_off)
-                .saturating_add(img.mip_offsets[abs_mip as usize]);
+                .saturating_add(img.mip_offset(rel_mip));
             let bpp = img.bpp as usize;
             let plane_end = if mw > 0 && mh > 0 {
                 base_off_u64
@@ -2400,8 +2401,8 @@ pub extern "C" fn vrooom_image_fetch_quad(
 
     let read_fn = get_texel_read_fn(img);
     let is_int = is_integer_image(img);
-    let mip_limit = img.mip_count.max(1);
-    let layer_limit = img.layer_count.max(1);
+    let mip_limit = (img.mip_count as u32).max(1);
+    let layer_limit = (img.layer_count as u32).max(1);
 
     for lane in 0..4 {
         let mut oob = false;
@@ -2432,7 +2433,7 @@ pub extern "C" fn vrooom_image_fetch_quad(
             } else {
                 extra[lane]
             };
-            if raw_s < 0 || (raw_s as u32) >= img.samples.max(1) {
+            if raw_s < 0 || (raw_s as u32) >= (img.samples as u32).max(1) {
                 oob = true;
                 0
             } else {
@@ -2506,7 +2507,7 @@ pub extern "C" fn vrooom_image_write_quad(
     let ys = unsafe { core::slice::from_raw_parts(y4, 4) };
     let ms = unsafe { core::slice::from_raw_parts(mask4, 4) };
     let vals = unsafe { core::slice::from_raw_parts(rgba4, 16) };
-    let layer_limit = img.layer_count.max(1);
+    let layer_limit = (img.layer_count as u32).max(1);
     let is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
     let is_1d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     let is_2d_arr = img.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY
@@ -2522,7 +2523,7 @@ pub extern "C" fn vrooom_image_write_quad(
         && !is_3d
         && !is_2d_arr
         && img.layout_kind == IMG_LAYOUT_LINEAR
-        && u32::from(img.plane_pixel_strides[0]) <= img.bpp
+        && img.plane0_pixel_stride <= img.bpp
         && !img.ptr.is_null()
         && matches!(
             img.format,
@@ -2536,14 +2537,14 @@ pub extern "C" fn vrooom_image_write_quad(
                 | VK_FORMAT_R32G32B32A32_SFLOAT
         )
     {
-        let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
-        let mw = mip_dim(img.width, abs_mip) as i32;
-        let mh = mip_dim(img.height, abs_mip) as i32;
-        let stride = img.mip_strides[abs_mip as usize] as usize;
+        let rel_mip = (img.base_mip as u32).min((MAX_MIP_LEVELS - 1) as u32);
+        let mw = mip_dim(img.width, rel_mip) as i32;
+        let mh = mip_dim(img.height, rel_mip) as i32;
+        let stride = img.mip_stride(rel_mip) as usize;
         let bpp = img.bpp as usize;
         let base_off_u64 = (img.base_layer as u64)
             .saturating_mul(img.layer_stride)
-            .saturating_add(img.mip_offsets[abs_mip as usize]);
+            .saturating_add(img.mip_offset(rel_mip));
         let plane_end = if mw > 0 && mh > 0 {
             base_off_u64
                 .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
@@ -2718,7 +2719,7 @@ pub extern "C" fn vrooom_image_write_quad(
             0u32
         } else {
             let s = unsafe { *sample4.add(lane) };
-            if s < 0 || (s as u32) >= img.samples.max(1) {
+            if s < 0 || (s as u32) >= (img.samples as u32).max(1) {
                 continue;
             }
             s as u32
@@ -2781,7 +2782,7 @@ pub extern "C" fn vrooom_image_query_size(
         }
         return;
     };
-    let mip_count = img.mip_count.max(1);
+    let mip_count = (img.mip_count as u32).max(1);
     if lod < 0 || (lod as u32) >= mip_count {
         unsafe {
             *out_whdl.add(0) = 0;
@@ -2791,24 +2792,24 @@ pub extern "C" fn vrooom_image_query_size(
         }
         return;
     }
-    let abs_mip = img.base_mip.saturating_add(lod as u32);
+    let rel_mip = (img.base_mip as u32).saturating_add(lod as u32);
     let third = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
-        mip_dim(img.depth, abs_mip) as i32
+        mip_dim(img.depth, rel_mip) as i32
     } else if img.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY {
-        (img.layer_count / 6).max(1) as i32
+        ((img.layer_count as u32) / 6).max(1) as i32
     } else {
-        img.layer_count.max(1) as i32
+        (img.layer_count as u32).max(1) as i32
     };
     let h_out = if img.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY {
-        img.layer_count.max(1) as i32
+        (img.layer_count as u32).max(1) as i32
     } else {
-        mip_dim(img.height, abs_mip) as i32
+        mip_dim(img.height, rel_mip) as i32
     };
     unsafe {
-        *out_whdl.add(0) = mip_dim(img.width, abs_mip) as i32;
+        *out_whdl.add(0) = mip_dim(img.width, rel_mip) as i32;
         *out_whdl.add(1) = h_out;
         *out_whdl.add(2) = third;
-        *out_whdl.add(3) = img.mip_count.max(1) as i32;
+        *out_whdl.add(3) = mip_count as i32;
     }
 }
 
@@ -2996,10 +2997,10 @@ pub extern "C" fn vrooom_image_texel_ptr(
     let is_3d = (flags & SAMPLE_FLAG_DIM_3D) != 0 || img.view_type == VK_IMAGE_VIEW_TYPE_3D;
     let is_arrayed = (flags & SAMPLE_FLAG_ARRAYED) != 0;
     let has_sample = (flags & SAMPLE_FLAG_HAS_SAMPLE) != 0;
-    let layer_limit = img.layer_count.max(1);
+    let layer_limit = (img.layer_count as u32).max(1);
 
     let sample_idx = if has_sample || img.samples > 1 {
-        if sample < 0 || (sample as u32) >= img.samples.max(1) {
+        if sample < 0 || (sample as u32) >= (img.samples as u32).max(1) {
             return core::ptr::null_mut();
         }
         sample as u32
@@ -3035,7 +3036,7 @@ pub extern "C" fn vrooom_image_texel_ptr(
     let Some(base_off) = texel_byte_offset(img, 0, layer, x, ey, ez) else {
         return core::ptr::null_mut();
     };
-    let sample_off = (sample_idx as usize).saturating_mul(img.sample_stride as usize);
+    let sample_off = (sample_idx as usize).saturating_mul(img.sample_stride() as usize);
     let Some(off) = base_off.checked_add(sample_off) else {
         return core::ptr::null_mut();
     };

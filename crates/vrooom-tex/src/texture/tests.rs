@@ -24,13 +24,51 @@ use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, TexWaveRequest, IMG_CHROMA_UNCACHED_RO,
 };
 
+fn fill_rgba8_64b_mips(base_size: usize, mips: usize) -> (Vec<u8>, DescriptorImageBinding) {
+    let mut data = Vec::new();
+    let mut img = DescriptorImageBinding::default();
+    img.width = base_size as u32;
+    img.height = base_size as u32;
+    img.depth = 1;
+    img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img.bpp = 4;
+    img.mip_count = mips as u8;
+    img.layer_count = 1;
+    img.view_type = 1;
+    for mip in 0..mips {
+        let size = (base_size >> mip).max(1);
+        let stride = ((size * 4) + 63) & !63;
+        let off = data.len();
+        if mip == 0 {
+            img.mip0_stride = stride as u32;
+        } else {
+            img.set_mip_offset(mip as u32, off as u64);
+        }
+        data.resize(off + size * stride, 0);
+        let px = [51 * mip as u8, 0, 0, 255];
+        for y in 0..size {
+            for x in 0..size {
+                let o = off + y * stride + x * 4;
+                data[o..o + 4].copy_from_slice(&px);
+            }
+        }
+    }
+    img.ptr = data.as_mut_ptr();
+    img.size = data.len() as u64;
+    img.layer_stride = img.size;
+    (data, img)
+}
+
 #[test]
 fn compressed_wave_bias_varies_within_the_second_quad() {
-    // One BC1 block per mip, red at 4x4 and blue at 2x2.
-    let mut blocks = [0x00u8, 0xf8, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0, 0, 0, 0, 0, 0];
+    // One BC1 block per mip (64-byte aligned mips/strides matching ImageState::new),
+    // red at 4x4 (offset 0) and blue at 2x2 (offset 64).
+    let mut blocks = [0u8; 128];
+    blocks[0..2].copy_from_slice(&[0x00, 0xf8]);
+    blocks[64..66].copy_from_slice(&[0x1f, 0x00]);
     let mut img = DescriptorImageBinding::default();
     img.ptr = blocks.as_mut_ptr().cast();
-    img.size = 16;
+    img.size = blocks.len() as u64;
     img.width = 4;
     img.height = 4;
     img.depth = 1;
@@ -42,9 +80,9 @@ fn compressed_wave_bias_varies_within_the_second_quad() {
     img.layer_count = 1;
     img.view_type = 1;
     img.mip_count = 2;
-    img.mip_strides[..2].fill(8);
-    img.mip_offsets[1] = 8;
-    img.layer_stride = 16;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 64);
+    img.layer_stride = blocks.len() as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
     samp.max_lod = 1.0;
@@ -74,13 +112,17 @@ fn compressed_wave_bias_varies_within_the_second_quad() {
 
 #[test]
 fn constant_uv_bias_respects_magnification_and_min_lod() {
-    // Red 2x2 base level, blue 1x1 mip. A bias of +1 cannot turn a zero
-    // footprint into minification, but minLod can still force the blue mip.
-    let mut pixels = [[255u8, 0, 0, 255]; 5];
-    pixels[4] = [0, 0, 255, 255];
+    // Red 2x2 base level (2 rows * 64B = 128B), blue 1x1 mip at offset 128 (64B).
+    let mut pixels = [0u8; 192];
+    for y in 0..2 {
+        for x in 0..2 {
+            pixels[y * 64 + x * 4..y * 64 + x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    pixels[128..132].copy_from_slice(&[0, 0, 255, 255]);
     let mut img = DescriptorImageBinding::default();
-    img.ptr = pixels.as_mut_ptr().cast();
-    img.size = 20;
+    img.ptr = pixels.as_mut_ptr();
+    img.size = pixels.len() as u64;
     img.width = 2;
     img.height = 2;
     img.depth = 1;
@@ -89,9 +131,9 @@ fn constant_uv_bias_respects_magnification_and_min_lod() {
     img.layer_count = 1;
     img.view_type = 1;
     img.mip_count = 2;
-    img.mip_strides[..2].copy_from_slice(&[8, 4]);
-    img.mip_offsets[1] = 16;
-    img.layer_stride = 20;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 128);
+    img.layer_stride = pixels.len() as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
     samp.mip_lod_bias = 1.0;
@@ -199,10 +241,17 @@ fn simd_srgb_ch_accuracy_and_roundtrip() {
 
 #[test]
 fn nearest_mip_ties_choose_lower_level_for_rgba8_and_bc1() {
-    // Red 2x2 base level, green 1x1 mip. Each BC1 level takes one block.
-    let mut rgba = [[255u8, 0, 0, 255]; 5];
-    rgba[4] = [0, 255, 0, 255];
-    let mut bc = [0xf800u64.to_le(), 0x07e0u64.to_le()];
+    // Red 2x2 base level, green 1x1 mip (64-byte aligned mips/strides).
+    let mut rgba = [0u8; 192];
+    for y in 0..2 {
+        for x in 0..2 {
+            rgba[y * 64 + x * 4..y * 64 + x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    rgba[128..132].copy_from_slice(&[0, 255, 0, 255]);
+    let mut bc = [0u8; 128];
+    bc[0..8].copy_from_slice(&0xf800u64.to_le_bytes());
+    bc[64..72].copy_from_slice(&0x07e0u64.to_le_bytes());
     for compressed in [false, true] {
         let mut img = DescriptorImageBinding::default();
         img.width = 2;
@@ -211,24 +260,22 @@ fn nearest_mip_ties_choose_lower_level_for_rgba8_and_bc1() {
         img.view_type = 1;
         img.layer_count = 1;
         img.mip_count = 2;
-        img.mip_strides[0] = 8;
+        img.mip0_stride = 64;
         if compressed {
-            img.ptr = bc.as_mut_ptr().cast();
-            img.size = 16;
+            img.ptr = bc.as_mut_ptr();
+            img.size = bc.len() as u64;
             img.format = crate::bc::VK_FORMAT_BC1_RGB_UNORM_BLOCK;
             img.layout_kind = crate::abi::IMG_LAYOUT_BC;
             img.block_w = 4;
             img.block_h = 4;
             img.bpp = 8;
-            img.mip_offsets[1] = 8;
-            img.mip_strides[1] = 8;
+            img.set_mip_offset(1, 64);
         } else {
-            img.ptr = rgba.as_mut_ptr().cast();
-            img.size = 20;
+            img.ptr = rgba.as_mut_ptr();
+            img.size = rgba.len() as u64;
             img.format = VK_FORMAT_R8G8B8A8_UNORM;
             img.bpp = 4;
-            img.mip_offsets[1] = 16;
-            img.mip_strides[1] = 4;
+            img.set_mip_offset(1, 128);
         }
         img.layer_stride = img.size;
         let uv = [0.25; 4];
@@ -306,7 +353,7 @@ fn simd_a2b10g10r10_wave_matches_scalar_reference() {
     img.mip_count = 1;
     img.layer_count = 1;
     img.view_type = 1;
-    img.mip_strides[0] = w * 4;
+    img.mip0_stride = w * 4;
     img.layer_stride = (w * h * 4) as u64;
 
     for linear in [false, true] {
@@ -315,8 +362,8 @@ fn simd_a2b10g10r10_wave_matches_scalar_reference() {
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
         ] {
             let mut samp = DescriptorSamplerBinding::default();
-            samp.mag_filter = u32::from(linear);
-            samp.min_filter = u32::from(linear);
+            samp.mag_filter = u8::from(linear);
+            samp.min_filter = u8::from(linear);
             samp.address_u = addr;
             samp.address_v = addr;
             samp.max_lod = 0.0;
@@ -394,7 +441,7 @@ fn simd_r8_and_a8_wave_matches_scalar_reference() {
         img.view_type = 1;
         img.mip_count = 1;
         img.layer_count = 1;
-        img.mip_strides[0] = w;
+        img.mip0_stride = w;
         img.layer_stride = (w * h) as u64;
         for linear in [false, true] {
             for (addr, addr_mode) in [
@@ -403,8 +450,8 @@ fn simd_r8_and_a8_wave_matches_scalar_reference() {
                 (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, 2u8),
             ] {
                 let mut samp = DescriptorSamplerBinding::default();
-                samp.mag_filter = u32::from(linear);
-                samp.min_filter = u32::from(linear);
+                samp.mag_filter = u8::from(linear);
+                samp.min_filter = u8::from(linear);
                 samp.address_u = addr;
                 samp.address_v = addr;
                 samp.max_lod = 0.0;
@@ -516,7 +563,7 @@ fn simd_rgba8_bgra8_srgb_and_cube_match_scalar() {
         img.mip_count = 1;
         img.layer_count = 1;
         img.view_type = 1;
-        img.mip_strides[0] = w * 4;
+        img.mip0_stride = w * 4;
         img.layer_stride = (w * h * 4) as u64;
         for linear in [false, true] {
             for (addr, addr_mode) in [
@@ -525,8 +572,8 @@ fn simd_rgba8_bgra8_srgb_and_cube_match_scalar() {
                 (VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, 2u8),
             ] {
                 let mut samp = DescriptorSamplerBinding::default();
-                samp.mag_filter = u32::from(linear);
-                samp.min_filter = u32::from(linear);
+                samp.mag_filter = u8::from(linear);
+                samp.min_filter = u8::from(linear);
                 samp.address_u = addr;
                 samp.address_v = addr;
                 samp.max_lod = 0.0;
@@ -601,12 +648,12 @@ fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
         img.view_type = 1;
         img.mip_count = 1;
         img.layer_count = 1;
-        img.mip_strides[0] = w;
+        img.mip0_stride = w;
         img.layer_stride = (w * h) as u64;
         for linear in [false, true] {
             let mut samp = DescriptorSamplerBinding::default();
-            samp.mag_filter = u32::from(linear);
-            samp.min_filter = u32::from(linear);
+            samp.mag_filter = u8::from(linear);
+            samp.min_filter = u8::from(linear);
             samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             samp.max_lod = 0.0;
@@ -681,7 +728,7 @@ fn simd_r8_a8_a2b10_and_f16_wave_match_scalar() {
     img_f16.view_type = 1;
     img_f16.mip_count = 1;
     img_f16.layer_count = 1;
-    img_f16.mip_strides[0] = 8 * 8;
+    img_f16.mip0_stride = 8 * 8;
     img_f16.layer_stride = (8 * 8 * 8) as u64;
     let mut samp = DescriptorSamplerBinding::default();
     samp.mag_filter = VK_FILTER_LINEAR;
@@ -747,7 +794,7 @@ fn integer_cube_gather_averages_texels_not_float_bit_patterns() {
         img.format = format;
         img.bpp = 4;
         img.mip_count = 1;
-        img.mip_strides[0] = 4;
+        img.mip0_stride = 4;
         img.layer_count = 6;
         img.layer_stride = 4;
         img.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
@@ -844,7 +891,7 @@ fn cube_seamless_linear_edge_corner_and_continuous_3d_derivs() {
     img.mip_count = 1;
     img.layer_count = 6;
     img.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
-    img.mip_strides[0] = size * 4;
+    img.mip0_stride = size * 4;
     img.layer_stride = layer_bytes as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
@@ -995,7 +1042,7 @@ fn wave_cached_rgba8_simd_matches_scalar_single_and_straddling_tiles() {
     img.mip_count = 1;
     img.layer_count = 1;
     img.view_type = 1; // VK_IMAGE_VIEW_TYPE_2D
-    img.mip_strides[0] = stride as u32;
+    img.mip0_stride = stride as u32;
     img.chroma_flags = IMG_CHROMA_UNCACHED_RO;
 
     // 3 UV scenarios:
@@ -1131,15 +1178,17 @@ fn cubearray_dref_explicit_lod_preserves_layer_and_lod() {
     // With dref = 0.5 and VK_COMPARE_OP_LESS (dref < texel): mip 0 => 1.0, mip 1 => 0.0.
     // Distinguish cube 0 vs cube 1 with dref = 0.80 on mip 0 (0.75 => 0.0, 0.85 => 1.0)
     // and dref = 0.20 on mip 1 (0.25 => 1.0, 0.15 => 0.0).
-    let layer_stride_f32 = 5usize; // 4 texels mip 0 + 1 texel mip 1
+    let layer_stride_f32 = 48usize; // mip 0: 2 rows * 16 f32 (128B) + mip 1: 1 row * 16 f32 (64B)
     let mut data = vec![0.0f32; 12 * layer_stride_f32];
     for face in 0..6 {
         let base0 = face * layer_stride_f32;
-        data[base0..base0 + 4].fill(0.75);
-        data[base0 + 4] = 0.25;
+        data[base0..base0 + 2].fill(0.75);
+        data[base0 + 16..base0 + 18].fill(0.75);
+        data[base0 + 32] = 0.25;
         let base1 = (6 + face) * layer_stride_f32;
-        data[base1..base1 + 4].fill(0.85);
-        data[base1 + 4] = 0.15;
+        data[base1..base1 + 2].fill(0.85);
+        data[base1 + 16..base1 + 18].fill(0.85);
+        data[base1 + 32] = 0.15;
     }
 
     let mut img = DescriptorImageBinding::default();
@@ -1153,10 +1202,8 @@ fn cubearray_dref_explicit_lod_preserves_layer_and_lod() {
     img.mip_count = 2;
     img.layer_count = 12;
     img.view_type = VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
-    img.mip_offsets[0] = 0;
-    img.mip_offsets[1] = 16;
-    img.mip_strides[0] = 8;
-    img.mip_strides[1] = 4;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 128);
     img.layer_stride = (layer_stride_f32 * 4) as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
@@ -1240,7 +1287,7 @@ fn robust_image_fetch_quad() {
         img.view_type = 1;
         img.format = format;
         img.bpp = bpp;
-        img.mip_strides[0] = bpp;
+        img.mip0_stride = bpp as u32;
         if bpp == 8 {
             data[6..].copy_from_slice(&0x3c00u16.to_ne_bytes());
         }
@@ -1371,10 +1418,11 @@ fn v5_12_unsupported_1_and_3_byte_formats_do_not_oob_read_or_write() {
 
 #[test]
 fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
-    // 2x2 mip 0 = red (1, 0, 0, 1), 1x1 mip 1 = blue (0, 0, 1, 1).
-    let mut pixels = [0u32; 5];
-    pixels[0..4].fill(0xFF00_00FF); // RGBA8 red
-    pixels[4] = 0xFFFF_0000; // RGBA8 blue
+    // 2x2 mip 0 = red (1, 0, 0, 1) (2 rows * 64B = 128B), 1x1 mip 1 = blue (0, 0, 1, 1) at +128B.
+    let mut pixels = [0u32; 48];
+    pixels[0..2].fill(0xFF00_00FF); // row 0 red
+    pixels[16..18].fill(0xFF00_00FF); // row 1 red
+    pixels[32] = 0xFFFF_0000; // mip 1 blue
 
     let mut img = DescriptorImageBinding::default();
     img.ptr = pixels.as_ptr() as *mut u8;
@@ -1387,11 +1435,9 @@ fn sampler_lod_bias_clamped_to_max_sampler_lod_bias() {
     img.mip_count = 2;
     img.layer_count = 1;
     img.view_type = 1;
-    img.mip_offsets[0] = 0;
-    img.mip_offsets[1] = 16;
-    img.mip_strides[0] = 8;
-    img.mip_strides[1] = 4;
-    img.layer_stride = 20;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 128);
+    img.layer_stride = (pixels.len() * 4) as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
     samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -1505,12 +1551,9 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
     img.view_type = 1;
     img.format = VK_FORMAT_R8G8B8A8_UNORM;
     img.bpp = 4;
-    img.mip_offsets[0] = 0;
-    img.mip_strides[0] = 16;
-    img.mip_offsets[1] = 64;
-    img.mip_strides[1] = 8;
-    img.mip_offsets[2] = 80;
-    img.mip_strides[2] = 4;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 256);
+    img.set_mip_offset(2, 384);
 
     let mut samp = DescriptorSamplerBinding::default();
     samp.mag_filter = VK_FILTER_LINEAR;
@@ -1520,7 +1563,7 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
     samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samp.max_lod = 1000.0;
 
-    for (mip_linear, mode) in [(false, 0u32), (true, VK_SAMPLER_MIPMAP_MODE_LINEAR)] {
+    for (mip_linear, mode) in [(false, 0u8), (true, VK_SAMPLER_MIPMAP_MODE_LINEAR)] {
         samp.mipmap_mode = mode;
         let mut req = TexWaveRequest {
             img: &img,
@@ -1560,11 +1603,11 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
     // 3. Compressed BC1 wave sampler with divergent per-lane Bias must match scalar fallback.
     //    Mip 0 (4x4): 1 BC1 block filled with solid red (RGB565 0xF800);
     //    Mip 1 (2x2): 1 BC1 block filled with solid blue (RGB565 0x001F).
-    let mut bc1_data = [0u8; 16];
+    let mut bc1_data = [0u8; 128];
     // Mip 0 block (offset 0..8): c0=0xF800 (red), c1=0x0000, idx=0 (all c0)
     bc1_data[0..2].copy_from_slice(&0xF800u16.to_le_bytes());
-    // Mip 1 block (offset 8..16): c0=0x001F (blue), c1=0x0000, idx=0 (all c0)
-    bc1_data[8..10].copy_from_slice(&0x001Fu16.to_le_bytes());
+    // Mip 1 block (offset 64..72): c0=0x001F (blue), c1=0x0000, idx=0 (all c0)
+    bc1_data[64..66].copy_from_slice(&0x001Fu16.to_le_bytes());
     let mut cimg = DescriptorImageBinding::default();
     cimg.ptr = bc1_data.as_mut_ptr();
     cimg.size = bc1_data.len() as u64;
@@ -1579,10 +1622,8 @@ fn truncated_backing_wave_oob_and_compressed_divergent_bias_and_nearest_mip_half
     cimg.block_w = 4;
     cimg.block_h = 4;
     cimg.layout_kind = crate::IMG_LAYOUT_BC;
-    cimg.mip_offsets[0] = 0;
-    cimg.mip_strides[0] = 8;
-    cimg.mip_offsets[1] = 8;
-    cimg.mip_strides[1] = 8;
+    cimg.mip0_stride = 64;
+    cimg.set_mip_offset(1, 64);
 
     let mut csamp = DescriptorSamplerBinding::default();
     csamp.mag_filter = 0; // VK_FILTER_NEAREST
@@ -1657,7 +1698,7 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     img.view_type = 1;
     img.format = VK_FORMAT_R8G8B8A8_UNORM;
     img.bpp = 4;
-    img.mip_strides[0] = 16;
+    img.mip0_stride = 16;
 
     for linear in [false, true] {
         let mut samp = DescriptorSamplerBinding::default();
@@ -1814,7 +1855,7 @@ fn wave_simd_large_inf_nan_coords_and_d24_exactness_and_oob_alpha_parity() {
     d24_img.view_type = 1;
     d24_img.format = VK_FORMAT_D24_UNORM_S8_UINT;
     d24_img.bpp = 4;
-    d24_img.mip_strides[0] = 8;
+    d24_img.mip0_stride = 8;
     let mut dt = Box::new(crate::abi::DescriptorTable::default());
     dt.images[0][0] = d24_img;
     let x4 = [0i32; 4];
@@ -1893,24 +1934,7 @@ fn nearest_mip_from_lod_handles_nan_and_extreme_values() {
 fn query_lod_matches_anisotropic_sampler() {
     // 16x16 with 5 mips. Every texel of mip N has red = 51 * N, so with linear mip
     // filtering `red * 5` is the LOD the sampler used.
-    let mut pixels: Vec<[u8; 4]> = Vec::new();
-    let mut img = DescriptorImageBinding::default();
-    for mip in 0..5usize {
-        let size = 16usize >> mip;
-        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
-        img.mip_strides[mip] = (size * 4) as u32;
-        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
-    }
-    img.ptr = pixels.as_mut_ptr().cast();
-    img.size = (pixels.len() * 4) as u64;
-    img.layer_stride = img.size;
-    img.width = 16;
-    img.height = 16;
-    img.depth = 1;
-    img.format = VK_FORMAT_R8G8B8A8_UNORM;
-    img.bpp = 4;
-    img.mip_count = 5;
-    img.layer_count = 1;
+    let (_pixels, mut img) = fill_rgba8_64b_mips(16, 5);
 
     // View type, anisotropyEnable, texels per pixel in x and y, maxAnisotropy, expected
     // log2(rho_max / eta).
@@ -2020,24 +2044,7 @@ fn border_color_swizzle_applies_sampler_and_image_mapping() {
 #[test]
 fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scalar() {
     use crate::DescriptorTable;
-    let mut pixels: Vec<[u8; 4]> = Vec::new();
-    let mut img = DescriptorImageBinding::default();
-    for mip in 0..5usize {
-        let size = 16usize >> mip;
-        img.mip_offsets[mip] = (pixels.len() * 4) as u64;
-        img.mip_strides[mip] = (size * 4) as u32;
-        pixels.resize(pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
-    }
-    img.ptr = pixels.as_mut_ptr().cast();
-    img.size = (pixels.len() * 4) as u64;
-    img.layer_stride = img.size;
-    img.width = 16;
-    img.height = 16;
-    img.depth = 1;
-    img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
-    img.bpp = 4;
-    img.mip_count = 5;
-    img.layer_count = 1;
+    let (_pixels, img) = fill_rgba8_64b_mips(16, 5);
     let mut desc = Box::new(DescriptorTable::default());
     desc.images[0][0] = img;
     // Non-affine quad: top row du=4 texels, bottom row du=12, dv/dy=2, dv/dx=0.
@@ -2047,7 +2054,7 @@ fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scala
     let u = [0.0f32, 0.25, 0.0, 0.75];
     let v = [0.0f32, 0.0, 0.125, 0.125];
     let extra = [0.0f32; 4];
-    for (aniso_enable, expected_lod) in [(1u32, 1.0f32), (0u32, 2.0f32)] {
+    for (aniso_enable, expected_lod) in [(1u8, 1.0f32), (0u8, 2.0f32)] {
         {
             let s = &mut desc.samplers[0][0];
             s.mag_filter = VK_FILTER_LINEAR;
@@ -2133,29 +2140,16 @@ fn fast_and_wave_samplers_use_coarse_derivatives_consistent_with_query_and_scala
 #[test]
 fn cubemap_non_affine_quad_derivatives_match_query_scalar_and_wave() {
     use crate::DescriptorTable;
-    let mut face_mips: Vec<[u8; 4]> = Vec::new();
-    let mut img = DescriptorImageBinding::default();
-    for mip in 0..5usize {
-        let size = 16usize >> mip;
-        img.mip_offsets[mip] = (face_mips.len() * 4) as u64;
-        img.mip_strides[mip] = (size * 4) as u32;
-        face_mips.resize(face_mips.len() + size * size, [51 * mip as u8, 0, 0, 255]);
-    }
-    let layer_bytes = (face_mips.len() * 4) as u64;
+    let (face_mips, mut img) = fill_rgba8_64b_mips(16, 5);
+    let layer_bytes = face_mips.len() as u64;
     let mut pixels = Vec::with_capacity(face_mips.len() * 6);
     for _ in 0..6 {
         pixels.extend_from_slice(&face_mips);
     }
-    img.ptr = pixels.as_mut_ptr().cast();
-    img.size = (pixels.len() * 4) as u64;
+    img.ptr = pixels.as_mut_ptr();
+    img.size = pixels.len() as u64;
     img.layer_stride = layer_bytes;
-    img.width = 16;
-    img.height = 16;
-    img.depth = 1;
     img.view_type = VK_IMAGE_VIEW_TYPE_CUBE;
-    img.format = VK_FORMAT_R8G8B8A8_UNORM;
-    img.bpp = 4;
-    img.mip_count = 5;
     img.layer_count = 6;
 
     let mut desc = Box::new(DescriptorTable::default());
@@ -2246,47 +2240,38 @@ fn cubemap_non_affine_quad_derivatives_match_query_scalar_and_wave() {
 fn explicit_and_implicit_lod_apply_clamped_mip_lod_bias() {
     use crate::DescriptorTable;
     // 5 mip levels (16x16..1x1): mip `m` stores red = m / 5.0 (RGBA8) and r = m (RG16F).
-    let mut rgba_pixels: Vec<[u8; 4]> = Vec::new();
-    let mut rg16f_pixels: Vec<[u16; 2]> = Vec::new();
-    let mut img_rgba = DescriptorImageBinding::default();
+    let (_rgba_pixels, img_rgba) = fill_rgba8_64b_mips(16, 5);
+    let mut rg16f_bytes: Vec<u8> = Vec::new();
     let mut img_rg16f = DescriptorImageBinding::default();
+    img_rg16f.width = 16;
+    img_rg16f.height = 16;
+    img_rg16f.depth = 1;
+    img_rg16f.view_type = 1;
+    img_rg16f.format = VK_FORMAT_R16G16_SFLOAT;
+    img_rg16f.bpp = 4;
+    img_rg16f.mip_count = 5;
+    img_rg16f.layer_count = 1;
     for mip in 0..5usize {
         let size = 16usize >> mip;
-        img_rgba.mip_offsets[mip] = (rgba_pixels.len() * 4) as u64;
-        img_rgba.mip_strides[mip] = (size * 4) as u32;
-        rgba_pixels.resize(rgba_pixels.len() + size * size, [51 * mip as u8, 0, 0, 255]);
-
-        img_rg16f.mip_offsets[mip] = (rg16f_pixels.len() * 4) as u64;
-        img_rg16f.mip_strides[mip] = (size * 4) as u32;
-        let h = f32_to_f16_bits(mip as f32);
-        rg16f_pixels.resize(rg16f_pixels.len() + size * size, [h, 0]);
+        let stride = ((size * 4) + 63) & !63;
+        let off = rg16f_bytes.len();
+        if mip == 0 {
+            img_rg16f.mip0_stride = stride as u32;
+        } else {
+            img_rg16f.set_mip_offset(mip as u32, off as u64);
+        }
+        rg16f_bytes.resize(off + size * stride, 0);
+        let h = f32_to_f16_bits(mip as f32).to_le_bytes();
+        for y in 0..size {
+            for x in 0..size {
+                let o = off + y * stride + x * 4;
+                rg16f_bytes[o..o + 2].copy_from_slice(&h);
+            }
+        }
     }
-    for (img, ptr, bytes, fmt) in [
-        (
-            &mut img_rgba,
-            rgba_pixels.as_mut_ptr().cast::<u8>(),
-            (rgba_pixels.len() * 4) as u64,
-            VK_FORMAT_R8G8B8A8_UNORM,
-        ),
-        (
-            &mut img_rg16f,
-            rg16f_pixels.as_mut_ptr().cast::<u8>(),
-            (rg16f_pixels.len() * 4) as u64,
-            VK_FORMAT_R16G16_SFLOAT,
-        ),
-    ] {
-        img.ptr = ptr;
-        img.size = bytes;
-        img.layer_stride = bytes;
-        img.width = 16;
-        img.height = 16;
-        img.depth = 1;
-        img.view_type = 1; // VK_IMAGE_VIEW_TYPE_2D
-        img.format = fmt;
-        img.bpp = 4;
-        img.mip_count = 5;
-        img.layer_count = 1;
-    }
+    img_rg16f.ptr = rg16f_bytes.as_mut_ptr();
+    img_rg16f.size = rg16f_bytes.len() as u64;
+    img_rg16f.layer_stride = img_rg16f.size;
 
     let mut desc = Box::new(DescriptorTable::default());
     desc.images[0][0] = img_rgba;
@@ -2422,11 +2407,9 @@ fn trilinear_wave_simd_truncated_paired_mip_matches_scalar() {
     img.layer_count = 1;
     img.format = VK_FORMAT_R8G8B8A8_UNORM;
     img.bpp = 4;
-    img.mip_offsets[0] = 0;
-    img.mip_strides[0] = 8 * 4;
-    img.mip_offsets[1] = 256;
-    img.mip_strides[1] = 4 * 4;
-    img.layer_stride = 256 + 64;
+    img.mip0_stride = 8 * 4;
+    img.set_mip_offset(1, 256);
+    img.layer_stride = 256 + 64 * 4;
     desc.images[0][0] = img;
 
     let mut samp = DescriptorSamplerBinding::default();
@@ -2496,7 +2479,7 @@ fn trilinear_wave_simd_truncated_paired_mip_matches_scalar() {
 
 #[test]
 fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
-    use crate::abi::{DescriptorTable, MAX_MIP_LEVELS};
+    use crate::abi::DescriptorTable;
     use crate::bc::{
         VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK,
     };
@@ -2519,7 +2502,7 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
     for &(fmt, bpp, bw, bh, expected_alpha) in &[
         (
             VK_FORMAT_ASTC_4x4_UNORM_BLOCK as u32,
-            16u32,
+            16u8,
             4u8,
             4u8,
             0.0f32,
@@ -2541,11 +2524,7 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
             bpp,
             block_w: bw,
             block_h: bh,
-            mip_strides: {
-                let mut s = [0u32; MAX_MIP_LEVELS];
-                s[0] = bpp;
-                s
-            },
+            mip0_stride: bpp as u32,
             layer_stride: bpp as u64,
             ..Default::default()
         };
@@ -2578,9 +2557,11 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
 
     // 2. Multi-quad wave block cache reuse across multiple blocks & mip levels (BC1_RGBA_UNORM)
     //    must match per-quad scalar sampling bit-for-bit.
-    // 8x8 mip 0 (4 blocks = 32B) + 4x4 mip 1 (1 block = 8B) = 40 bytes.
-    let mut bc_data = [0u8; 40];
-    for (idx, blk) in bc_data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+    // 8x8 mip 0 (2x2 blocks, 64B stride -> 128B) + 4x4 mip 1 (1 block at +128B, 64B) = 192B.
+    let mut bc_data = [0u8; 192];
+    let blk_offs = [0usize, 8, 64, 72, 128];
+    for (idx, &o) in blk_offs.iter().enumerate() {
+        let blk = &mut bc_data[o..o + 8];
         let c0: u16 = ((idx as u16 * 7 + 5) << 11) | ((idx as u16 * 11 + 3) << 5) | 0x1F;
         let c1: u16 = ((idx as u16 * 3 + 1) << 11) | 0x0010;
         blk[0..2].copy_from_slice(&c0.to_le_bytes());
@@ -2601,13 +2582,11 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
         block_w: 4,
         block_h: 4,
         layout_kind: crate::abi::IMG_LAYOUT_BC,
-        layer_stride: 40,
+        layer_stride: 192,
+        mip0_stride: 64,
         ..Default::default()
     };
-    img.mip_offsets[0] = 0;
-    img.mip_strides[0] = 16; // 2 blocks wide * 8B
-    img.mip_offsets[1] = 32;
-    img.mip_strides[1] = 8; // 1 block wide * 8B
+    img.set_mip_offset(1, 128);
     desc.images[0][0] = img;
     let mut samp_lin = samp;
     samp_lin.mag_filter = VK_FILTER_LINEAR;
@@ -2664,4 +2643,108 @@ fn compressed_2d_truncated_alpha_and_wave_block_cache_parity() {
             }
         }
     }
+}
+
+#[test]
+fn codec_table_matches_resolve_texel_read_and_write_fns() {
+    let formats: &[u32] = &[
+        VK_FORMAT_R8_UNORM,
+        VK_FORMAT_R8_SNORM,
+        VK_FORMAT_R8_UINT,
+        VK_FORMAT_R8_SINT,
+        VK_FORMAT_R8_SRGB,
+        VK_FORMAT_R8G8_UNORM,
+        VK_FORMAT_R8G8_SNORM,
+        VK_FORMAT_R8G8_UINT,
+        VK_FORMAT_R8G8_SINT,
+        VK_FORMAT_R8G8_SRGB,
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+        VK_FORMAT_R8G8B8A8_SNORM,
+        VK_FORMAT_A8B8G8R8_SNORM_PACK32,
+        VK_FORMAT_R8G8B8A8_SRGB,
+        VK_FORMAT_A8B8G8R8_SRGB_PACK32,
+        VK_FORMAT_R8G8B8A8_UINT,
+        VK_FORMAT_A8B8G8R8_UINT_PACK32,
+        VK_FORMAT_R8G8B8A8_SINT,
+        VK_FORMAT_A8B8G8R8_SINT_PACK32,
+        VK_FORMAT_B8G8R8A8_UNORM,
+        VK_FORMAT_B8G8R8A8_SNORM,
+        VK_FORMAT_B8G8R8A8_SRGB,
+        VK_FORMAT_A8_UNORM,
+        VK_FORMAT_R4G4B4A4_UNORM_PACK16,
+        VK_FORMAT_B4G4R4A4_UNORM_PACK16,
+        VK_FORMAT_A4R4G4B4_UNORM_PACK16,
+        VK_FORMAT_A4B4G4R4_UNORM_PACK16,
+        VK_FORMAT_R5G6B5_UNORM_PACK16,
+        VK_FORMAT_B5G6R5_UNORM_PACK16,
+        VK_FORMAT_R5G5B5A1_UNORM_PACK16,
+        VK_FORMAT_B5G5R5A1_UNORM_PACK16,
+        VK_FORMAT_A1R5G5B5_UNORM_PACK16,
+        VK_FORMAT_A1B5G5R5_UNORM_PACK16,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        VK_FORMAT_A2R10G10B10_UINT_PACK32,
+        VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+        VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+        VK_FORMAT_R16_UNORM,
+        VK_FORMAT_R10X6_UNORM_PACK16,
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16,
+        VK_FORMAT_R16_SNORM,
+        VK_FORMAT_R16_UINT,
+        VK_FORMAT_R16_SINT,
+        VK_FORMAT_R16_SFLOAT,
+        VK_FORMAT_R16G16_UNORM,
+        VK_FORMAT_R16G16_SNORM,
+        VK_FORMAT_R16G16_UINT,
+        VK_FORMAT_R16G16_SINT,
+        VK_FORMAT_R16G16_SFLOAT,
+        VK_FORMAT_R16G16B16A16_UNORM,
+        VK_FORMAT_R16G16B16A16_SNORM,
+        VK_FORMAT_R16G16B16A16_UINT,
+        VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_FORMAT_R32_SFLOAT,
+        VK_FORMAT_R32_UINT,
+        VK_FORMAT_R32_SINT,
+        VK_FORMAT_R32G32_SFLOAT,
+        VK_FORMAT_R32G32_UINT,
+        VK_FORMAT_R32G32_SINT,
+        VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_R32G32B32A32_UINT,
+        VK_FORMAT_R32G32B32A32_SINT,
+        VK_FORMAT_D16_UNORM,
+        VK_FORMAT_D16_UNORM_S8_UINT,
+        VK_FORMAT_D24_UNORM_S8_UINT,
+        VK_FORMAT_X8_D24_UNORM_PACK32,
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D32_SFLOAT_S8_UINT,
+        VK_FORMAT_S8_UINT,
+        0,  // UNDEFINED
+        23, // R8G8B8_UNORM (unsupported)
+    ];
+    for &fmt in formats {
+        for &aspect in &[0u32, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT] {
+            let id = resolve_fmt_codec_id(fmt, aspect);
+            assert_ne!(id, CODEC_ID_UNRESOLVED, "fmt={fmt} aspect={aspect}");
+            let entry = CODEC_TABLE[id as usize];
+            assert_eq!(
+                entry.read_fn as usize,
+                resolve_texel_read_fn_with_aspect(fmt, aspect) as usize,
+                "read_fn mismatch for fmt={fmt} aspect={aspect}"
+            );
+            // Depth/stencil formats are read-only; writable color formats match resolve_texel_write_fn.
+            if !is_stencil_aspect(fmt, aspect) {
+                assert_eq!(
+                    entry.write_fn as usize,
+                    resolve_texel_write_fn(fmt) as usize,
+                    "write_fn mismatch for fmt={fmt} aspect={aspect}"
+                );
+            }
+        }
+    }
+    // Verify POD ABI sizes and tagged union isolation.
+    assert_eq!(core::mem::size_of::<DescriptorImageBinding>(), 128);
+    assert_eq!(core::mem::size_of::<DescriptorSamplerBinding>(), 64);
 }

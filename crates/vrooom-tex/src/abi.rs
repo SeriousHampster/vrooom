@@ -27,7 +27,7 @@ pub const MAX_SAMPLE_SITES: usize = 32;
 
 /// Sentinel `DescriptorImageBinding.view_type` for `VkBufferView` texel buffers
 /// (`VkImageViewType` uses 0..=6).
-pub const VIEW_TYPE_BUFFER: u32 = 7;
+pub const VIEW_TYPE_BUFFER: u8 = 7;
 
 /// Resolved storage/uniform buffer binding inside a `DescriptorTable`.
 #[repr(C)]
@@ -41,11 +41,11 @@ unsafe impl Send for DescriptorBufferBinding {}
 unsafe impl Sync for DescriptorBufferBinding {}
 
 /// Specialized per-format raw texel decode accessor (`*const u8 -> [f32; 4]`).
-/// Pre-resolved once when binding an image/buffer view into `DescriptorImageBinding`.
+/// Indexed via `DescriptorImageBinding::fmt_codec_id` into the static `CODEC_TABLE`.
 pub type TexelReadFn = unsafe fn(*const u8) -> [f32; 4];
 
 /// Specialized per-format raw texel encode accessor (`*mut u8, [f32; 4]`).
-/// Pre-resolved once when binding an image/buffer view into `DescriptorImageBinding`.
+/// Indexed via `DescriptorImageBinding::fmt_codec_id` into the static `CODEC_TABLE`.
 pub type TexelWriteFn = unsafe fn(*mut u8, [f32; 4]);
 
 /// `DescriptorImageBinding::layout_kind` values.
@@ -61,54 +61,314 @@ pub const IMG_LAYOUT_BC: u8 = 5;
 /// 64 KiB 2D texture tile cache (`SharedCachePool`).
 pub const IMG_CHROMA_UNCACHED_RO: u8 = 0x80;
 
-/// Resolved sampled/storage image view descriptor inside a `DescriptorTable`.
+/// Cache-Line-1 auxiliary payload for mipmapped images (`mip_count > 1`, `samples == 1`,
+/// non-multiplane YCbCr). Relative mip 0 always has byte offset 0 (folded into `ptr`/`size`);
+/// relative mips `1..16` are 64-byte-aligned offsets stored as `byte_offset >> 6` (covering up
+/// to 256 GiB per array layer).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
+pub struct ImageMipsAux {
+    pub mip_offsets_div64: [u32; MAX_MIP_LEVELS - 1],
+    pub _pad: u32,
+}
+
+/// Cache-Line-1 auxiliary payload for multisampled images (`samples > 1`, always `mip_count == 1`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ImageMsaaAux {
+    pub sample_stride: u64,
+    pub _pad: [u64; 7],
+}
+
+/// Cache-Line-1 auxiliary payload for multi-plane YCbCr images (`layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE`,
+/// always `mip_count == 1` and `samples == 1`). Plane 0 uses the Cache-Line-0 `ptr`/`size`/`layer_stride`/
+/// `mip0_stride`/`plane0_pixel_stride` fields; planes 1 and 2 live here.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct ImageYcbcrAux {
+    pub plane_ptrs: [*mut u8; 2],
+    pub plane_sizes: [u64; 2],
+    pub plane_layer_strides: [u64; 2],
+    pub plane_strides: [u32; 2],
+    /// Pixel byte strides for planes 1 and 2 (`[Cb/UV, Cr]`); `0` uses format default.
+    pub plane_pixel_strides: [u8; 2],
+    pub _pad: [u8; 6],
+}
+
+/// Mutually exclusive 64-byte Cache Line 1 of [`DescriptorImageBinding`].
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union ImageAuxData {
+    pub raw: [u64; 8],
+    pub mips: ImageMipsAux,
+    pub msaa: ImageMsaaAux,
+    pub ycbcr: ImageYcbcrAux,
+}
+
+/// Resolved sampled/storage image or texel buffer view descriptor inside a `DescriptorTable`
+/// (128 bytes, pure POD, zero raw function pointers, zero cold-table heap pointers).
+///
+/// Layout invariants:
+/// - **Cache Line 0 (bytes `0..64`)**: hot metadata touched by single-mip 2D textures, MSAA,
+///   storage images, and texel buffers. `base_mip` is pre-folded into `ptr`/`size`/`width`/
+///   `height`/`depth`/`mip0_stride` by `ImageState::to_descriptor_binding`, so relative mip 0
+///   always has byte offset `0` and row pitch `mip0_stride`.
+/// - **Cache Line 1 (bytes `64..128`)**: tagged union [`ImageAuxData`], mutually exclusive per
+///   Vulkan spec (`mip_count > 1`, `samples > 1`, or `layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE`).
+/// - All-zeros is a valid null descriptor (`ptr.is_null()`).
+#[repr(C, align(16))]
+#[derive(Copy, Clone)]
 pub struct DescriptorImageBinding {
+    // --- Cache Line 0 (64 bytes) ---
     pub ptr: *mut u8,
     pub size: u64,
+    pub layer_stride: u64,
     pub width: u32,
     pub height: u32,
     pub depth: u32,
     pub format: u32,
-    pub bpp: u32,
-    pub base_mip: u32,
-    pub mip_count: u32,
-    pub base_layer: u32,
-    pub layer_count: u32,
-    pub view_type: u32,
-    /// `VkComponentSwizzle` per channel `[r, g, b, a]` (0 = IDENTITY).
-    pub swizzle: [u8; 4],
-    /// `VkImageAspectFlags` from `VkImageViewCreateInfo::subresourceRange.aspectMask` (0 = default/color/depth).
-    pub aspect_mask: u32,
-    pub layer_stride: u64,
-    pub mip_offsets: [u64; MAX_MIP_LEVELS],
-    pub mip_strides: [u32; MAX_MIP_LEVELS],
-    /// Pre-resolved const-generic texel decode accessor for `format`.
-    pub read_texel_fn: Option<TexelReadFn>,
-    /// Pre-resolved const-generic texel encode accessor for `format`.
-    pub write_texel_fn: Option<TexelWriteFn>,
-    /// Sample count (`1` or `4`) for multisampled images (`sampler2DMS` / `image2DMS`).
-    pub samples: u32,
-    /// Compressed block width/height (`1` for uncompressed) and special layout tag.
+    /// Row byte stride for relative mip 0 (preserves custom linear/AHB/swapchain/DRM pitches
+    /// and texel buffer byte size). Relative mips `>= 1` use deterministic 64-byte-aligned pitch.
+    pub mip0_stride: u32,
+    pub base_layer: u16,
+    pub layer_count: u16,
+    /// View-relative base mip (`0` when folded into `ptr`/`width`/`height`/`depth`/`mip0_stride`).
+    pub base_mip: u8,
+    pub mip_count: u8,
+    pub view_type: u8,
+    /// Sample count (`1`, `2`, or `4`) for multisampled images (`sampler2DMS` / `image2DMS`).
+    pub samples: u8,
+    /// Bytes per pixel (linear) or bytes per compressed block (1..=16).
+    pub bpp: u8,
+    /// Compressed block width/height (`1` for uncompressed) and layout tag.
     pub block_w: u8,
     pub block_h: u8,
     pub layout_kind: u8,
-    /// Multi-plane YCbCr flags: bit 0 = subsampled X, bit 1 = subsampled Y, bits 2..4 = plane_count.
+    /// `VkComponentSwizzle` per channel `[r, g, b, a]` (0 = IDENTITY).
+    pub swizzle: [u8; 4],
+    /// `VkImageAspectFlags` (bits `0..7`: COLOR/DEPTH/STENCIL/METADATA/PLANE_0..2).
+    pub aspect_mask: u8,
+    /// Multi-plane YCbCr flags: bit 0 = subsampled X, bit 1 = subsampled Y, bits 2..4 = plane_count,
+    /// bit 7 = `IMG_CHROMA_UNCACHED_RO`.
     pub chroma_flags: u8,
-    /// Byte stride between adjacent sample planes within a layer (`0` when `samples == 1`).
-    pub sample_stride: u64,
-    /// Extra plane base pointers (Plane 1, Plane 2) for multi-plane YCbCr formats.
-    pub plane_ptrs: [*mut u8; 2],
-    /// Extra plane byte capacities (Plane 1, Plane 2).
-    pub plane_sizes: [u64; 2],
-    /// Extra plane layer byte strides (Plane 1, Plane 2).
-    pub plane_layer_strides: [u64; 2],
-    /// Extra plane row byte strides (Plane 1, Plane 2).
-    pub plane_strides: [u32; 2],
-    /// Per-plane pixel byte strides (`[Y, Cb/UV, Cr, 0]`); `0` uses the format default.
-    /// Required for Android `AHardwareBuffer_lockPlanes` semi-planar NV12/NV21/P010 layouts.
-    pub plane_pixel_strides: [u8; 4],
+    /// Plane 0 pixel byte stride (`0` uses format `bpp`).
+    pub plane0_pixel_stride: u8,
+    /// Static `CODEC_TABLE` index (`0` = resolve lazily from `(format, aspect_mask)`,
+    /// `1` = unsupported, `2..` = pre-resolved const-generic texel read/write codec).
+    pub fmt_codec_id: u8,
+    // --- Cache Line 1 (64 bytes) ---
+    pub aux: ImageAuxData,
+}
+
+impl DescriptorImageBinding {
+    /// Byte offset of relative mip `rel_mip` (`0..mip_count`) within an array layer.
+    /// Relative mip `0` is always at offset `0` (any view `base_mip` or explicit DRM offset is
+    /// pre-folded into `ptr`/`size`).
+    #[inline(always)]
+    pub const fn mip_offset(&self, rel_mip: u32) -> u64 {
+        if rel_mip == 0
+            || self.mip_count <= 1
+            || self.samples > 1
+            || self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE
+        {
+            0
+        } else {
+            let idx = (rel_mip - 1) as usize;
+            if idx < MAX_MIP_LEVELS - 1 {
+                // SAFETY: `aux` is pure POD and we verified the mip-chain variant is active.
+                (unsafe { self.aux.mips.mip_offsets_div64[idx] } as u64) << 6
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Store the 64-byte-aligned byte offset of relative mip `rel_mip` (`1..MAX_MIP_LEVELS`).
+    #[inline(always)]
+    pub fn set_mip_offset(&mut self, rel_mip: u32, byte_off: u64) {
+        if rel_mip == 0 {
+            debug_assert_eq!(byte_off, 0, "relative mip 0 offset must be folded into ptr");
+            return;
+        }
+        let idx = (rel_mip - 1) as usize;
+        if idx < MAX_MIP_LEVELS - 1 {
+            debug_assert_eq!(
+                byte_off & 63,
+                0,
+                "mip offset for rel_mip >= 1 must be 64-byte aligned"
+            );
+            // SAFETY: writing POD u32 inside union `aux.mips`.
+            unsafe {
+                self.aux.mips.mip_offsets_div64[idx] = (byte_off >> 6).min(u32::MAX as u64) as u32;
+            }
+        }
+    }
+
+    /// Row byte stride of relative mip `rel_mip`.
+    /// Relative mip `0` returns `self.mip0_stride` directly; relative mips `>= 1` compute the
+    /// canonical 64-byte-aligned stride matching `ImageState::new`.
+    #[inline(always)]
+    pub const fn mip_stride(&self, rel_mip: u32) -> u32 {
+        if rel_mip == 0 {
+            self.mip0_stride
+        } else {
+            let mw = if rel_mip >= 32 {
+                1
+            } else {
+                let s = self.width >> rel_mip;
+                if s == 0 {
+                    1
+                } else {
+                    s
+                }
+            };
+            let bw = if self.block_w == 0 {
+                1u32
+            } else {
+                self.block_w as u32
+            };
+            let bx = mw.div_ceil(bw) as u64;
+            let bpp = if self.bpp == 0 { 1u64 } else { self.bpp as u64 };
+            let s64 = (bx.saturating_mul(bpp).saturating_add(63)) & !63;
+            let s64 = if s64 < 64 { 64 } else { s64 };
+            if s64 > u32::MAX as u64 {
+                u32::MAX
+            } else {
+                s64 as u32
+            }
+        }
+    }
+
+    /// Byte stride between adjacent MSAA sample planes (`0` when `samples <= 1`).
+    #[inline(always)]
+    pub const fn sample_stride(&self) -> u64 {
+        if self.samples > 1 {
+            // SAFETY: `aux` is pure POD and `samples > 1` selects the MSAA variant.
+            unsafe { self.aux.msaa.sample_stride }
+        } else {
+            0
+        }
+    }
+
+    /// Set the MSAA sample plane stride (only valid when `samples > 1`).
+    #[inline(always)]
+    pub fn set_sample_stride(&mut self, stride: u64) {
+        self.aux = ImageAuxData {
+            msaa: ImageMsaaAux {
+                sample_stride: stride,
+                _pad: [0; 7],
+            },
+        };
+    }
+
+    /// Extra plane base pointer (`idx = 0` -> plane 1, `idx = 1` -> plane 2) for multi-plane YCbCr.
+    #[inline(always)]
+    pub const fn plane_ptr(&self, idx: usize) -> *mut u8 {
+        if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE && idx < 2 {
+            unsafe { self.aux.ycbcr.plane_ptrs[idx] }
+        } else {
+            core::ptr::null_mut()
+        }
+    }
+
+    /// Extra plane byte capacity (`idx = 0` -> plane 1, `idx = 1` -> plane 2) for multi-plane YCbCr.
+    #[inline(always)]
+    pub const fn plane_size(&self, idx: usize) -> u64 {
+        if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE && idx < 2 {
+            unsafe { self.aux.ycbcr.plane_sizes[idx] }
+        } else {
+            0
+        }
+    }
+
+    /// Extra plane layer byte stride (`idx = 0` -> plane 1, `idx = 1` -> plane 2).
+    #[inline(always)]
+    pub const fn plane_layer_stride(&self, idx: usize) -> u64 {
+        if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE && idx < 2 {
+            unsafe { self.aux.ycbcr.plane_layer_strides[idx] }
+        } else {
+            0
+        }
+    }
+
+    /// Extra plane row byte stride (`idx = 0` -> plane 1, `idx = 1` -> plane 2).
+    #[inline(always)]
+    pub const fn plane_stride(&self, idx: usize) -> u32 {
+        if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE && idx < 2 {
+            unsafe { self.aux.ycbcr.plane_strides[idx] }
+        } else {
+            0
+        }
+    }
+
+    /// Per-plane pixel byte stride (`plane = 0` -> Y/plane 0, `1` -> Cb/UV, `2` -> Cr).
+    #[inline(always)]
+    pub const fn plane_pixel_stride(&self, plane: usize) -> u8 {
+        match plane {
+            0 => self.plane0_pixel_stride,
+            1 | 2 if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE => unsafe {
+                self.aux.ycbcr.plane_pixel_strides[plane - 1]
+            },
+            _ => 0,
+        }
+    }
+
+    /// Populate Cache Line 1 with multi-plane YCbCr plane descriptors (and `plane0_pixel_stride`).
+    #[inline(always)]
+    pub fn set_ycbcr_planes(
+        &mut self,
+        plane_ptrs: [*mut u8; 2],
+        plane_sizes: [u64; 2],
+        plane_layer_strides: [u64; 2],
+        plane_strides: [u32; 2],
+        plane_pixel_strides: [u8; 3],
+    ) {
+        self.plane0_pixel_stride = plane_pixel_strides[0];
+        self.aux = ImageAuxData {
+            ycbcr: ImageYcbcrAux {
+                plane_ptrs,
+                plane_sizes,
+                plane_layer_strides,
+                plane_strides,
+                plane_pixel_strides: [plane_pixel_strides[1], plane_pixel_strides[2]],
+                _pad: [0; 6],
+            },
+        };
+    }
+
+    /// Null out extra plane `idx` (`0` = plane 1, `1` = plane 2) when freeing backing memory.
+    #[inline(always)]
+    pub fn scrub_ycbcr_plane(&mut self, idx: usize) {
+        if self.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE && idx < 2 {
+            unsafe {
+                self.aux.ycbcr.plane_ptrs[idx] = core::ptr::null_mut();
+                self.aux.ycbcr.plane_sizes[idx] = 0;
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for DescriptorImageBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DescriptorImageBinding")
+            .field("ptr", &self.ptr)
+            .field("size", &self.size)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("depth", &self.depth)
+            .field("format", &self.format)
+            .field("mip0_stride", &self.mip0_stride)
+            .field("base_layer", &self.base_layer)
+            .field("layer_count", &self.layer_count)
+            .field("base_mip", &self.base_mip)
+            .field("mip_count", &self.mip_count)
+            .field("view_type", &self.view_type)
+            .field("samples", &self.samples)
+            .field("bpp", &self.bpp)
+            .field("layout_kind", &self.layout_kind)
+            .field("fmt_codec_id", &self.fmt_codec_id)
+            .finish()
+    }
 }
 
 impl Default for DescriptorImageBinding {
@@ -116,34 +376,28 @@ impl Default for DescriptorImageBinding {
         Self {
             ptr: core::ptr::null_mut(),
             size: 0,
+            layer_stride: 0,
             width: 0,
             height: 0,
             depth: 1,
             format: 0,
-            bpp: 4,
-            base_mip: 0,
-            mip_count: 1,
+            mip0_stride: 0,
             base_layer: 0,
             layer_count: 1,
+            base_mip: 0,
+            mip_count: 1,
             view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
-            swizzle: [0; 4],
-            aspect_mask: 0,
-            layer_stride: 0,
-            mip_offsets: [0; MAX_MIP_LEVELS],
-            mip_strides: [0; MAX_MIP_LEVELS],
-            read_texel_fn: None,
-            write_texel_fn: None,
             samples: 1,
+            bpp: 4,
             block_w: 1,
             block_h: 1,
             layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
             chroma_flags: 0,
-            sample_stride: 0,
-            plane_ptrs: [core::ptr::null_mut(); 2],
-            plane_sizes: [0; 2],
-            plane_layer_strides: [0; 2],
-            plane_strides: [0; 2],
-            plane_pixel_strides: [0; 4],
+            plane0_pixel_stride: 0,
+            fmt_codec_id: 0,
+            aux: ImageAuxData { raw: [0; 8] },
         }
     }
 }
@@ -151,25 +405,28 @@ impl Default for DescriptorImageBinding {
 unsafe impl Send for DescriptorImageBinding {}
 unsafe impl Sync for DescriptorImageBinding {}
 
-/// Resolved `VkSampler` parameters inside a `DescriptorTable`.
-#[repr(C)]
+/// Resolved `VkSampler` parameters inside a `DescriptorTable` (64 bytes, 1 cache line, pure POD,
+/// zero pointers).
+#[repr(C, align(16))]
 #[derive(Copy, Clone, Debug)]
 pub struct DescriptorSamplerBinding {
-    pub mag_filter: u32,
-    pub min_filter: u32,
-    pub mipmap_mode: u32,
-    pub address_u: u32,
-    pub address_v: u32,
-    pub address_w: u32,
-    pub border_color: u32,
-    pub unnormalized: u32,
-    pub compare_enable: u32,
-    pub compare_op: u32,
     pub mip_lod_bias: f32,
     pub min_lod: f32,
     pub max_lod: f32,
-    pub anisotropy_enable: u32,
     pub max_anisotropy: f32,
+    /// Raw 32-bit components from `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`.
+    pub custom_border: [u32; 4],
+    pub border_color: u32,
+    pub mag_filter: u8,
+    pub min_filter: u8,
+    pub mipmap_mode: u8,
+    pub address_u: u8,
+    pub address_v: u8,
+    pub address_w: u8,
+    pub unnormalized: u8,
+    pub compare_enable: u8,
+    pub compare_op: u8,
+    pub anisotropy_enable: u8,
     /// `VkSamplerYcbcrConversion` parameters (`ycbcr_enable == 0` when unused).
     pub ycbcr_enable: u8,
     pub ycbcr_model: u8,
@@ -180,31 +437,31 @@ pub struct DescriptorSamplerBinding {
     pub ycbcr_force_explicit: u8,
     /// Non-zero when `VkSamplerBorderColorComponentMappingCreateInfoEXT` was provided.
     pub border_swizzle_enable: u8,
+    pub _pad0: [u8; 2],
     pub ycbcr_components: [u8; 4],
     /// Component mapping from `VkSamplerBorderColorComponentMappingCreateInfoEXT`.
     pub border_swizzle: [u8; 4],
-    /// Raw 32-bit components from `VkSamplerCustomBorderColorCreateInfoEXT::customBorderColor`.
-    pub custom_border: [u32; 4],
 }
 
 impl Default for DescriptorSamplerBinding {
     fn default() -> Self {
         Self {
+            mip_lod_bias: 0.0,
+            min_lod: 0.0,
+            max_lod: 1000.0,
+            max_anisotropy: 1.0,
+            custom_border: [0; 4],
+            border_color: 0,
             mag_filter: 0,
             min_filter: 0,
             mipmap_mode: 0,
             address_u: 0,
             address_v: 0,
             address_w: 0,
-            border_color: 0,
             unnormalized: 0,
             compare_enable: 0,
             compare_op: 0,
-            mip_lod_bias: 0.0,
-            min_lod: 0.0,
-            max_lod: 1000.0,
             anisotropy_enable: 0,
-            max_anisotropy: 1.0,
             ycbcr_enable: 0,
             ycbcr_model: 0,
             ycbcr_range: 0,
@@ -213,12 +470,25 @@ impl Default for DescriptorSamplerBinding {
             ycbcr_chroma_filter: 0,
             ycbcr_force_explicit: 0,
             border_swizzle_enable: 0,
+            _pad0: [0; 2],
             ycbcr_components: [0; 4],
             border_swizzle: [0; 4],
-            custom_border: [0; 4],
         }
     }
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<DescriptorBufferBinding>() == 16);
+    assert!(core::mem::size_of::<ImageMipsAux>() == 64);
+    assert!(core::mem::size_of::<ImageMsaaAux>() == 64);
+    assert!(core::mem::size_of::<ImageYcbcrAux>() == 64);
+    assert!(core::mem::size_of::<ImageAuxData>() == 64);
+    assert!(core::mem::size_of::<DescriptorImageBinding>() == 128);
+    assert!(core::mem::align_of::<DescriptorImageBinding>() == 16);
+    assert!(core::mem::offset_of!(DescriptorImageBinding, aux) == 64);
+    assert!(core::mem::size_of::<DescriptorSamplerBinding>() == 64);
+    assert!(core::mem::align_of::<DescriptorSamplerBinding>() == 16);
+};
 
 /// 64-lane (entire 8×8 wave) SoA texture request and in-place response buffer.
 ///

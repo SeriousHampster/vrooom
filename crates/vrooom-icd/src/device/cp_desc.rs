@@ -189,10 +189,10 @@ impl CpTokenSink<'_> {
                                             raw_img.size.max(1),
                                         );
                                     let bad_planes = (0..2).any(|p| {
-                                        !raw_img.plane_ptrs[p].is_null()
+                                        !raw_img.plane_ptr(p).is_null()
                                             && !vrooom_jit::validate_device_addr_range(
-                                                raw_img.plane_ptrs[p] as u64,
-                                                raw_img.plane_sizes[p].max(1),
+                                                raw_img.plane_ptr(p) as u64,
+                                                raw_img.plane_size(p).max(1),
                                             )
                                     });
                                     if bad_primary || bad_planes {
@@ -251,10 +251,10 @@ impl CpTokenSink<'_> {
                                             raw_img.size.max(1),
                                         );
                                     let bad_planes = (0..2).any(|p| {
-                                        !raw_img.plane_ptrs[p].is_null()
+                                        !raw_img.plane_ptr(p).is_null()
                                             && !vrooom_jit::validate_device_addr_range(
-                                                raw_img.plane_ptrs[p] as u64,
-                                                raw_img.plane_sizes[p].max(1),
+                                                raw_img.plane_ptr(p) as u64,
+                                                raw_img.plane_size(p).max(1),
                                             )
                                     });
                                     if bad_primary || bad_planes {

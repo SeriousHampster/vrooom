@@ -563,42 +563,32 @@ impl ImageState {
                 } else {
                     view.layer_count.min(rem_layers)
                 };
-                let mut mip_strides = [0u32; MAX_MIP_LEVELS];
-                mip_strides[0] = self.plane_strides[p];
+                let aspect_u8 = view.aspect_mask as u8;
                 return DescriptorImageBinding {
                     ptr: self.plane_ptrs[p],
                     size: self.plane_sizes[p],
+                    layer_stride: self.plane_layer_strides[p],
                     width: pw,
                     height: ph,
                     depth: 1,
                     format: fmt_u32,
-                    bpp: self.plane_bpps[p].max(1) as u32,
+                    mip0_stride: self.plane_strides[p],
+                    base_layer: base_layer.min(u16::MAX as u32) as u16,
+                    layer_count: layer_count.min(u16::MAX as u32) as u16,
                     base_mip: 0,
                     mip_count: 1,
-                    base_layer,
-                    layer_count,
-                    view_type: view.view_type as u32,
-                    swizzle: view.swizzle,
-                    aspect_mask: view.aspect_mask,
-                    layer_stride: self.plane_layer_strides[p],
-                    mip_offsets: [0u64; MAX_MIP_LEVELS],
-                    mip_strides,
-                    read_texel_fn: Some(resolve_texel_read_fn_with_aspect(
-                        fmt_u32,
-                        view.aspect_mask,
-                    )),
-                    write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
+                    view_type: view.view_type as u8,
                     samples: 1,
+                    bpp: self.plane_bpps[p].max(1),
                     block_w: 1,
                     block_h: 1,
                     layout_kind: IMG_LAYOUT_LINEAR,
+                    swizzle: view.swizzle,
+                    aspect_mask: aspect_u8,
                     chroma_flags: 0,
-                    sample_stride: 0,
-                    plane_ptrs: [core::ptr::null_mut(); 2],
-                    plane_sizes: [0; 2],
-                    plane_layer_strides: [0; 2],
-                    plane_strides: [0; 2],
-                    plane_pixel_strides: [self.plane_pixel_strides[p].min(255) as u8, 0, 0, 0],
+                    plane0_pixel_stride: self.plane_pixel_strides[p].min(255) as u8,
+                    fmt_codec_id: resolve_fmt_codec_id(fmt_u32, view.aspect_mask),
+                    ..Default::default()
                 };
             }
         }
@@ -639,59 +629,58 @@ impl ImageState {
             };
             (base_layer, layer_count, self.layer_stride, self.depth)
         };
-        let (ptr, size) = if self.plane_count > 1 {
+        let (raw_ptr, raw_size) = if self.plane_count > 1 {
             (self.plane_ptrs[0], self.plane_sizes[0])
         } else {
             (self.bound_ptr, self.bound_size)
         };
+        // Fold view `base_mip` (and any explicit DRM plane-0 offset) directly into `ptr`/`size`/
+        // `width`/`height`/`depth`/`mip0_stride` so relative mip 0 always has byte offset 0.
+        let base_off = self.mip_offsets[base_mip as usize];
+        let (ptr, size) = if raw_ptr.is_null() {
+            (core::ptr::null_mut(), 0)
+        } else if base_off == 0 {
+            (raw_ptr, raw_size)
+        } else if base_off < raw_size {
+            (
+                unsafe { raw_ptr.add(base_off as usize) },
+                raw_size - base_off,
+            )
+        } else {
+            (core::ptr::null_mut(), 0)
+        };
         let is_block_texel = self.is_block_texel_view(fmt);
+        let mw = Self::mip_dim(self.width, base_mip);
+        let mh = Self::mip_dim(self.height, base_mip);
+        let md = if is_2d_view_of_3d {
+            1
+        } else {
+            Self::mip_dim(depth, base_mip)
+        };
         let (
             bind_width,
             bind_height,
             bind_depth,
-            bind_base_mip,
             bind_mip_count,
-            bind_mip_offsets,
-            bind_mip_strides,
             bind_block_w,
             bind_block_h,
             bind_layout_kind,
         ) = if is_block_texel {
-            let mw = Self::mip_dim(self.width, base_mip);
-            let mh = Self::mip_dim(self.height, base_mip);
-            let md = Self::mip_dim(self.depth, base_mip);
             let bx = mw.div_ceil(self.block_w.max(1) as u32);
             let by = mh.div_ceil(self.block_h.max(1) as u32);
-            let mut m_off = [0u64; MAX_MIP_LEVELS];
-            let mut m_str = [0u32; MAX_MIP_LEVELS];
-            m_off[0] = self.mip_offsets[base_mip as usize];
-            m_str[0] = self.mip_strides[base_mip as usize];
-            (
-                bx,
-                by,
-                if is_2d_view_of_3d { 1 } else { md },
-                0u32,
-                1u32,
-                m_off,
-                m_str,
-                1u8,
-                1u8,
-                IMG_LAYOUT_LINEAR,
-            )
+            (bx, by, md, 1u8, 1u8, 1u8, IMG_LAYOUT_LINEAR)
         } else {
             (
-                self.width,
-                self.height,
-                depth,
-                base_mip,
-                mip_count,
-                self.mip_offsets,
-                self.mip_strides,
+                mw,
+                mh,
+                md,
+                mip_count.min(MAX_MIP_LEVELS as u32) as u8,
                 self.block_w,
                 self.block_h,
                 self.layout_kind,
             )
         };
+        let bind_mip0_stride = self.mip_strides[base_mip as usize];
         let uncached_ro = self.is_uncached_external
             && bind_layout_kind == IMG_LAYOUT_LINEAR
             && self.plane_count <= 1
@@ -705,43 +694,55 @@ impl ImageState {
             } else {
                 0
             };
-        DescriptorImageBinding {
+        let aspect_u8 = view.aspect_mask as u8;
+        let mut desc = DescriptorImageBinding {
             ptr,
             size,
+            layer_stride,
             width: bind_width,
             height: bind_height,
             depth: bind_depth,
             format: fmt_u32,
-            bpp: self.bpp,
-            base_mip: bind_base_mip,
+            mip0_stride: bind_mip0_stride,
+            base_layer: base_layer.min(u16::MAX as u32) as u16,
+            layer_count: layer_count.min(u16::MAX as u32) as u16,
+            base_mip: 0,
             mip_count: bind_mip_count,
-            base_layer,
-            layer_count,
-            view_type: view.view_type as u32,
-            swizzle: view.swizzle,
-            aspect_mask: view.aspect_mask,
-            layer_stride,
-            mip_offsets: bind_mip_offsets,
-            mip_strides: bind_mip_strides,
-            read_texel_fn: Some(resolve_texel_read_fn_with_aspect(fmt_u32, view.aspect_mask)),
-            write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
-            samples: self.samples,
+            view_type: view.view_type as u8,
+            samples: self.samples.min(255) as u8,
+            bpp: self.bpp.min(255) as u8,
             block_w: bind_block_w,
             block_h: bind_block_h,
             layout_kind: bind_layout_kind,
+            swizzle: view.swizzle,
+            aspect_mask: aspect_u8,
             chroma_flags,
-            sample_stride: self.sample_stride,
-            plane_ptrs: [self.plane_ptrs[1], self.plane_ptrs[2]],
-            plane_sizes: [self.plane_sizes[1], self.plane_sizes[2]],
-            plane_layer_strides: [self.plane_layer_strides[1], self.plane_layer_strides[2]],
-            plane_strides: [self.plane_strides[1], self.plane_strides[2]],
-            plane_pixel_strides: [
-                self.plane_pixel_strides[0].min(255) as u8,
-                self.plane_pixel_strides[1].min(255) as u8,
-                self.plane_pixel_strides[2].min(255) as u8,
-                0,
-            ],
+            plane0_pixel_stride: self.plane_pixel_strides[0].min(255) as u8,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, view.aspect_mask),
+            ..Default::default()
+        };
+        if bind_layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE {
+            desc.set_ycbcr_planes(
+                [self.plane_ptrs[1], self.plane_ptrs[2]],
+                [self.plane_sizes[1], self.plane_sizes[2]],
+                [self.plane_layer_strides[1], self.plane_layer_strides[2]],
+                [self.plane_strides[1], self.plane_strides[2]],
+                [
+                    self.plane_pixel_strides[0].min(255) as u8,
+                    self.plane_pixel_strides[1].min(255) as u8,
+                    self.plane_pixel_strides[2].min(255) as u8,
+                ],
+            );
+        } else if self.samples > 1 {
+            desc.set_sample_stride(self.sample_stride);
+        } else if bind_mip_count > 1 {
+            for m in 1..(bind_mip_count as usize).min(MAX_MIP_LEVELS) {
+                let abs_m = (base_mip as usize + m).min(MAX_MIP_LEVELS - 1);
+                let rel_off = self.mip_offsets[abs_m].saturating_sub(base_off);
+                desc.set_mip_offset(m as u32, rel_off);
+            }
         }
+        desc
     }
 }
 
@@ -791,34 +792,28 @@ impl BufferViewState {
         DescriptorImageBinding {
             ptr: unsafe { buf.bound_ptr.add(self.offset as usize) },
             size: bytes,
+            layer_stride: bytes,
             width: elem_count,
             height: 1,
             depth: 1,
             format: fmt_u32,
-            bpp,
-            base_mip: 0,
-            mip_count: 1,
+            mip0_stride: bytes.min(u32::MAX as u64) as u32,
             base_layer: 0,
             layer_count: 1,
+            base_mip: 0,
+            mip_count: 1,
             view_type: VIEW_TYPE_BUFFER,
-            swizzle: [0; 4],
-            aspect_mask: 0,
-            layer_stride: bytes,
-            mip_offsets: [0; MAX_MIP_LEVELS],
-            mip_strides: [bytes.min(u32::MAX as u64) as u32; MAX_MIP_LEVELS],
-            read_texel_fn: Some(resolve_texel_read_fn(fmt_u32)),
-            write_texel_fn: Some(resolve_texel_write_fn(fmt_u32)),
             samples: 1,
+            bpp: bpp.min(255) as u8,
             block_w: 1,
             block_h: 1,
             layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
             chroma_flags: 0,
-            sample_stride: 0,
-            plane_ptrs: [core::ptr::null_mut(); 2],
-            plane_sizes: [0; 2],
-            plane_layer_strides: [0; 2],
-            plane_strides: [0; 2],
-            plane_pixel_strides: [0; 4],
+            plane0_pixel_stride: 0,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, 0),
+            ..Default::default()
         }
     }
 }

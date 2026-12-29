@@ -183,7 +183,7 @@ pub(super) fn is_stencil_aspect(fmt: u32, aspect_mask: u32) -> bool {
 
 #[inline]
 pub(super) fn is_integer_image(img: &DescriptorImageBinding) -> bool {
-    is_integer_format(img.format) || is_stencil_aspect(img.format, img.aspect_mask)
+    is_integer_format(img.format) || is_stencil_aspect(img.format, img.aspect_mask as u32)
 }
 
 #[inline]
@@ -431,7 +431,7 @@ pub(super) fn clamp_dref_for_format(format: u32, ref_z: f32) -> f32 {
 }
 
 #[inline]
-pub(super) fn compare_f32(op: u32, reference: f32, texel: f32) -> f32 {
+pub(super) fn compare_f32(op: u8, reference: f32, texel: f32) -> f32 {
     let pass = match op {
         0 => false,              // NEVER
         1 => reference < texel,  // LESS
@@ -451,7 +451,7 @@ pub(super) fn compare_f32(op: u32, reference: f32, texel: f32) -> f32 {
 }
 
 #[inline]
-pub(super) fn wrap_texel_coord(i: i32, size: i32, mode: u32) -> Option<i32> {
+pub(super) fn wrap_texel_coord(i: i32, size: i32, mode: u8) -> Option<i32> {
     if size <= 0 {
         return None;
     }
@@ -659,38 +659,38 @@ pub(super) fn texel_byte_offset_sample(
         }
         (x as u64).saturating_mul(img.bpp as u64)
     } else {
-        let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32) as usize;
-        let mw = mip_dim(img.width, abs_mip as u32) as i32;
-        let mh = mip_dim(img.height, abs_mip as u32) as i32;
+        let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+        let mw = mip_dim(img.width, rel_mip) as i32;
+        let mh = mip_dim(img.height, rel_mip) as i32;
         let md = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
-            mip_dim(img.depth, abs_mip as u32) as i32
+            mip_dim(img.depth, rel_mip) as i32
         } else {
             1
         };
         if x < 0 || y < 0 || z < 0 || x >= mw || y >= mh || z >= md {
             return None;
         }
-        let stride = img.mip_strides[abs_mip] as u64;
+        let stride = img.mip_stride(rel_mip) as u64;
         let slice_off = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
             (z as u64).saturating_mul(mh as u64).saturating_mul(stride)
         } else {
-            let abs_layer = img.base_layer + layer;
+            let abs_layer = (img.base_layer as u32) + layer;
             let s_idx = if img.samples > 1 {
-                sample.min(img.samples - 1) as u64
+                sample.min((img.samples as u32) - 1) as u64
             } else {
                 0u64
             };
             (abs_layer as u64)
                 .saturating_mul(img.layer_stride)
-                .saturating_add(s_idx.saturating_mul(img.sample_stride))
+                .saturating_add(s_idx.saturating_mul(img.sample_stride()))
         };
         let pstride = if img.layout_kind == IMG_LAYOUT_LINEAR {
-            (img.plane_pixel_strides[0] as u64).max(img.bpp as u64)
+            (img.plane0_pixel_stride as u64).max(img.bpp as u64)
         } else {
             img.bpp as u64
         };
         slice_off
-            .saturating_add(img.mip_offsets[abs_mip])
+            .saturating_add(img.mip_offset(rel_mip))
             .saturating_add((y as u64).saturating_mul(stride))
             .saturating_add((x as u64).saturating_mul(pstride))
     };
@@ -1585,16 +1585,466 @@ pub fn resolve_texel_write_fn(fmt: u32) -> TexelWriteFn {
     }
 }
 
+/// Paired texel read/write accessors and byte width stored in static [`CODEC_TABLE`].
+/// Indexed by `DescriptorImageBinding::fmt_codec_id: u8` so descriptors contain zero raw
+/// function pointers (critical for `VK_EXT_descriptor_buffer` and `--features hardened`).
+#[derive(Copy, Clone)]
+pub struct TexelCodecEntry {
+    pub read_fn: TexelReadFn,
+    pub write_fn: TexelWriteFn,
+    pub bpp: u8,
+    pub can_write: bool,
+}
+
+const UNSUPPORTED_CODEC: TexelCodecEntry = TexelCodecEntry {
+    read_fn: read_texel_unsupported,
+    write_fn: write_texel_unsupported,
+    bpp: 0,
+    can_write: false,
+};
+
+pub const CODEC_ID_UNRESOLVED: u8 = 0;
+pub const CODEC_ID_UNSUPPORTED: u8 = 1;
+
+const fn build_codec_table() -> [TexelCodecEntry; 256] {
+    const fn rw(r: TexelReadFn, w: TexelWriteFn, bpp: u8) -> TexelCodecEntry {
+        TexelCodecEntry {
+            read_fn: r,
+            write_fn: w,
+            bpp,
+            can_write: true,
+        }
+    }
+    const fn ro(r: TexelReadFn, bpp: u8) -> TexelCodecEntry {
+        TexelCodecEntry {
+            read_fn: r,
+            write_fn: write_texel_unsupported,
+            bpp,
+            can_write: false,
+        }
+    }
+    let mut t = [UNSUPPORTED_CODEC; 256];
+    // 8-bit formats (2..=20)
+    t[2] = rw(
+        read_texel_fmt::<VK_FORMAT_R8_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R8_UNORM>,
+        1,
+    );
+    t[3] = rw(
+        read_texel_fmt::<VK_FORMAT_R8_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R8_SNORM>,
+        1,
+    );
+    t[4] = rw(
+        read_texel_fmt::<VK_FORMAT_R8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8_UINT>,
+        1,
+    );
+    t[5] = rw(
+        read_texel_fmt::<VK_FORMAT_R8_SINT>,
+        write_texel_fmt::<VK_FORMAT_R8_UINT>,
+        1,
+    );
+    t[6] = rw(
+        read_texel_fmt::<VK_FORMAT_R8_SRGB>,
+        write_texel_fmt::<VK_FORMAT_R8_SRGB>,
+        1,
+    );
+    t[7] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R8G8_UNORM>,
+        2,
+    );
+    t[8] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R8G8_SNORM>,
+        2,
+    );
+    t[9] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        2,
+    );
+    t[10] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8_SINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8_UINT>,
+        2,
+    );
+    t[11] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8_SRGB>,
+        write_texel_fmt::<VK_FORMAT_R8G8_SRGB>,
+        2,
+    );
+    t[12] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_UNORM>,
+        4,
+    );
+    t[13] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8B8A8_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_SNORM>,
+        4,
+    );
+    t[14] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8B8A8_SRGB>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_SRGB>,
+        4,
+    );
+    t[15] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>,
+        4,
+    );
+    t[16] = rw(
+        read_texel_fmt::<VK_FORMAT_R8G8B8A8_SINT>,
+        write_texel_fmt::<VK_FORMAT_R8G8B8A8_UINT>,
+        4,
+    );
+    t[17] = rw(
+        read_texel_fmt::<VK_FORMAT_B8G8R8A8_UNORM>,
+        write_texel_fmt::<VK_FORMAT_B8G8R8A8_UNORM>,
+        4,
+    );
+    t[18] = rw(
+        read_texel_fmt::<VK_FORMAT_B8G8R8A8_SNORM>,
+        write_texel_fmt::<VK_FORMAT_B8G8R8A8_SNORM>,
+        4,
+    );
+    t[19] = rw(
+        read_texel_fmt::<VK_FORMAT_B8G8R8A8_SRGB>,
+        write_texel_fmt::<VK_FORMAT_B8G8R8A8_SRGB>,
+        4,
+    );
+    t[20] = rw(
+        read_texel_fmt::<VK_FORMAT_A8_UNORM>,
+        write_texel_fmt::<VK_FORMAT_A8_UNORM>,
+        1,
+    );
+    // 16-bit packed formats (21..=30)
+    t[21] = rw(
+        read_texel_fmt::<VK_FORMAT_R4G4B4A4_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_R4G4B4A4_UNORM_PACK16>,
+        2,
+    );
+    t[22] = rw(
+        read_texel_fmt::<VK_FORMAT_B4G4R4A4_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_B4G4R4A4_UNORM_PACK16>,
+        2,
+    );
+    t[23] = rw(
+        read_texel_fmt::<VK_FORMAT_A4R4G4B4_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_A4R4G4B4_UNORM_PACK16>,
+        2,
+    );
+    t[24] = rw(
+        read_texel_fmt::<VK_FORMAT_A4B4G4R4_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_A4B4G4R4_UNORM_PACK16>,
+        2,
+    );
+    t[25] = rw(
+        read_texel_fmt::<VK_FORMAT_R5G6B5_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_R5G6B5_UNORM_PACK16>,
+        2,
+    );
+    t[26] = rw(
+        read_texel_fmt::<VK_FORMAT_B5G6R5_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_B5G6R5_UNORM_PACK16>,
+        2,
+    );
+    t[27] = rw(
+        read_texel_fmt::<VK_FORMAT_R5G5B5A1_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_R5G5B5A1_UNORM_PACK16>,
+        2,
+    );
+    t[28] = rw(
+        read_texel_fmt::<VK_FORMAT_B5G5R5A1_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_B5G5R5A1_UNORM_PACK16>,
+        2,
+    );
+    t[29] = rw(
+        read_texel_fmt::<VK_FORMAT_A1R5G5B5_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_A1R5G5B5_UNORM_PACK16>,
+        2,
+    );
+    t[30] = rw(
+        read_texel_fmt::<VK_FORMAT_A1B5G5R5_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_A1B5G5R5_UNORM_PACK16>,
+        2,
+    );
+    // 32-bit packed formats (31..=36)
+    t[31] = rw(
+        read_texel_fmt::<VK_FORMAT_A2B10G10R10_UNORM_PACK32>,
+        write_texel_fmt::<VK_FORMAT_A2B10G10R10_UNORM_PACK32>,
+        4,
+    );
+    t[32] = rw(
+        read_texel_fmt::<VK_FORMAT_A2B10G10R10_UINT_PACK32>,
+        write_texel_fmt::<VK_FORMAT_A2B10G10R10_UINT_PACK32>,
+        4,
+    );
+    t[33] = rw(
+        read_texel_fmt::<VK_FORMAT_A2R10G10B10_UNORM_PACK32>,
+        write_texel_fmt::<VK_FORMAT_A2R10G10B10_UNORM_PACK32>,
+        4,
+    );
+    t[34] = rw(
+        read_texel_fmt::<VK_FORMAT_A2R10G10B10_UINT_PACK32>,
+        write_texel_fmt::<VK_FORMAT_A2R10G10B10_UINT_PACK32>,
+        4,
+    );
+    t[35] = rw(
+        read_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
+        write_texel_fmt::<VK_FORMAT_B10G11R11_UFLOAT_PACK32>,
+        4,
+    );
+    t[36] = rw(
+        read_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
+        write_texel_fmt::<VK_FORMAT_E5B9G9R9_UFLOAT_PACK32>,
+        4,
+    );
+    // 16-bit per-channel formats (37..=53)
+    t[37] = rw(
+        read_texel_fmt::<VK_FORMAT_R16_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R16_UNORM>,
+        2,
+    );
+    t[38] = rw(
+        read_texel_fmt::<VK_FORMAT_R10X6_UNORM_PACK16>,
+        write_texel_fmt::<VK_FORMAT_R10X6_UNORM_PACK16>,
+        2,
+    );
+    t[39] = rw(
+        read_texel_fmt::<VK_FORMAT_R10X6G10X6_UNORM_2PACK16>,
+        write_texel_fmt::<VK_FORMAT_R10X6G10X6_UNORM_2PACK16>,
+        4,
+    );
+    t[40] = rw(
+        read_texel_fmt::<VK_FORMAT_R16_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R16_SNORM>,
+        2,
+    );
+    t[41] = rw(
+        read_texel_fmt::<VK_FORMAT_R16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16_UINT>,
+        2,
+    );
+    t[42] = rw(
+        read_texel_fmt::<VK_FORMAT_R16_SINT>,
+        write_texel_fmt::<VK_FORMAT_R16_UINT>,
+        2,
+    );
+    t[43] = rw(
+        read_texel_fmt::<VK_FORMAT_R16_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R16_SFLOAT>,
+        2,
+    );
+    t[44] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R16G16_UNORM>,
+        4,
+    );
+    t[45] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R16G16_SNORM>,
+        4,
+    );
+    t[46] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        4,
+    );
+    t[47] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16_SINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16_UINT>,
+        4,
+    );
+    t[48] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R16G16_SFLOAT>,
+        4,
+    );
+    t[49] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16B16A16_UNORM>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_UNORM>,
+        8,
+    );
+    t[50] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16B16A16_SNORM>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_SNORM>,
+        8,
+    );
+    t[51] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>,
+        8,
+    );
+    t[52] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16B16A16_SINT>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_UINT>,
+        8,
+    );
+    t[53] = rw(
+        read_texel_fmt::<VK_FORMAT_R16G16B16A16_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R16G16B16A16_SFLOAT>,
+        8,
+    );
+    // 32-bit per-channel formats (54..=59)
+    t[54] = rw(
+        read_texel_fmt::<VK_FORMAT_R32_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R32_UINT>,
+        4,
+    );
+    t[55] = rw(
+        read_texel_fmt::<VK_FORMAT_R32_UINT>,
+        write_texel_fmt::<VK_FORMAT_R32_UINT>,
+        4,
+    );
+    t[56] = rw(
+        read_texel_fmt::<VK_FORMAT_R32G32_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R32G32_UINT>,
+        8,
+    );
+    t[57] = rw(
+        read_texel_fmt::<VK_FORMAT_R32G32_UINT>,
+        write_texel_fmt::<VK_FORMAT_R32G32_UINT>,
+        8,
+    );
+    t[58] = rw(
+        read_texel_fmt::<VK_FORMAT_R32G32B32A32_SFLOAT>,
+        write_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>,
+        16,
+    );
+    t[59] = rw(
+        read_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>,
+        write_texel_fmt::<VK_FORMAT_R32G32B32A32_UINT>,
+        16,
+    );
+    // Depth / stencil read-only codecs (60..=68)
+    t[60] = ro(read_texel_fmt::<VK_FORMAT_D16_UNORM>, 2);
+    t[61] = ro(read_texel_fmt::<VK_FORMAT_D16_UNORM>, 4); // D16_UNORM_S8_UINT (depth aspect)
+    t[62] = ro(read_texel_fmt::<VK_FORMAT_D24_UNORM_S8_UINT>, 4);
+    t[63] = ro(read_texel_fmt::<VK_FORMAT_D32_SFLOAT>, 4);
+    t[64] = ro(read_texel_fmt::<VK_FORMAT_D32_SFLOAT>, 8); // D32_SFLOAT_S8_UINT (depth aspect)
+    t[65] = ro(read_texel_stencil_s8, 1);
+    t[66] = ro(read_texel_stencil_d16s8, 4);
+    t[67] = ro(read_texel_stencil_d24s8, 4);
+    t[68] = ro(read_texel_stencil_d32s8, 8);
+    t
+}
+
+/// Static 256-entry texel codec table indexed by `DescriptorImageBinding::fmt_codec_id`.
+pub static CODEC_TABLE: [TexelCodecEntry; 256] = build_codec_table();
+
+/// Resolve the compact `u8` [`CODEC_TABLE`] index for `(fmt, aspect_mask)`.
+/// Always returns a non-zero ID (`CODEC_ID_UNSUPPORTED = 1` for compressed/YCbCr/unknown formats).
+pub fn resolve_fmt_codec_id(fmt: u32, aspect_mask: u32) -> u8 {
+    if is_stencil_aspect(fmt, aspect_mask) {
+        return match fmt {
+            VK_FORMAT_S8_UINT => 65,
+            VK_FORMAT_D16_UNORM_S8_UINT => 66,
+            VK_FORMAT_D24_UNORM_S8_UINT => 67,
+            VK_FORMAT_D32_SFLOAT_S8_UINT => 68,
+            _ => 65,
+        };
+    }
+    match fmt {
+        VK_FORMAT_R8_UNORM => 2,
+        VK_FORMAT_R8_SNORM => 3,
+        VK_FORMAT_R8_UINT => 4,
+        VK_FORMAT_R8_SINT => 5,
+        VK_FORMAT_R8_SRGB => 6,
+        VK_FORMAT_R8G8_UNORM => 7,
+        VK_FORMAT_R8G8_SNORM => 8,
+        VK_FORMAT_R8G8_UINT => 9,
+        VK_FORMAT_R8G8_SINT => 10,
+        VK_FORMAT_R8G8_SRGB => 11,
+        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => 12,
+        VK_FORMAT_R8G8B8A8_SNORM | VK_FORMAT_A8B8G8R8_SNORM_PACK32 => 13,
+        VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => 14,
+        VK_FORMAT_R8G8B8A8_UINT | VK_FORMAT_A8B8G8R8_UINT_PACK32 => 15,
+        VK_FORMAT_R8G8B8A8_SINT | VK_FORMAT_A8B8G8R8_SINT_PACK32 => 16,
+        VK_FORMAT_B8G8R8A8_UNORM => 17,
+        VK_FORMAT_B8G8R8A8_SNORM => 18,
+        VK_FORMAT_B8G8R8A8_SRGB => 19,
+        VK_FORMAT_A8_UNORM => 20,
+        VK_FORMAT_R4G4B4A4_UNORM_PACK16 => 21,
+        VK_FORMAT_B4G4R4A4_UNORM_PACK16 => 22,
+        VK_FORMAT_A4R4G4B4_UNORM_PACK16 => 23,
+        VK_FORMAT_A4B4G4R4_UNORM_PACK16 => 24,
+        VK_FORMAT_R5G6B5_UNORM_PACK16 => 25,
+        VK_FORMAT_B5G6R5_UNORM_PACK16 => 26,
+        VK_FORMAT_R5G5B5A1_UNORM_PACK16 => 27,
+        VK_FORMAT_B5G5R5A1_UNORM_PACK16 => 28,
+        VK_FORMAT_A1R5G5B5_UNORM_PACK16 => 29,
+        VK_FORMAT_A1B5G5R5_UNORM_PACK16 => 30,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32 => 31,
+        VK_FORMAT_A2B10G10R10_UINT_PACK32 => 32,
+        VK_FORMAT_A2R10G10B10_UNORM_PACK32 => 33,
+        VK_FORMAT_A2R10G10B10_UINT_PACK32 => 34,
+        VK_FORMAT_B10G11R11_UFLOAT_PACK32 => 35,
+        VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => 36,
+        VK_FORMAT_R16_UNORM => 37,
+        VK_FORMAT_R10X6_UNORM_PACK16 => 38,
+        VK_FORMAT_R10X6G10X6_UNORM_2PACK16 => 39,
+        VK_FORMAT_R16_SNORM => 40,
+        VK_FORMAT_R16_UINT => 41,
+        VK_FORMAT_R16_SINT => 42,
+        VK_FORMAT_R16_SFLOAT => 43,
+        VK_FORMAT_R16G16_UNORM => 44,
+        VK_FORMAT_R16G16_SNORM => 45,
+        VK_FORMAT_R16G16_UINT => 46,
+        VK_FORMAT_R16G16_SINT => 47,
+        VK_FORMAT_R16G16_SFLOAT => 48,
+        VK_FORMAT_R16G16B16A16_UNORM => 49,
+        VK_FORMAT_R16G16B16A16_SNORM => 50,
+        VK_FORMAT_R16G16B16A16_UINT => 51,
+        VK_FORMAT_R16G16B16A16_SINT => 52,
+        VK_FORMAT_R16G16B16A16_SFLOAT => 53,
+        VK_FORMAT_R32_SFLOAT => 54,
+        VK_FORMAT_R32_UINT | VK_FORMAT_R32_SINT => 55,
+        VK_FORMAT_R32G32_SFLOAT => 56,
+        VK_FORMAT_R32G32_UINT | VK_FORMAT_R32G32_SINT => 57,
+        VK_FORMAT_R32G32B32A32_SFLOAT => 58,
+        VK_FORMAT_R32G32B32A32_UINT | VK_FORMAT_R32G32B32A32_SINT => 59,
+        VK_FORMAT_D16_UNORM => 60,
+        VK_FORMAT_D16_UNORM_S8_UINT => 61,
+        VK_FORMAT_D24_UNORM_S8_UINT | VK_FORMAT_X8_D24_UNORM_PACK32 => 62,
+        VK_FORMAT_D32_SFLOAT => 63,
+        VK_FORMAT_D32_SFLOAT_S8_UINT => 64,
+        VK_FORMAT_S8_UINT => 65,
+        _ => CODEC_ID_UNSUPPORTED,
+    }
+}
+
+/// Returns true if `img` has a writable storage-image texel codec.
+#[inline(always)]
+pub fn has_write_texel(img: &DescriptorImageBinding) -> bool {
+    let id = if img.fmt_codec_id != CODEC_ID_UNRESOLVED {
+        img.fmt_codec_id
+    } else {
+        resolve_fmt_codec_id(img.format, img.aspect_mask as u32)
+    };
+    CODEC_TABLE[id as usize].can_write
+}
+
 #[inline(always)]
 pub(super) fn get_texel_read_fn(img: &DescriptorImageBinding) -> TexelReadFn {
-    img.read_texel_fn
-        .unwrap_or_else(|| resolve_texel_read_fn_with_aspect(img.format, img.aspect_mask))
+    let id = img.fmt_codec_id;
+    if id != CODEC_ID_UNRESOLVED {
+        CODEC_TABLE[id as usize].read_fn
+    } else {
+        resolve_texel_read_fn_with_aspect(img.format, img.aspect_mask as u32)
+    }
 }
 
 #[inline(always)]
 pub(super) fn get_texel_write_fn(img: &DescriptorImageBinding) -> TexelWriteFn {
-    img.write_texel_fn
-        .unwrap_or_else(|| resolve_texel_write_fn(img.format))
+    let id = img.fmt_codec_id;
+    if id != CODEC_ID_UNRESOLVED {
+        CODEC_TABLE[id as usize].write_fn
+    } else {
+        resolve_texel_write_fn(img.format)
+    }
 }
 
 #[inline(always)]
@@ -1643,21 +2093,21 @@ pub(super) unsafe fn read_uncached_texel_cached(
     x: i32,
     y: i32,
 ) -> Option<[f32; 4]> {
-    if img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
+    if img.ptr.is_null() || img.plane0_pixel_stride > img.bpp {
         return None;
     }
-    let (w_shift, h_shift) = tex_tile_shifts_for_bpp(img.bpp)?;
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip);
-    let mh = mip_dim(img.height, abs_mip);
+    let (w_shift, h_shift) = tex_tile_shifts_for_bpp(img.bpp as u32)?;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip);
+    let mh = mip_dim(img.height, rel_mip);
     if x < 0 || y < 0 || (x as u32) >= mw || (y as u32) >= mh {
         return Some(robust_oob_texel(img, is_int));
     }
-    let abs_layer = img.base_layer.saturating_add(layer);
+    let abs_layer = (img.base_layer as u32).saturating_add(layer);
     let slice_off = (abs_layer as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]);
-    let stride = img.mip_strides[abs_mip as usize] as usize;
+        .saturating_add(img.mip_offset(rel_mip));
+    let stride = img.mip_stride(rel_mip) as usize;
     let bpp_usize = img.bpp as usize;
     let min_bytes = ((mh as usize).saturating_sub(1))
         .saturating_mul(stride)
@@ -1670,8 +2120,15 @@ pub(super) unsafe fn read_uncached_texel_cached(
     let slice_base = img.ptr.add(slice_off as usize) as *const u8;
     let tx = (x as u32) >> w_shift;
     let ty = (y as u32) >> h_shift;
-    let pin = SharedCachePool::try_global()?
-        .lookup_or_fill_tile(slice_base, mw, mh, stride, img.bpp, tx, ty)?;
+    let pin = SharedCachePool::try_global()?.lookup_or_fill_tile(
+        slice_base,
+        mw,
+        mh,
+        stride,
+        img.bpp as u32,
+        tx,
+        ty,
+    )?;
     let lx = (x as u32) & ((1u32 << w_shift) - 1);
     let ly = (y as u32) & ((1u32 << h_shift) - 1);
     let local_off = (((ly << w_shift) + lx) as usize) * bpp_usize;
@@ -1693,11 +2150,11 @@ pub(super) unsafe fn read_special_layout_texel(
     if img.ptr.is_null() {
         return [0.0, 0.0, 0.0, 1.0];
     }
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32) as usize;
-    let mw = mip_dim(img.width, abs_mip as u32) as i32;
-    let mh = mip_dim(img.height, abs_mip as u32) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
     let md = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
-        mip_dim(img.depth, abs_mip as u32) as i32
+        mip_dim(img.depth, rel_mip) as i32
     } else {
         1
     };
@@ -1710,12 +2167,12 @@ pub(super) unsafe fn read_special_layout_texel(
     let by = (y as u32) / bh;
     let lx = (x as u32) % bw;
     let ly = (y as u32) % bh;
-    let stride = img.mip_strides[abs_mip] as u64;
+    let stride = img.mip_stride(rel_mip) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
     let slice_off = if img.view_type == VK_IMAGE_VIEW_TYPE_3D {
         (z as u64).saturating_mul(blocks_y).saturating_mul(stride)
     } else {
-        ((img.base_layer + layer) as u64).saturating_mul(img.layer_stride)
+        ((img.base_layer as u32 + layer) as u64).saturating_mul(img.layer_stride)
     };
     let block_bytes = img.bpp as u64;
     let (req_bytes, dims_ok) = match img.layout_kind {
@@ -1736,7 +2193,7 @@ pub(super) unsafe fn read_special_layout_texel(
         _ => (block_bytes, true),
     };
     let off = slice_off
-        .saturating_add(img.mip_offsets[abs_mip])
+        .saturating_add(img.mip_offset(rel_mip))
         .saturating_add((by as u64).saturating_mul(stride))
         .saturating_add((bx as u64).saturating_mul(block_bytes));
     if !dims_ok || block_bytes < req_bytes || off.saturating_add(req_bytes) > img.size {
@@ -1861,7 +2318,7 @@ pub(super) fn fast_log2_f32(x: f32) -> f32 {
 
 /// Fast wrap for `REPEAT` (power-of-two bitmask fast path) and `CLAMP_TO_EDGE` (returns `i32` in `0..size`).
 #[inline(always)]
-pub(super) fn wrap_fast_2d(c: i32, size: i32, is_pow2: bool, mode: u32) -> i32 {
+pub(super) fn wrap_fast_2d(c: i32, size: i32, is_pow2: bool, mode: u8) -> i32 {
     if mode == VK_SAMPLER_ADDRESS_MODE_REPEAT {
         if is_pow2 {
             c & (size - 1)
@@ -1885,8 +2342,8 @@ pub(super) unsafe fn sample_rgba8_prepared<const BGRA: bool>(
     stride: usize,
     pow2_w: bool,
     pow2_h: bool,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
     u: f32,
     v: f32,
     linear: bool,
@@ -1981,8 +2438,8 @@ pub(super) unsafe fn sample_rgba8_srgb_prepared<const BGRA: bool>(
     stride: usize,
     pow2_w: bool,
     pow2_h: bool,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
     u: f32,
     v: f32,
     linear: bool,
@@ -2189,10 +2646,10 @@ mod tests {
                     samples: 1,
                     view_type: 1, // VK_IMAGE_VIEW_TYPE_2D
                     swizzle,
-                    read_texel_fn: Some(super::resolve_texel_read_fn(format)),
+                    fmt_codec_id: super::resolve_fmt_codec_id(format, 0),
                     ..Default::default()
                 };
-                img.mip_strides[0] = 4;
+                img.mip0_stride = 4;
                 let samp = DescriptorSamplerBinding {
                     min_filter: 0,
                     mag_filter: 0,

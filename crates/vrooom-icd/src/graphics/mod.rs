@@ -64,12 +64,11 @@ use vrooom_cmd::{
     CmdCopyBufferToImagePayload, CmdCopyImagePayload, CmdCopyImageToBufferPayload,
 };
 use vrooom_jit::{
-    astc, bc, etc2, f16_to_f32_bits, resolve_texel_read_fn, resolve_texel_read_fn_with_aspect,
-    resolve_texel_write_fn, ycbcr, CompiledFragmentShader, CompiledGeometryShader,
-    CompiledVertexShader, DescriptorImageBinding, DescriptorTable, FragmentWaveContext,
-    SharedCachePool, VertexWaveContext, FS_FLAG_SKIP_DEPTH, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
+    astc, bc, etc2, f16_to_f32_bits, resolve_fmt_codec_id, ycbcr, CompiledFragmentShader,
+    CompiledGeometryShader, CompiledVertexShader, DescriptorImageBinding, DescriptorTable,
+    FragmentWaveContext, SharedCachePool, VertexWaveContext, FS_FLAG_SKIP_DEPTH,
+    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
+    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
     MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{

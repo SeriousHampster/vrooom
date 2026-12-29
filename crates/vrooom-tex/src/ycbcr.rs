@@ -84,7 +84,7 @@ pub const fn ycbcr_chroma_div(fmt: u32) -> (u8, u8) {
 }
 
 #[inline]
-fn wrap_clamp_or_mode(coord: i32, size: i32, mode: u32) -> i32 {
+fn wrap_clamp_or_mode(coord: i32, size: i32, mode: u8) -> i32 {
     if size <= 1 {
         return 0;
     }
@@ -272,18 +272,18 @@ unsafe fn fetch_raw_luma(
     y: i32,
     mw: i32,
     mh: i32,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
 ) -> f32 {
     let wx = wrap_clamp_or_mode(x, mw, addr_u);
     let wy = wrap_clamp_or_mode(y, mh, addr_v);
-    let abs_layer = img.base_layer + layer;
+    let abs_layer = (img.base_layer as u32) + layer;
     if img.layout_kind == IMG_LAYOUT_YCBCR_PACKED422 {
         let bx = wx >> 1;
-        let stride = img.mip_strides[abs_mip] as u64;
+        let stride = img.mip_stride(abs_mip as u32) as u64;
         let off = (abs_layer as u64)
             .saturating_mul(img.layer_stride)
-            .saturating_add(img.mip_offsets[abs_mip])
+            .saturating_add(img.mip_offset(abs_mip as u32))
             .saturating_add((wy as u64).saturating_mul(stride))
             .saturating_add((bx as u64) * 4);
         if img.ptr.is_null() || off.checked_add(4).is_none_or(|e| e > img.size) {
@@ -305,8 +305,8 @@ unsafe fn fetch_raw_luma(
         };
         byte as f32 / 255.0
     } else if img.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
-        let pstride = if img.plane_pixel_strides[0] != 0 {
-            img.plane_pixel_strides[0] as usize
+        let pstride = if img.plane0_pixel_stride != 0 {
+            img.plane0_pixel_stride as usize
         } else {
             2
         };
@@ -314,7 +314,7 @@ unsafe fn fetch_raw_luma(
             img.ptr,
             img.size,
             img.layer_stride,
-            img.mip_strides[0],
+            img.mip0_stride,
             abs_layer,
             wx,
             wy,
@@ -322,8 +322,8 @@ unsafe fn fetch_raw_luma(
             0,
         )
     } else {
-        let pstride = if img.plane_pixel_strides[0] != 0 {
-            img.plane_pixel_strides[0] as usize
+        let pstride = if img.plane0_pixel_stride != 0 {
+            img.plane0_pixel_stride as usize
         } else {
             1
         };
@@ -331,7 +331,7 @@ unsafe fn fetch_raw_luma(
             img.ptr,
             img.size,
             img.layer_stride,
-            img.mip_strides[0],
+            img.mip0_stride,
             abs_layer,
             wx,
             wy,
@@ -351,17 +351,17 @@ unsafe fn fetch_raw_chroma(
     cy: i32,
     cw: i32,
     ch: i32,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
 ) -> (f32, f32) {
     let wx = wrap_clamp_or_mode(cx, cw, addr_u);
     let wy = wrap_clamp_or_mode(cy, ch, addr_v);
-    let abs_layer = img.base_layer + layer;
+    let abs_layer = (img.base_layer as u32) + layer;
     if img.layout_kind == IMG_LAYOUT_YCBCR_PACKED422 {
-        let stride = img.mip_strides[abs_mip] as u64;
+        let stride = img.mip_stride(abs_mip as u32) as u64;
         let off = (abs_layer as u64)
             .saturating_mul(img.layer_stride)
-            .saturating_add(img.mip_offsets[abs_mip])
+            .saturating_add(img.mip_offset(abs_mip as u32))
             .saturating_add((wy as u64).saturating_mul(stride))
             .saturating_add((wx as u64) * 4);
         if img.ptr.is_null() || off.checked_add(4).is_none_or(|e| e > img.size) {
@@ -376,16 +376,16 @@ unsafe fn fetch_raw_chroma(
     } else if img.format == VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 {
         let planes = (img.chroma_flags >> 2) & 0x3;
         if planes == 2 {
-            let pstride = if img.plane_pixel_strides[1] != 0 {
-                img.plane_pixel_strides[1] as usize
+            let pstride = if img.plane_pixel_stride(1) != 0 {
+                img.plane_pixel_stride(1) as usize
             } else {
                 4
             };
             let cb = read_plane_u16_hi10(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -393,10 +393,10 @@ unsafe fn fetch_raw_chroma(
                 0,
             );
             let cr = read_plane_u16_hi10(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -407,21 +407,21 @@ unsafe fn fetch_raw_chroma(
         } else {
             // 3-plane P010 descriptor (e.g. Android AHardwareBuffer_lockPlanes with
             // pixel_stride = [2, 4, 4] and distinct Cb / Cr base pointers).
-            let ps_cb = if img.plane_pixel_strides[1] != 0 {
-                img.plane_pixel_strides[1] as usize
+            let ps_cb = if img.plane_pixel_stride(1) != 0 {
+                img.plane_pixel_stride(1) as usize
             } else {
                 2
             };
-            let ps_cr = if img.plane_pixel_strides[2] != 0 {
-                img.plane_pixel_strides[2] as usize
+            let ps_cr = if img.plane_pixel_stride(2) != 0 {
+                img.plane_pixel_stride(2) as usize
             } else {
                 2
             };
             let cb = read_plane_u16_hi10(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -429,10 +429,10 @@ unsafe fn fetch_raw_chroma(
                 0,
             );
             let cr = read_plane_u16_hi10(
-                img.plane_ptrs[1],
-                img.plane_sizes[1],
-                img.plane_layer_strides[1],
-                img.plane_strides[1],
+                img.plane_ptr(1),
+                img.plane_size(1),
+                img.plane_layer_stride(1),
+                img.plane_stride(1),
                 abs_layer,
                 wx,
                 wy,
@@ -445,16 +445,16 @@ unsafe fn fetch_raw_chroma(
         let planes = (img.chroma_flags >> 2) & 0x3;
         if planes == 2 {
             // Plane 1 is B8R8 interleaved (byte 0 = Cb/B, byte 1 = Cr/R).
-            let pstride = if img.plane_pixel_strides[1] != 0 {
-                img.plane_pixel_strides[1] as usize
+            let pstride = if img.plane_pixel_stride(1) != 0 {
+                img.plane_pixel_stride(1) as usize
             } else {
                 2
             };
             let cb = read_plane_u8(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -462,10 +462,10 @@ unsafe fn fetch_raw_chroma(
                 0,
             );
             let cr = read_plane_u8(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -477,21 +477,21 @@ unsafe fn fetch_raw_chroma(
             // Plane 1 = Cb/B, Plane 2 = Cr/R. Honor plane_pixel_strides so Android
             // AHardwareBuffer_lockPlanes semi-planar NV12/NV21 (pixel_stride = [1, 2, 2])
             // steps by 2 bytes per chroma sample instead of alternating Cb/Cr.
-            let ps_cb = if img.plane_pixel_strides[1] != 0 {
-                img.plane_pixel_strides[1] as usize
+            let ps_cb = if img.plane_pixel_stride(1) != 0 {
+                img.plane_pixel_stride(1) as usize
             } else {
                 1
             };
-            let ps_cr = if img.plane_pixel_strides[2] != 0 {
-                img.plane_pixel_strides[2] as usize
+            let ps_cr = if img.plane_pixel_stride(2) != 0 {
+                img.plane_pixel_stride(2) as usize
             } else {
                 1
             };
             let cb = read_plane_u8(
-                img.plane_ptrs[0],
-                img.plane_sizes[0],
-                img.plane_layer_strides[0],
-                img.plane_strides[0],
+                img.plane_ptr(0),
+                img.plane_size(0),
+                img.plane_layer_stride(0),
+                img.plane_stride(0),
                 abs_layer,
                 wx,
                 wy,
@@ -499,10 +499,10 @@ unsafe fn fetch_raw_chroma(
                 0,
             );
             let cr = read_plane_u8(
-                img.plane_ptrs[1],
-                img.plane_sizes[1],
-                img.plane_layer_strides[1],
-                img.plane_strides[1],
+                img.plane_ptr(1),
+                img.plane_size(1),
+                img.plane_layer_stride(1),
+                img.plane_stride(1),
                 abs_layer,
                 wx,
                 wy,
@@ -659,7 +659,7 @@ pub unsafe fn sample_ycbcr_2d(
     linear: bool,
     fallback_single_plane: impl Fn(i32, i32) -> [f32; 4],
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min(15);
+    let abs_mip = (img.base_mip as u32 + mip).min(15);
     let mw = ((img.width >> abs_mip).max(1)) as i32;
     let mh = ((img.height >> abs_mip).max(1)) as i32;
     let fu = if samp.unnormalized != 0 {
@@ -895,15 +895,17 @@ mod tests {
         img_nv12.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
         img_nv12.layout_kind = IMG_LAYOUT_YCBCR_MULTIPLANE;
         img_nv12.chroma_flags = 1 | 2 | (3 << 2); // 4:2:0, 3 AHB lockPlanes
-        img_nv12.mip_strides[0] = 4;
+        img_nv12.mip0_stride = 4;
         img_nv12.layer_stride = 8;
-        img_nv12.plane_ptrs = [uv_interleaved.as_mut_ptr(), unsafe {
-            uv_interleaved.as_mut_ptr().add(1)
-        }];
-        img_nv12.plane_sizes = [4, 3];
-        img_nv12.plane_strides = [4, 4];
-        img_nv12.plane_layer_strides = [4, 4];
-        img_nv12.plane_pixel_strides = [1, 2, 2, 0];
+        img_nv12.set_ycbcr_planes(
+            [uv_interleaved.as_mut_ptr(), unsafe {
+                uv_interleaved.as_mut_ptr().add(1)
+            }],
+            [4, 3],
+            [4, 4],
+            [4, 4],
+            [1, 2, 2],
+        );
 
         let mut samp = DescriptorSamplerBinding::default();
         samp.unnormalized = 1;
@@ -964,21 +966,19 @@ mod tests {
             img_p010.format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
             img_p010.layout_kind = IMG_LAYOUT_YCBCR_MULTIPLANE;
             img_p010.chroma_flags = 1 | 2 | (planes << 2);
-            img_p010.mip_strides[0] = 8; // 4 * 2B
+            img_p010.mip0_stride = 8; // 4 * 2B
             img_p010.layer_stride = 16;
-            img_p010.plane_ptrs = if planes == 2 {
-                [uv_p010.as_mut_ptr(), core::ptr::null_mut()]
-            } else {
-                [uv_p010.as_mut_ptr(), unsafe { uv_p010.as_mut_ptr().add(2) }]
-            };
-            img_p010.plane_sizes = if planes == 2 { [8, 0] } else { [8, 6] };
-            img_p010.plane_strides = [8, 8];
-            img_p010.plane_layer_strides = [8, 8];
-            img_p010.plane_pixel_strides = if planes == 2 {
-                [2, 4, 0, 0]
-            } else {
-                [2, 4, 4, 0]
-            };
+            img_p010.set_ycbcr_planes(
+                if planes == 2 {
+                    [uv_p010.as_mut_ptr(), core::ptr::null_mut()]
+                } else {
+                    [uv_p010.as_mut_ptr(), unsafe { uv_p010.as_mut_ptr().add(2) }]
+                },
+                if planes == 2 { [8, 0] } else { [8, 6] },
+                [8, 8],
+                [8, 8],
+                if planes == 2 { [2, 4, 0] } else { [2, 4, 4] },
+            );
 
             // Raw identity check on chroma 1 (Y=940, Cb=256, Cr=768 in 10-bit).
             samp.ycbcr_model = VK_SAMPLER_YCBCR_MODEL_RGB_IDENTITY;
@@ -1037,10 +1037,12 @@ mod tests {
         img.format = VK_FORMAT_G8B8G8R8_422_UNORM;
         img.layout_kind = IMG_LAYOUT_YCBCR_PACKED422;
         img.chroma_flags = 1; // sub_x only
-        img.mip_offsets[0] = 0;
-        img.mip_offsets[1] = 128;
-        img.mip_strides[0] = 64;
-        img.mip_strides[1] = 64;
+        img.mip_count = 2;
+        img.block_w = 2;
+        img.block_h = 1;
+        img.bpp = 4;
+        img.mip0_stride = 64;
+        img.set_mip_offset(1, 128);
         img.layer_stride = 192;
 
         let mut samp = DescriptorSamplerBinding::default();

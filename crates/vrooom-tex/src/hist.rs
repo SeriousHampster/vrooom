@@ -700,13 +700,13 @@ mod enabled {
             && (img.swizzle[1] == 0 || img.swizzle[1] == 4)
             && (img.swizzle[2] == 0 || img.swizzle[2] == 5)
             && (img.swizzle[3] == 0 || img.swizzle[3] == 6));
-        let dim_code = (img.view_type as u8).min(15);
+        let dim_code = img.view_type.min(15);
         let uncached = (img.chroma_flags & crate::abi::IMG_CHROMA_UNCACHED_RO) != 0;
         let (k0, k1) = pack_img_op_key(
             op,
             path,
             img.format,
-            img.samples.max(1),
+            img.samples.max(1) as u32,
             dim_code,
             is_stencil,
             uncached,

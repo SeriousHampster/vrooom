@@ -180,7 +180,7 @@ fn bilinear_frac_x4<S: Simd>(simd: S, s: f32x4<S>, fl: f32x4<S>) -> f32x4<S> {
 fn wrap_mirror<S: Simd, V: SimdInt<S, Element = i32>>(
     c: V,
     size: i32,
-    mode: u32,
+    mode: u8,
     max_i: V,
 ) -> Option<V> {
     if mode == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT && size > 0 && (size & (size - 1)) == 0 {
@@ -199,7 +199,7 @@ fn wrap_mirror<S: Simd, V: SimdInt<S, Element = i32>>(
 
 #[cold]
 #[inline(never)]
-fn wrap_vec_slow<S: Simd>(simd: S, c: S::i32s, size: i32, mode: u32) -> S::i32s {
+fn wrap_vec_slow<S: Simd>(simd: S, c: S::i32s, size: i32, mode: u8) -> S::i32s {
     simd.vectorize(
         #[inline(always)]
         move || {
@@ -221,7 +221,7 @@ fn wrap_vec<S: Simd, const ADDR: u8, const POW2: bool>(
     simd: S,
     c: S::i32s,
     size: i32,
-    mode: u32,
+    mode: u8,
     zero_i: S::i32s,
     max_i: S::i32s,
 ) -> S::i32s {
@@ -252,7 +252,7 @@ fn resolve_border_axis<S: Simd>(
     simd: S,
     raw: S::i32s,
     size: i32,
-    mode: u32,
+    mode: u8,
     zero_i: S::i32s,
     max_i: S::i32s,
 ) -> (S::i32s, S::mask32s) {
@@ -676,8 +676,8 @@ unsafe fn sample_quad4_rgba8_unorm<
     mw: i32,
     mh: i32,
     stride: usize,
-    au: u32,
-    av: u32,
+    au: u8,
+    av: u8,
     border_u32: u32,
     uv: f32x4<S>,
     vv: f32x4<S>,
@@ -696,7 +696,7 @@ unsafe fn sample_quad4_rgba8_unorm<
         c: i32x4<S>,
         size: i32,
         pow2: bool,
-        mode: u32,
+        mode: u8,
         zero_i: i32x4<S>,
         max_i: i32x4<S>,
     ) -> i32x4<S> {
@@ -1011,8 +1011,8 @@ trait WaveTexelFormat<S: Simd> {
         _mw: i32,
         _mh: i32,
         _stride: usize,
-        _au: u32,
-        _av: u32,
+        _au: u8,
+        _av: u8,
         _border_u32: u32,
         _uv: f32x4<S>,
         _vv: f32x4<S>,
@@ -1113,8 +1113,8 @@ impl<S: Simd, const BGRA: bool> WaveTexelFormat<S> for FmtRgba8Unorm<BGRA> {
         mw: i32,
         mh: i32,
         stride: usize,
-        au: u32,
-        av: u32,
+        au: u8,
+        av: u8,
         border_u32: u32,
         uv: f32x4<S>,
         vv: f32x4<S>,
@@ -1642,8 +1642,8 @@ unsafe fn sample_level_vec<
     mw: i32,
     mh: i32,
     stride: usize,
-    au: u32,
-    av: u32,
+    au: u8,
+    av: u8,
     border_u32: u32,
     uv: S::f32s,
     vv: S::f32s,
@@ -1731,8 +1731,8 @@ unsafe fn run_single_level_wave<
     mw: i32,
     mh: i32,
     stride: usize,
-    au: u32,
-    av: u32,
+    au: u8,
+    av: u8,
     border_u32: u32,
     u_ptr: *const f32,
     v_ptr: *const f32,
@@ -2260,8 +2260,8 @@ unsafe fn resolve_nearest_mip_fast_simd<S: Simd>(
         return resolve_nearest_mip_fast(img, u_ptr, v_ptr, valid_qmask, max_mip_idx);
     }
     let w = S::f32s::LEN;
-    let base_w_v = S::f32s::splat(simd, mip_dim(img.width, img.base_mip) as f32);
-    let base_h_v = S::f32s::splat(simd, mip_dim(img.height, img.base_mip) as f32);
+    let base_w_v = S::f32s::splat(simd, mip_dim(img.width, img.base_mip as u32) as f32);
+    let base_h_v = S::f32s::splat(simd, mip_dim(img.height, img.base_mip as u32) as f32);
     let one_f = S::f32s::splat(simd, 1.0);
     let one_u = S::u32s::splat(simd, 1);
     let c126_u = S::u32s::splat(simd, 126);
@@ -2390,7 +2390,7 @@ unsafe fn sample_mip_wave_impl<
 
     // Zero-copy fast path for standard nearest-mipmap filtering (GL_LINEAR_MIPMAP_NEAREST /
     // GL_NEAREST_MIPMAP_NEAREST): skips allocating/zeroing/copying the 208-byte `WaveLodPlan`.
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     if !MIP_LINEAR
         && mag_lin == min_lin
         && (r.flags & (SAMPLE_FLAG_EXPLICIT_LOD | SAMPLE_FLAG_BIAS)) == 0
@@ -2792,7 +2792,7 @@ unsafe fn sample_cube_wave_impl<S: Simd, F: WaveTexelFormat<S>, const MIP_LINEAR
     let samp = &*r.samp;
     let n_lanes = (r.lane_count as usize).min(64);
     let qmask = r.active_quad_mask;
-    let max_layer = img.layer_count.max(1) - 1;
+    let max_layer = (img.layer_count as u32).max(1) - 1;
     let mut cu = [0.0f32; 64];
     let mut cv = [0.0f32; 64];
     let Some(common_face) = project_cube_wave_uniform_face(
@@ -2951,8 +2951,8 @@ unsafe fn sample_wave_cached_rgba8_inner<
     mw: i32,
     mh: i32,
     stride: usize,
-    au: u32,
-    av: u32,
+    au: u8,
+    av: u8,
     n_lanes: usize,
     qmask: u16,
 ) {
@@ -3249,13 +3249,13 @@ unsafe fn sample_wave_cached_rgba8_impl<
     }
     let img = &*r.img;
     let samp = &*r.samp;
-    let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let stride = img.mip_strides[abs_mip as usize] as usize;
+    let rel_mip = (img.base_mip as u32).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let stride = img.mip_stride(rel_mip) as usize;
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        .saturating_add(img.mip_offset(rel_mip)) as usize;
     let min_bytes = ((mh as usize).saturating_sub(1))
         .saturating_mul(stride)
         .saturating_add((mw as usize).saturating_mul(4));
@@ -3307,7 +3307,7 @@ fn wrap_quad4<S: Simd>(
     c: i32x4<S>,
     size: i32,
     pow2: bool,
-    mode: u32,
+    mode: u8,
     zero_i: i32x4<S>,
     max_i: i32x4<S>,
 ) -> [i32; 4] {
@@ -3374,8 +3374,8 @@ unsafe fn sample_quad_rgba8_soa_impl<
     mw: i32,
     mh: i32,
     stride: usize,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
     u: &[f32; 4],
     v: &[f32; 4],
 ) -> [[f32; 4]; 4] {
@@ -3492,13 +3492,13 @@ unsafe fn sample_2d_single_mip_fast_quad_impl<
         return;
     };
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, _flags);
-    let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let stride = img.mip_strides[abs_mip as usize] as usize;
+    let rel_mip = (img.base_mip as u32).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let stride = img.mip_stride(rel_mip) as usize;
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        .saturating_add(img.mip_offset(rel_mip)) as usize;
     let min_bytes = (mh.saturating_sub(1) as u64)
         .saturating_mul(stride as u64)
         .saturating_add((mw as u64).saturating_mul(4));
@@ -3540,8 +3540,8 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
     mw: i32,
     mh: i32,
     stride: usize,
-    addr_u: u32,
-    addr_v: u32,
+    addr_u: u8,
+    addr_v: u8,
     u: &[f32; 4],
     v: &[f32; 4],
 ) -> [[f32; 4]; 4] {
@@ -3556,8 +3556,8 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
                     mw: i32,
                     mh: i32,
                     stride: usize,
-                    addr_u: u32,
-                    addr_v: u32,
+                    addr_u: u8,
+                    addr_v: u8,
                     u: &[f32; 4],
                     v: &[f32; 4],
                 ) -> [[f32; 4]; 4] {
@@ -4111,7 +4111,7 @@ mod mirror_tests {
     use super::*;
 
     #[inline(always)]
-    fn check_coords<S: Simd, const QUAD: bool>(simd: S, mode: u32, size: i32, coords: &[i32]) {
+    fn check_coords<S: Simd, const QUAD: bool>(simd: S, mode: u8, size: i32, coords: &[i32]) {
         let width = if QUAD { 4 } else { S::i32s::LEN };
         let pow2 = size > 0 && (size & (size - 1)) == 0;
         for chunk in coords.chunks(width) {

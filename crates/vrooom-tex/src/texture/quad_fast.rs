@@ -45,13 +45,13 @@ pub(super) unsafe fn sample_quad_rgba8_level_soa<const BGRA: bool, const SRGB: b
     {
         return sample_quad_rgba8_cached_soa::<BGRA, SRGB>(img, samp, mip, layer, u, v, linear);
     }
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let stride = img.mip_strides[abs_mip as usize] as usize;
-    let base_off = ((img.base_layer + layer) as u64)
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let stride = img.mip_stride(rel_mip) as usize;
+    let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        .saturating_add(img.mip_offset(rel_mip)) as usize;
     let min_bytes = (mh.saturating_sub(1) as u64)
         .saturating_mul(stride as u64)
         .saturating_add((mw as u64).saturating_mul(4));
@@ -118,7 +118,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
     let v = &*(v4 as *const [f32; 4]);
     let is_explicit = (flags & SAMPLE_FLAG_EXPLICIT_LOD) != 0;
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     let max_mip_f = max_mip_idx as f32;
     let samp_min_lod = samp.min_lod;
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
@@ -189,8 +189,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_mip_rgba8_fast<const BGRA: bool, const
         return;
     }
 
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
     let use_aniso = samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0;
 
     let (base_lambda, ax_u, ax_v, aniso_n) = if use_aniso {
@@ -454,13 +454,13 @@ pub(super) unsafe fn sample_quad_rgba8_cached_soa<const BGRA: bool, const SRGB: 
     v: &[f32; 4],
     linear: bool,
 ) -> [[f32; 4]; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let stride = img.mip_strides[abs_mip as usize] as usize;
-    let base_off = ((img.base_layer + layer) as u64)
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let stride = img.mip_stride(rel_mip) as usize;
+    let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        .saturating_add(img.mip_offset(rel_mip)) as usize;
     let min_bytes = ((mh as usize).saturating_sub(1))
         .saturating_mul(stride)
         .saturating_add((mw as usize).saturating_mul(4));
@@ -708,13 +708,13 @@ pub(super) unsafe extern "C" fn vrooom_sample_wave_cached_rgba8<
     }
     let img = &*r.img;
     let samp = &*r.samp;
-    let abs_mip = img.base_mip.min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    let stride = img.mip_strides[abs_mip as usize] as usize;
+    let rel_mip = (img.base_mip as u32).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    let stride = img.mip_stride(rel_mip) as usize;
     let base_off = (img.base_layer as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]) as usize;
+        .saturating_add(img.mip_offset(rel_mip)) as usize;
     let min_bytes = ((mh as usize).saturating_sub(1))
         .saturating_mul(stride)
         .saturating_add((mw as usize).saturating_mul(4));
@@ -1098,16 +1098,16 @@ pub(super) unsafe fn wave_level_info(
     mip: u32,
     layer: u32,
 ) -> Option<(*const u8, i32, i32, usize)> {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
-    if mw <= 0 || mh <= 0 || img.ptr.is_null() || u32::from(img.plane_pixel_strides[0]) > img.bpp {
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
+    if mw <= 0 || mh <= 0 || img.ptr.is_null() || img.plane0_pixel_stride > img.bpp {
         return None;
     }
-    let stride = img.mip_strides[abs_mip as usize] as usize;
-    let base_off = ((img.base_layer + layer) as u64)
+    let stride = img.mip_stride(rel_mip) as usize;
+    let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]);
+        .saturating_add(img.mip_offset(rel_mip));
     let bpp = img.bpp.max(1) as u64;
     let plane_end = base_off
         .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
@@ -1137,8 +1137,8 @@ pub(super) unsafe fn resolve_nearest_mip_fast(
     if max_mip_idx == 0 {
         return NearestMipFast::Uniform(0);
     }
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
     let mut m0_arr = [0u8; 16];
     let mut uniform = true;
     let mut u_m0 = 0u32;
@@ -1218,7 +1218,7 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
     if valid_qmask == 0 {
         return Ok(None);
     }
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     if max_mip_idx == 0 && mag_lin == min_lin {
         return Ok(Some(WaveLodPlan {
             m0: [0; 16],
@@ -1323,8 +1323,8 @@ pub(super) unsafe fn resolve_wave_lod_for_req(
         return Ok(if first { None } else { Some(plan) });
     }
 
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
     let const_bias = clamp_lod_bias(
         samp.mip_lod_bias,
         if is_uniform_off { lod_offset } else { 0.0 },
@@ -1479,17 +1479,17 @@ pub(super) unsafe fn sample_level_rgba8_fast<const BGRA: bool, const SRGB: bool>
     v: f32,
     linear: bool,
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
     if mw <= 0 || mh <= 0 || img.ptr.is_null() {
         return [0.0; 4];
     }
-    let stride = img.mip_strides[abs_mip as usize] as usize;
-    let abs_layer = (img.base_layer + layer) as u64;
+    let stride = img.mip_stride(rel_mip) as usize;
+    let abs_layer = (img.base_layer as u32 + layer) as u64;
     let base_off = abs_layer
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]);
+        .saturating_add(img.mip_offset(rel_mip));
     let plane_end = base_off
         .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
         .saturating_add((mw as u64).saturating_mul(4));
@@ -1546,17 +1546,17 @@ pub(super) unsafe fn sample_mip_rgba8_aniso_loop<const BGRA: bool, const SRGB: b
     aniso_n: u32,
     linear: bool,
 ) -> [f32; 4] {
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32);
-    let mw = mip_dim(img.width, abs_mip) as i32;
-    let mh = mip_dim(img.height, abs_mip) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
     if mw <= 0 || mh <= 0 || img.ptr.is_null() {
         return [0.0; 4];
     }
-    let stride = img.mip_strides[abs_mip as usize] as usize;
-    let abs_layer = (img.base_layer + layer) as u64;
+    let stride = img.mip_stride(rel_mip) as usize;
+    let abs_layer = (img.base_layer as u32 + layer) as u64;
     let base_off = abs_layer
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip as usize]);
+        .saturating_add(img.mip_offset(rel_mip));
     let plane_end = base_off
         .saturating_add(((mh - 1) as u64).saturating_mul(stride as u64))
         .saturating_add((mw as u64).saturating_mul(4));
@@ -1729,11 +1729,11 @@ pub unsafe extern "C" fn vrooom_sample_wave_rgba8_aniso<const BGRA: bool, const 
     crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveAniso);
     let has_bias = (flags & SAMPLE_FLAG_BIAS) != 0;
     let uniform_lod = (flags & SAMPLE_FLAG_UNIFORM_LOD_OFFSET) != 0;
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
     let inv_w = 1.0 / base_w.max(1.0);
     let inv_h = 1.0 / base_h.max(1.0);
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     let max_mip_f = max_mip_idx as f32;
     let samp_min_lod = samp.min_lod;
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
@@ -1948,12 +1948,12 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     last: &mut LastCompressedBlock<u32>,
 ) -> [[f32; 4]; 4] {
     const INV255: f32 = 1.0 / 255.0;
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32) as usize;
-    let mw = mip_dim(img.width, abs_mip as u32) as i32;
-    let mh = mip_dim(img.height, abs_mip as u32) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
     let bw = (img.block_w as u32).max(1);
     let bh = (img.block_h as u32).max(1);
-    let stride = img.mip_strides[abs_mip] as usize;
+    let stride = img.mip_stride(rel_mip) as usize;
     let block_bytes = img.bpp as usize;
     let fmt = img.format;
     let (req_bytes, dims_ok) = match CODEC {
@@ -1974,9 +1974,9 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     };
     let blocks_x = (mw as u32).div_ceil(bw) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
-    let base_off = ((img.base_layer + layer) as u64)
+    let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip]);
+        .saturating_add(img.mip_offset(rel_mip));
     let plane_end = if blocks_x > 0 && blocks_y > 0 {
         base_off
             .saturating_add((blocks_y - 1).saturating_mul(stride as u64))
@@ -1995,7 +1995,7 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     let addr_v = samp.address_v;
     let mw_f = mw as f32;
     let mh_f = mh as f32;
-    let abs_mip_u32 = abs_mip as u32;
+    let abs_mip_u32 = rel_mip;
 
     let mut fetch_px = |x: i32, y: i32| -> u32 {
         let xu = x as u32;
@@ -2164,9 +2164,9 @@ unsafe fn sample_wave_compressed_impl(
         }
     }
     crate::hist::record_wave_sample(req, crate::hist::SamplePath::WaveCompressed);
-    let base_w = mip_dim(img.width, img.base_mip) as f32;
-    let base_h = mip_dim(img.height, img.base_mip) as f32;
-    let max_mip_idx = img.mip_count.max(1) - 1;
+    let base_w = mip_dim(img.width, img.base_mip as u32) as f32;
+    let base_h = mip_dim(img.height, img.base_mip as u32) as f32;
+    let max_mip_idx = (img.mip_count as u32).max(1) - 1;
     let max_mip_f = max_mip_idx as f32;
     let samp_min_lod = samp.min_lod;
     let samp_max_lod = samp.max_lod.max(samp_min_lod);
@@ -2298,18 +2298,18 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
             c as f32 * INV65536
         }
     }
-    let abs_mip = (img.base_mip + mip).min((MAX_MIP_LEVELS - 1) as u32) as usize;
-    let mw = mip_dim(img.width, abs_mip as u32) as i32;
-    let mh = mip_dim(img.height, abs_mip as u32) as i32;
+    let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
+    let mw = mip_dim(img.width, rel_mip) as i32;
+    let mh = mip_dim(img.height, rel_mip) as i32;
     let bw = (img.block_w as u32).max(1);
     let bh = (img.block_h as u32).max(1);
-    let stride = img.mip_strides[abs_mip] as usize;
+    let stride = img.mip_stride(rel_mip) as usize;
     let block_bytes = img.bpp as usize;
     let blocks_x = (mw as u32).div_ceil(bw) as u64;
     let blocks_y = (mh as u32).div_ceil(bh) as u64;
-    let base_off = ((img.base_layer + layer) as u64)
+    let base_off = ((img.base_layer as u32 + layer) as u64)
         .saturating_mul(img.layer_stride)
-        .saturating_add(img.mip_offsets[abs_mip]);
+        .saturating_add(img.mip_offset(rel_mip));
     let plane_end = if blocks_x > 0 && blocks_y > 0 {
         base_off
             .saturating_add((blocks_y - 1).saturating_mul(stride as u64))
@@ -2332,7 +2332,7 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
     let addr_v = samp.address_v;
     let mw_f = mw as f32;
     let mh_f = mh as f32;
-    let abs_mip_u32 = abs_mip as u32;
+    let abs_mip_u32 = rel_mip;
 
     let mut fetch_px = |x: i32, y: i32| -> [u16; 4] {
         let xu = x as u32;

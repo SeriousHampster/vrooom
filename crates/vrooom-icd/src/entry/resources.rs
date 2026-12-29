@@ -197,9 +197,8 @@ pub(crate) fn scrub_freed_memory_range(
                     c.size = 0;
                 }
                 for p in 0..2 {
-                    if in_mem(c.plane_ptrs[p]) {
-                        c.plane_ptrs[p] = core::ptr::null_mut();
-                        c.plane_sizes[p] = 0;
+                    if in_mem(c.plane_ptr(p)) {
+                        c.scrub_ycbcr_plane(p);
                     }
                 }
             }
@@ -246,9 +245,8 @@ pub(crate) fn scrub_freed_memory_range(
                     mutated = true;
                 }
                 for p in 0..2 {
-                    if in_mem(im.plane_ptrs[p]) {
-                        im.plane_ptrs[p] = core::ptr::null_mut();
-                        im.plane_sizes[p] = 0;
+                    if in_mem(im.plane_ptr(p)) {
+                        im.scrub_ycbcr_plane(p);
                         mutated = true;
                     }
                 }
@@ -256,7 +254,7 @@ pub(crate) fn scrub_freed_memory_range(
             let ext_hits = ds.ext.as_ref().is_some_and(|e| {
                 e.buffers.iter().any(|b| in_mem(b.ptr))
                     || e.images.iter().any(|im| {
-                        in_mem(im.ptr) || in_mem(im.plane_ptrs[0]) || in_mem(im.plane_ptrs[1])
+                        in_mem(im.ptr) || in_mem(im.plane_ptr(0)) || in_mem(im.plane_ptr(1))
                     })
             });
             if ext_hits {
@@ -274,9 +272,8 @@ pub(crate) fn scrub_freed_memory_range(
                             im.size = 0;
                         }
                         for p in 0..2 {
-                            if in_mem(im.plane_ptrs[p]) {
-                                im.plane_ptrs[p] = core::ptr::null_mut();
-                                im.plane_sizes[p] = 0;
+                            if in_mem(im.plane_ptr(p)) {
+                                im.scrub_ycbcr_plane(p);
                             }
                         }
                     }

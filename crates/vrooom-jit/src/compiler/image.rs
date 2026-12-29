@@ -1824,31 +1824,31 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, format) as i32,
         );
-        let bpp_i32 = self.fb.ins().load(
+        let bpp_i32 = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, bpp) as i32,
         );
-        let base_mip_raw = self.fb.ins().load(
+        let base_mip_raw = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, base_mip) as i32,
         );
-        let base_layer = self.fb.ins().load(
+        let base_layer = self.fb.ins().uload16(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, base_layer) as i32,
         );
-        let view_type = self.fb.ins().load(
+        let view_type = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, view_type) as i32,
         );
-        let aspect_mask_i32 = self.fb.ins().load(
+        let aspect_mask_i32 = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
@@ -1860,7 +1860,7 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, layer_stride) as i32,
         );
-        let samples_raw = self.fb.ins().load(
+        let samples_raw = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
@@ -1868,12 +1868,18 @@ impl<'a> WaveLowerer<'a> {
         );
         let one_i32 = self.fb.ins().iconst(types::I32, 1);
         let samples_i32 = self.fb.ins().umax(samples_raw, one_i32);
-        let sample_stride_u64 = self.fb.ins().load(
+        let raw_aux_q0 = self.fb.ins().load(
             types::I64,
             ro,
             img_ptr,
-            offset_of!(DescriptorImageBinding, sample_stride) as i32,
+            offset_of!(DescriptorImageBinding, aux) as i32,
         );
+        let is_msaa = self
+            .fb
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, samples_raw, 1);
+        let zero_u64 = self.fb.ins().iconst(types::I64, 0);
+        let sample_stride_u64 = self.fb.ins().select(is_msaa, raw_aux_q0, zero_u64);
         let layout_kind = self.fb.ins().load(
             types::I8,
             ro,
@@ -1886,35 +1892,23 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
-        let pixel_stride_u8 = self.fb.ins().load(
-            types::I8,
+        let pixel_stride_i32 = self.fb.ins().uload8(
+            types::I32,
             ro,
             img_ptr,
-            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+            offset_of!(DescriptorImageBinding, plane0_pixel_stride) as i32,
         );
-        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
 
-        let c15 = self.fb.ins().iconst(types::I32, 15);
-        let base_mip = self.fb.ins().umin(base_mip_raw, c15);
-        let mw_i32 = self.emit_mip_dim_i32(width, base_mip);
-        let mh_i32 = self.emit_mip_dim_i32(height, base_mip);
-
-        let bm_u64 = self.fb.ins().uextend(types::I64, base_mip);
-        let mip_off_byte = self.fb.ins().ishl_imm_u(bm_u64, 3);
-        let mip_off_ptr = self.fb.ins().iadd(img_ptr, mip_off_byte);
-        let mip_off_u64 = self.fb.ins().load(
-            types::I64,
-            ro,
-            mip_off_ptr,
-            offset_of!(DescriptorImageBinding, mip_offsets) as i32,
-        );
-        let mip_stride_byte = self.fb.ins().ishl_imm_u(bm_u64, 2);
-        let mip_stride_ptr = self.fb.ins().iadd(img_ptr, mip_stride_byte);
+        // ImageState::to_descriptor_binding folds base_mip into ptr/width/height/mip0_stride;
+        // bail to the general runtime if a non-zero base_mip descriptor is ever encountered.
+        let base_mip_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, base_mip_raw, 0);
+        let mw_i32 = width;
+        let mh_i32 = height;
         let stride_u32 = self.fb.ins().load(
             types::I32,
             ro,
-            mip_stride_ptr,
-            offset_of!(DescriptorImageBinding, mip_strides) as i32,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, mip0_stride) as i32,
         );
         let stride_u64 = self.fb.ins().uextend(types::I64, stride_u32);
 
@@ -1922,12 +1916,8 @@ impl<'a> WaveLowerer<'a> {
         let layer_off = self.fb.ins().imul(bl_u64, layer_stride);
         let layer_hi = self.fb.ins().umulhi(bl_u64, layer_stride);
         let mut no_ovf = self.fb.ins().icmp_imm_u(IntCC::Equal, layer_hi, 0);
-        let base_off = self.fb.ins().iadd(layer_off, mip_off_u64);
-        let base_no_ovf =
-            self.fb
-                .ins()
-                .icmp(IntCC::UnsignedGreaterThanOrEqual, base_off, layer_off);
-        no_ovf = self.fb.ins().band(no_ovf, base_no_ovf);
+        no_ovf = self.fb.ins().band(no_ovf, base_mip_ok);
+        let base_off = layer_off;
         let base_ptr = self.fb.ins().iadd(ptr, base_off);
 
         // Plane capacity check: base_off + (samples - 1) * sample_stride + (mh - 1) * stride + mw * bpp <= size.
@@ -2068,19 +2058,19 @@ impl<'a> WaveLowerer<'a> {
         let hdr = self.emit_img_linear_2d_header(img_set, img_binding, true, false, false);
         let (samp_ptr, samp_valid) = self.emit_static_samp_ptr(samp_set, samp_binding);
         let au = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, address_u) as i32,
         );
         let av = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, address_v) as i32,
         );
         let unnorm = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, unnormalized) as i32,
@@ -3223,25 +3213,25 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, format) as i32,
         );
-        let bpp_i32 = self.fb.ins().load(
+        let bpp_i32 = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, bpp) as i32,
         );
-        let base_mip = self.fb.ins().load(
+        let base_mip = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, base_mip) as i32,
         );
-        let mip_count_raw = self.fb.ins().load(
+        let mip_count_raw = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
             offset_of!(DescriptorImageBinding, mip_count) as i32,
         );
-        let base_layer = self.fb.ins().load(
+        let base_layer = self.fb.ins().uload16(
             types::I32,
             ro,
             img_ptr,
@@ -3253,7 +3243,14 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, layer_stride) as i32,
         );
-        let view_type = self.fb.ins().load(
+        let mip0_stride_u32 = self.fb.ins().load(
+            types::I32,
+            ro,
+            img_ptr,
+            offset_of!(DescriptorImageBinding, mip0_stride) as i32,
+        );
+        let mip0_stride_u64 = self.fb.ins().uextend(types::I64, mip0_stride_u32);
+        let view_type = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
@@ -3277,14 +3274,13 @@ impl<'a> WaveLowerer<'a> {
             img_ptr,
             offset_of!(DescriptorImageBinding, chroma_flags) as i32,
         );
-        let pixel_stride_u8 = self.fb.ins().load(
-            types::I8,
+        let pixel_stride_i32 = self.fb.ins().uload8(
+            types::I32,
             ro,
             img_ptr,
-            offset_of!(DescriptorImageBinding, plane_pixel_strides) as i32,
+            offset_of!(DescriptorImageBinding, plane0_pixel_stride) as i32,
         );
-        let pixel_stride_i32 = self.fb.ins().uextend(types::I32, pixel_stride_u8);
-        let samples_i32 = self.fb.ins().load(
+        let samples_i32 = self.fb.ins().uload8(
             types::I32,
             ro,
             img_ptr,
@@ -3292,7 +3288,7 @@ impl<'a> WaveLowerer<'a> {
         );
 
         let min_f = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, min_filter) as i32,
@@ -3304,31 +3300,31 @@ impl<'a> WaveLowerer<'a> {
             offset_of!(DescriptorSamplerBinding, ycbcr_enable) as i32,
         );
         let mag_f = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, mag_filter) as i32,
         );
         let mip_m = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, mipmap_mode) as i32,
         );
         let au = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, address_u) as i32,
         );
         let av = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, address_v) as i32,
         );
         let unnorm = self.fb.ins().load(
-            types::I32,
+            types::I8,
             ro,
             samp_ptr,
             offset_of!(DescriptorSamplerBinding, unnormalized) as i32,
@@ -3404,6 +3400,8 @@ impl<'a> WaveLowerer<'a> {
             .ins()
             .icmp_imm_u(IntCC::SignedGreaterThan, height, 0);
         ok = self.fb.ins().band(ok, c_h);
+        let c_bm = self.fb.ins().icmp_imm_u(IntCC::Equal, base_mip, 0);
+        ok = self.fb.ins().band(ok, c_bm);
 
         let fast_blk = self.fb.create_block();
         let slow_blk = self.fb.create_block();
@@ -3495,32 +3493,36 @@ impl<'a> WaveLowerer<'a> {
 
             self.fb.switch_to_block(uni_blk);
             self.maybe_seal(uni_blk);
-            let am0_64 = self.fb.ins().uextend(types::I64, am0);
             let mw0 = self.emit_mip_dim_i32(width, am0);
             let mh0 = self.emit_mip_dim_i32(height, am0);
-            let mo_sh0 = self.fb.ins().ishl_imm_u(am0_64, 3);
+            let zero_u64 = self.fb.ins().iconst(types::I64, 0);
+            let is_m0_0 = self.fb.ins().icmp_imm_u(IntCC::Equal, am0, 0);
+            let am0_safe = self.fb.ins().umax(am0, one_i);
+            let am0_idx = self.fb.ins().iadd_imm_u(am0_safe, -1);
+            let am0_idx64 = self.fb.ins().uextend(types::I64, am0_idx);
+            let mo_sh0 = self.fb.ins().ishl_imm_u(am0_idx64, 2);
             let mo_ptr0 = self.fb.ins().iadd(img_ptr, mo_sh0);
-            let mip_off0 = self.fb.ins().load(
-                types::I64,
-                ro,
-                mo_ptr0,
-                offset_of!(DescriptorImageBinding, mip_offsets) as i32,
-            );
-            let ms_sh0 = self.fb.ins().ishl_imm_u(am0_64, 2);
-            let ms_ptr0 = self.fb.ins().iadd(img_ptr, ms_sh0);
-            let stride0_u32 = self.fb.ins().load(
+            let mip_off0_div64 = self.fb.ins().load(
                 types::I32,
                 ro,
-                ms_ptr0,
-                offset_of!(DescriptorImageBinding, mip_strides) as i32,
+                mo_ptr0,
+                offset_of!(DescriptorImageBinding, aux) as i32,
             );
-            let stride0 = self.fb.ins().uextend(types::I64, stride0_u32);
+            let mip_off0_u64 = self.fb.ins().uextend(types::I64, mip_off0_div64);
+            let mip_off0_nz = self.fb.ins().ishl_imm_u(mip_off0_u64, 6);
+            let mip_off0 = self.fb.ins().select(is_m0_0, zero_u64, mip_off0_nz);
+            let mw0_64 = self.fb.ins().uextend(types::I64, mw0);
+            let row_bytes0 = self.fb.ins().ishl_imm_u(mw0_64, 2);
+            let rb0_p63 = self.fb.ins().iadd_imm_u(row_bytes0, 63);
+            let canon_stride0 = self.fb.ins().band_imm_u(rb0_p63, !63i64);
+            let stride0 = self
+                .fb
+                .ins()
+                .select(is_m0_0, mip0_stride_u64, canon_stride0);
             let plane_off0 = self.fb.ins().iadd(layer_off, mip_off0);
             let max_y0 = self.fb.ins().iadd_imm_u(mh0, -1);
             let max_y0_64 = self.fb.ins().uextend(types::I64, max_y0);
-            let mw0_64 = self.fb.ins().uextend(types::I64, mw0);
             let last_row_off = self.fb.ins().imul(max_y0_64, stride0);
-            let row_bytes0 = self.fb.ins().ishl_imm_u(mw0_64, 2);
             let plane_span = self.fb.ins().iadd(last_row_off, row_bytes0);
             let plane_end = self.fb.ins().iadd(plane_off0, plane_span);
             let b_ok0 =
@@ -3590,7 +3592,6 @@ impl<'a> WaveLowerer<'a> {
                 let mut div_raw = self.zero_vec(types::I32X4);
                 for lane in 0..4u8 {
                     let am = self.fb.ins().extractlane(abs_mip_v, lane);
-                    let am64 = self.fb.ins().uextend(types::I64, am);
                     let mw = self.emit_mip_dim_i32(width, am);
                     let mh = self.emit_mip_dim_i32(height, am);
                     let mw_f = self.fb.ins().fcvt_from_uint(types::F32, mw);
@@ -3610,23 +3611,27 @@ impl<'a> WaveLowerer<'a> {
                     let cx = self.fb.ins().smin(ix_lo, max_x);
                     let cy = self.fb.ins().smin(iy_lo, max_y);
 
-                    let mo_sh = self.fb.ins().ishl_imm_u(am64, 3);
+                    let zero_u64 = self.fb.ins().iconst(types::I64, 0);
+                    let is_m0 = self.fb.ins().icmp_imm_u(IntCC::Equal, am, 0);
+                    let am_safe = self.fb.ins().umax(am, one_i);
+                    let am_idx = self.fb.ins().iadd_imm_u(am_safe, -1);
+                    let am_idx64 = self.fb.ins().uextend(types::I64, am_idx);
+                    let mo_sh = self.fb.ins().ishl_imm_u(am_idx64, 2);
                     let mo_ptr = self.fb.ins().iadd(img_ptr, mo_sh);
-                    let mip_off = self.fb.ins().load(
-                        types::I64,
-                        ro,
-                        mo_ptr,
-                        offset_of!(DescriptorImageBinding, mip_offsets) as i32,
-                    );
-                    let ms_sh = self.fb.ins().ishl_imm_u(am64, 2);
-                    let ms_ptr = self.fb.ins().iadd(img_ptr, ms_sh);
-                    let stride_u32 = self.fb.ins().load(
+                    let mip_off_div64 = self.fb.ins().load(
                         types::I32,
                         ro,
-                        ms_ptr,
-                        offset_of!(DescriptorImageBinding, mip_strides) as i32,
+                        mo_ptr,
+                        offset_of!(DescriptorImageBinding, aux) as i32,
                     );
-                    let stride = self.fb.ins().uextend(types::I64, stride_u32);
+                    let mip_off_u64 = self.fb.ins().uextend(types::I64, mip_off_div64);
+                    let mip_off_nz = self.fb.ins().ishl_imm_u(mip_off_u64, 6);
+                    let mip_off = self.fb.ins().select(is_m0, zero_u64, mip_off_nz);
+                    let mw_64 = self.fb.ins().uextend(types::I64, mw);
+                    let rb_div = self.fb.ins().ishl_imm_u(mw_64, 2);
+                    let rb_p63 = self.fb.ins().iadd_imm_u(rb_div, 63);
+                    let canon_stride = self.fb.ins().band_imm_u(rb_p63, !63i64);
+                    let stride = self.fb.ins().select(is_m0, mip0_stride_u64, canon_stride);
                     let cy64 = self.fb.ins().uextend(types::I64, cy);
                     let cx64 = self.fb.ins().uextend(types::I64, cx);
                     let row_off = self.fb.ins().imul(cy64, stride);
@@ -3810,7 +3815,7 @@ impl<'a> WaveLowerer<'a> {
         {
             let ro = MemFlagsData::trusted().with_readonly().with_can_move();
             let (img_ptr, valid) = self.emit_static_img_ptr(set, binding);
-            let raw = self.fb.ins().load(
+            let raw = self.fb.ins().uload8(
                 types::I32,
                 ro,
                 img_ptr,
@@ -3893,7 +3898,7 @@ impl<'a> WaveLowerer<'a> {
             let (img_ptr, valid) = self.emit_static_img_ptr(set, binding);
             let zero = self.fb.ins().iconst(types::I32, 0);
             let one = self.fb.ins().iconst(types::I32, 1);
-            let mip_cnt_raw = self.fb.ins().load(
+            let mip_cnt_raw = self.fb.ins().uload8(
                 types::I32,
                 ro,
                 img_ptr,
@@ -3918,7 +3923,7 @@ impl<'a> WaveLowerer<'a> {
             let lod_v = self.fb.ins().iconst(types::I32, lod_c as i64);
             let max_mip_idx = self.fb.ins().iadd_imm_u(mip_cnt, -1);
             let clamped_lod = self.fb.ins().umin(lod_v, max_mip_idx);
-            let base_mip = self.fb.ins().load(
+            let base_mip = self.fb.ins().uload8(
                 types::I32,
                 ro,
                 img_ptr,
@@ -3939,7 +3944,7 @@ impl<'a> WaveLowerer<'a> {
                 self.define_ssa(rid, rt, SimdVal::Scalar(w_v));
                 return Ok(());
             }
-            let view_type = self.fb.ins().load(
+            let view_type = self.fb.ins().uload8(
                 types::I32,
                 ro,
                 img_ptr,
@@ -3951,7 +3956,7 @@ impl<'a> WaveLowerer<'a> {
                 img_ptr,
                 offset_of!(DescriptorImageBinding, height) as i32,
             );
-            let layer_cnt_raw = self.fb.ins().load(
+            let layer_cnt_raw = self.fb.ins().uload16(
                 types::I32,
                 ro,
                 img_ptr,

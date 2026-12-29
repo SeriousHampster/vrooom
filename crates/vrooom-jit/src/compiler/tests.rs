@@ -577,27 +577,27 @@ fn jit_textured_shader_hot_swaps_descriptors_without_recompile() {
         0, 0, 255, 255, 255, 255, 255, 255, // RGB(1,0,0); RGB(1,1,1)
     ];
 
-    let mut img_rgba = crate::runtime::DescriptorImageBinding {
+    let img_rgba = crate::runtime::DescriptorImageBinding {
         ptr: tex_rgba8.as_mut_ptr(),
         size: 16,
         width: 2,
         height: 2,
         format: 37, // VK_FORMAT_R8G8B8A8_UNORM
         bpp: 4,
+        mip0_stride: 8,
         ..Default::default()
     };
-    img_rgba.mip_strides[0] = 8;
 
-    let mut img_bgra = crate::runtime::DescriptorImageBinding {
+    let img_bgra = crate::runtime::DescriptorImageBinding {
         ptr: tex_bgra8.as_mut_ptr(),
         size: 16,
         width: 2,
         height: 2,
         format: 44, // VK_FORMAT_B8G8R8A8_UNORM
         bpp: 4,
+        mip0_stride: 8,
         ..Default::default()
     };
-    img_bgra.mip_strides[0] = 8;
 
     let samp_nearest = crate::runtime::DescriptorSamplerBinding {
         mag_filter: 0,
@@ -727,9 +727,9 @@ fn jit_storage_image_array_length_and_ssbo_atomics() {
         height: 4,
         format: 37,
         bpp: 4,
+        mip0_stride: 16,
         ..Default::default()
     };
-    desc.images[0][0].mip_strides[0] = 16;
     desc.images[0][1] = crate::runtime::DescriptorImageBinding {
         ptr: dst_img.as_mut_ptr(),
         size: dst_img.len() as u64,
@@ -737,9 +737,9 @@ fn jit_storage_image_array_length_and_ssbo_atomics() {
         height: 4,
         format: 37,
         bpp: 4,
+        mip0_stride: 16,
         ..Default::default()
     };
-    desc.images[0][1].mip_strides[0] = 16;
     desc.buffers[0][2] = DescriptorBufferBinding {
         ptr: ssbo.as_mut_ptr() as *mut u8,
         size: (ssbo.len() * 4) as u64,
@@ -2858,7 +2858,7 @@ fn perf3_perf4_new_jit1_struct_input_tex_helper_invoc_and_loc32_fs() {
         255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
     ];
     let mut desc = DescriptorTable::default();
-    let mut img = DescriptorImageBinding {
+    let img = DescriptorImageBinding {
         ptr: tex_px.as_mut_ptr(),
         size: tex_px.len() as u64,
         width: 2,
@@ -2867,9 +2867,9 @@ fn perf3_perf4_new_jit1_struct_input_tex_helper_invoc_and_loc32_fs() {
         bpp: 4,
         format: 37,   // VK_FORMAT_R8G8B8A8_UNORM
         view_type: 1, // 2D
+        mip0_stride: 8,
         ..Default::default()
     };
-    img.mip_strides[0] = 8;
     desc.images[0][0] = img;
     let samp = DescriptorSamplerBinding {
         mag_filter: 0, // NEAREST
@@ -5469,16 +5469,19 @@ fn cubearray_dref_explicit_lod_jit_abi() {
 
     let cs = compile_compute_shader(&spv, "main").expect("compile cubearray dref lod shader");
 
-    // 2 cube layers (12 faces), 2 mip levels (2x2 + 1x1) of D32_SFLOAT.
-    let layer_stride_f32 = 5usize;
+    // 2 cube layers (12 faces), 2 mip levels (2x2 + 1x1) of D32_SFLOAT with 64B-aligned mips.
+    // Mip 0: 2 rows * 64B = 128B (32 f32s); Mip 1 at offset 128B: 1 row * 64B = 64B (16 f32s).
+    let layer_stride_f32 = 48usize;
     let mut tex_data = vec![0.0f32; 12 * layer_stride_f32];
     for face in 0..6 {
         let b0 = face * layer_stride_f32;
-        tex_data[b0..b0 + 4].fill(0.75);
-        tex_data[b0 + 4] = 0.25;
+        tex_data[b0..b0 + 2].fill(0.75);
+        tex_data[b0 + 16..b0 + 18].fill(0.75);
+        tex_data[b0 + 32] = 0.25;
         let b1 = (6 + face) * layer_stride_f32;
-        tex_data[b1..b1 + 4].fill(0.85);
-        tex_data[b1 + 4] = 0.15;
+        tex_data[b1..b1 + 2].fill(0.85);
+        tex_data[b1 + 16..b1 + 18].fill(0.85);
+        tex_data[b1 + 32] = 0.15;
     }
     let mut img = DescriptorImageBinding::default();
     img.ptr = tex_data.as_ptr() as *mut u8;
@@ -5491,10 +5494,8 @@ fn cubearray_dref_explicit_lod_jit_abi() {
     img.mip_count = 2;
     img.layer_count = 12;
     img.view_type = 6; // VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
-    img.mip_offsets[0] = 0;
-    img.mip_offsets[1] = 16;
-    img.mip_strides[0] = 8;
-    img.mip_strides[1] = 4;
+    img.mip0_stride = 64;
+    img.set_mip_offset(1, 128);
     img.layer_stride = (layer_stride_f32 * 4) as u64;
 
     let mut samp = DescriptorSamplerBinding::default();
@@ -6452,12 +6453,8 @@ fn strided_linear_plane_view_static_image_fetch_write_gather_and_lod() {
         mip_count: 1,
         layer_count: 1,
         layer_stride: 8,
-        mip_strides: {
-            let mut s = [0u32; 16];
-            s[0] = 4; // 2 texels * pixel_stride 2
-            s
-        },
-        plane_pixel_strides: [2, 0, 0, 0],
+        mip0_stride: 4, // 2 texels * pixel_stride 2
+        plane0_pixel_stride: 2,
         ..Default::default()
     };
 
@@ -6477,12 +6474,8 @@ fn strided_linear_plane_view_static_image_fetch_write_gather_and_lod() {
         mip_count: 1,
         layer_count: 1,
         layer_stride: core::mem::size_of_val(&rg16f_words) as u64,
-        mip_strides: {
-            let mut s = [0u32; 16];
-            s[0] = 16; // 2 texels * pixel_stride 8
-            s
-        },
-        plane_pixel_strides: [8, 0, 0, 0],
+        mip0_stride: 16, // 2 texels * pixel_stride 8
+        plane0_pixel_stride: 8,
         ..Default::default()
     };
     let nearest_clamp = DescriptorSamplerBinding {

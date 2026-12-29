@@ -1513,7 +1513,7 @@ mod tests {
             layout_kind: IMG_LAYOUT_BC,
             ..Default::default()
         };
-        img.mip_strides[0] = 8;
+        img.mip0_stride = 8;
         let samp = DescriptorSamplerBinding {
             address_u: 3, // CLAMP_TO_BORDER
             address_v: 3,
@@ -1576,7 +1576,7 @@ mod tests {
             layout_kind: IMG_LAYOUT_BC,
             ..Default::default()
         };
-        img_bc4.mip_strides[0] = 8;
+        img_bc4.mip0_stride = 8;
         let samp_white = DescriptorSamplerBinding {
             address_u: 3, // CLAMP_TO_BORDER
             address_v: 3,
@@ -1627,7 +1627,7 @@ mod tests {
             layout_kind: crate::abi::IMG_LAYOUT_ASTC_LDR,
             ..Default::default()
         };
-        img_astc_bad.mip_strides[0] = 16;
+        img_astc_bad.mip0_stride = 16;
         desc.images[0][0] = img_astc_bad;
         desc.samplers[0][0] = DescriptorSamplerBinding::default();
         let hi_uv = [0.95f32; 4]; // lands on (lx=11, ly=11) -> index 143 if unguarded

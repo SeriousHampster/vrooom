@@ -227,6 +227,37 @@ pub fn clip_triangle_vulkan_with_interp(
     nopersp_mask: u128,
     out_poly: &mut [ClipVertex],
 ) -> usize {
+    clip_triangle_vulkan_planes(
+        v0,
+        v1,
+        v2,
+        active_varyings,
+        depth_clamp,
+        negative_one_to_one,
+        clip_dist_count,
+        cull_dist_count,
+        flat_mask,
+        nopersp_mask,
+        true,
+        out_poly,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_triangle_vulkan_planes(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    v2: &ClipVertex,
+    active_varyings: usize,
+    depth_clamp: bool,
+    negative_one_to_one: bool,
+    clip_dist_count: usize,
+    cull_dist_count: usize,
+    flat_mask: u128,
+    nopersp_mask: u128,
+    clip_xy: bool,
+    out_poly: &mut [ClipVertex],
+) -> usize {
     if out_poly.len() < 3 {
         return 0;
     }
@@ -257,8 +288,9 @@ pub fn clip_triangle_vulkan_with_interp(
     }
 
     let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
-    // Fast path: 99% of surviving triangles are strictly inside all clip planes.
-    if (oc0 | oc1 | oc2) == 0 {
+    // Fast path: 99% of surviving triangles need no active clip planes.
+    let active_oc_mask = if clip_xy { !0u8 } else { !0x0Fu8 };
+    if ((oc0 | oc1 | oc2) & active_oc_mask) == 0 {
         let mut all_clip_in = true;
         for k in 0..n_clip {
             if !(v0.clip_dist[k] >= 0.0 && v1.clip_dist[k] >= 0.0 && v2.clip_dist[k] >= 0.0) {
@@ -311,21 +343,43 @@ pub fn clip_triangle_vulkan_with_interp(
     }
     let mut count = 3usize;
 
-    // 0..4: x/y frustum; 4..6: z frustum (if !depth_clamp) or w>=1e-6 (if depth_clamp); 6..: user clip planes
-    let base_planes = if depth_clamp { 5usize } else { 6usize };
+    // When `clip_xy`: 0..4 = XY frustum, 4..base = Z frustum (or w>=1e-6 when depth_clamp), base.. = user clip.
+    // When `!clip_xy` (outline LINE/POINT modes): skip XY frustum so viewport borders never synthesize
+    // fake edges or points; clip only `w >= 1e-6`, Z frustum (when `!depth_clamp`), and user clip planes.
+    let base_planes = if clip_xy {
+        if depth_clamp {
+            5usize
+        } else {
+            6usize
+        }
+    } else if depth_clamp {
+        1usize
+    } else {
+        3usize
+    };
     let total_planes = base_planes + n_clip;
 
     let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
-        match plane {
-            0 => v.pos[0] + v.pos[3],                        // x >= -w
-            1 => v.pos[3] - v.pos[0],                        // x <=  w
-            2 => v.pos[1] + v.pos[3],                        // y >= -w
-            3 => v.pos[3] - v.pos[1],                        // y <=  w
-            4 if depth_clamp => v.pos[3] - 1e-6,             // w > 0 when depth clamping
-            4 if negative_one_to_one => v.pos[2] + v.pos[3], // z >= -w
-            4 => v.pos[2],                                   // z >=  0
-            5 if !depth_clamp => v.pos[3] - v.pos[2],        // z <=  w
-            p => v.clip_dist[p - base_planes],
+        if clip_xy {
+            match plane {
+                0 => v.pos[0] + v.pos[3],                        // x >= -w
+                1 => v.pos[3] - v.pos[0],                        // x <=  w
+                2 => v.pos[1] + v.pos[3],                        // y >= -w
+                3 => v.pos[3] - v.pos[1],                        // y <=  w
+                4 if depth_clamp => v.pos[3] - 1e-6,             // w > 0 when depth clamping
+                4 if negative_one_to_one => v.pos[2] + v.pos[3], // z >= -w
+                4 => v.pos[2],                                   // z >=  0
+                5 if !depth_clamp => v.pos[3] - v.pos[2],        // z <=  w
+                p => v.clip_dist[p - base_planes],
+            }
+        } else {
+            match plane {
+                0 => v.pos[3] - 1e-6, // w > 0
+                1 if !depth_clamp && negative_one_to_one => v.pos[2] + v.pos[3],
+                1 if !depth_clamp => v.pos[2],            // z >= 0
+                2 if !depth_clamp => v.pos[3] - v.pos[2], // z <= w
+                p => v.clip_dist[p - base_planes],
+            }
         }
     };
 
@@ -421,10 +475,12 @@ pub fn clip_triangle_vulkan_with_interp(
     out_cnt
 }
 
-/// Full clip for `VK_POLYGON_MODE_LINE` / `POINT`, which rasterize the edges and vertices of the
-/// clipped polygon, so the guard band does not apply. Every output vertex carries the provoking
-/// vertex bits of the `flat` varyings. When clipping was needed, coincident neighbours left by
-/// on-plane corners are merged, and the result may then have fewer than 3 vertices.
+/// Outline clip for `VK_POLYGON_MODE_LINE` / `POINT`: clips against `w > 0`, Z near/far
+/// (when `!depth_clamp`), and user `ClipDistance` planes, while skipping XY viewport planes
+/// so crossing a viewport edge never synthesizes spurious border edges or vertices (matching
+/// Vulkan §26.7 / §27.1 and Mesa Lavapipe). Every output vertex carries the provoking-vertex
+/// bits of `flat` varyings. When clipping was needed, coincident neighbours left by on-plane
+/// corners are merged, and the result may then have fewer than 3 vertices.
 #[allow(clippy::too_many_arguments)]
 pub fn clip_polygon_outline_vulkan(
     v0: &ClipVertex,
@@ -440,7 +496,7 @@ pub fn clip_polygon_outline_vulkan(
     out_poly: &mut [ClipVertex],
 ) -> usize {
     let neg1 = viewport.negative_one_to_one;
-    let n = clip_triangle_vulkan_with_interp(
+    let n = clip_triangle_vulkan_planes(
         v0,
         v1,
         v2,
@@ -451,6 +507,7 @@ pub fn clip_polygon_outline_vulkan(
         cull_dist_count,
         flat_mask,
         nopersp_mask,
+        false,
         out_poly,
     );
     let mut fm = flat_mask;
@@ -465,7 +522,7 @@ pub fn clip_polygon_outline_vulkan(
     }
     let n_clip = clip_dist_count.min(MAX_CLIP_DISTANCES);
     let inside = [v0, v1, v2].iter().all(|v| {
-        clip_outcode_opts(v.pos, depth_clamp, neg1) == 0
+        (clip_outcode_opts(v.pos, depth_clamp, neg1) & !0x0F) == 0
             && v.clip_dist[..n_clip].iter().all(|&d| d >= 0.0)
     });
     if inside {
@@ -640,6 +697,126 @@ pub fn expand_point_vulkan(
     pt_vars[CULL_DIST_VARYING_BASE..CULL_DIST_VARYING_BASE + cull_n]
         .copy_from_slice(&v.cull_dist[..cull_n]);
     Some(point_quad(v, viewport, depth_clamp, pt_vars))
+}
+
+/// Point sprite for a vertex of an outline-clipped (`w`/Z/user-plane) polygon under
+/// `VK_POLYGON_MODE_POINT`. Rejects vertices outside the XY clip volume (`-w <= x, y <= w`)
+/// per `VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES` without re-testing Z or `ClipDistance`
+/// (which were already clipped by [`clip_polygon_outline_vulkan`]), and leaves `cz` unclamped
+/// so callers apply polygon depth bias before depth clamping.
+pub fn expand_outline_point_vulkan(
+    v: &ClipVertex,
+    viewport: &Viewport,
+) -> Option<ExpandedQuadVerts> {
+    if !v.pos.iter().all(|c| c.is_finite()) || !v.point_size.is_finite() {
+        return None;
+    }
+    let w = v.pos[3];
+    if w <= 0.0 || v.pos[0] < -w || v.pos[0] > w || v.pos[1] < -w || v.pos[1] > w {
+        return None;
+    }
+    Some(point_quad(v, viewport, false, v.varyings))
+}
+
+/// Thick-line quad for an edge of an outline-clipped (`w`/Z/user-plane) polygon under
+/// `VK_POLYGON_MODE_LINE`. Clips the segment against the 4 XY viewport planes (`-w <= x, y <= w`)
+/// without repeating Z or `ClipDistance` tests (avoiding rounding drops on clipped vertices) and
+/// interpolates all `active_varyings` (preserving `flat_mask` and `nopersp_mask`).
+#[allow(clippy::too_many_arguments)]
+pub fn expand_outline_edge_vulkan(
+    v0: &ClipVertex,
+    v1: &ClipVertex,
+    active_varyings: usize,
+    viewport: &Viewport,
+    line_width: f32,
+    line_mode: u32,
+    stipple_base: f32,
+    flat_mask: u128,
+    nopersp_mask: u128,
+) -> Option<(ExpandedQuadVerts, f32)> {
+    if !v0.pos.iter().chain(&v1.pos).all(|c| c.is_finite()) {
+        return None;
+    }
+    let plane_dist = |v: &ClipVertex, plane: usize| -> f32 {
+        match plane {
+            0 => v.pos[0] + v.pos[3],
+            1 => v.pos[3] - v.pos[0],
+            2 => v.pos[1] + v.pos[3],
+            _ => v.pos[3] - v.pos[1],
+        }
+    };
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for plane in 0..4usize {
+        let d0 = plane_dist(v0, plane);
+        let d1 = plane_dist(v1, plane);
+        if d0.is_nan() || d1.is_nan() || (d0 < 0.0 && d1 < 0.0) {
+            return None;
+        }
+        if d0 < 0.0 || d1 < 0.0 {
+            let denom = d0 - d1;
+            if denom.abs() < 1e-20 {
+                return None;
+            }
+            let t = d0 / denom;
+            if d0 < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    if t0 == 0.0 && t1 == 1.0 {
+        return line_quad(
+            (v0.pos, v0.varyings),
+            (v1.pos, v1.varyings),
+            viewport,
+            line_width,
+            line_mode,
+            stipple_base,
+        );
+    }
+    let n_var = active_varyings.min(MAX_VARYING_SCALARS);
+    let interp_vert = |t: f32| -> LineEnd {
+        if t == 0.0 {
+            return (v0.pos, v0.varyings);
+        }
+        if t == 1.0 {
+            return (v1.pos, v1.varyings);
+        }
+        let mut pos = [0.0f32; 4];
+        for k in 0..4 {
+            pos[k] = v0.pos[k] + t * (v1.pos[k] - v0.pos[k]);
+        }
+        let mut vars = [0.0f32; MAX_VARYING_SCALARS];
+        let s_nopersp = if nopersp_mask != 0 && pos[3] != 0.0 {
+            ((t * v1.pos[3]) / pos[3]).clamp(0.0, 1.0)
+        } else {
+            t
+        };
+        for c in 0..n_var {
+            let bit = if c < 128 { 1u128 << c } else { 0 };
+            if (flat_mask & bit) != 0 {
+                vars[c] = v0.varyings[c];
+            } else if (nopersp_mask & bit) != 0 {
+                vars[c] = v0.varyings[c] + s_nopersp * (v1.varyings[c] - v0.varyings[c]);
+            } else {
+                vars[c] = v0.varyings[c] + t * (v1.varyings[c] - v0.varyings[c]);
+            }
+        }
+        (pos, vars)
+    };
+    line_quad(
+        interp_vert(t0),
+        interp_vert(t1),
+        viewport,
+        line_width,
+        line_mode,
+        stipple_base,
+    )
 }
 
 /// Point sprite for a vertex of an already clipped polygon. No clip or cull test is repeated:

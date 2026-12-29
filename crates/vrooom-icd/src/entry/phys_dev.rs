@@ -859,6 +859,10 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.presentWait2 = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDevicePresentWait2FeaturesKHR, presentWait2)
         }
+        // On Android, `libvulkan.so` owns and advertises `VK_EXT_present_timing` above the HAL
+        // and forwards `presentTiming = VK_TRUE` into `vkCreateDevice`; leave it unanswered on
+        // Android so `validate_device_create_features` does not reject loader-owned bits.
+        #[cfg(not(target_os = "android"))]
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT => {
             let f = zero_out_struct::<sys::VkPhysicalDevicePresentTimingFeaturesEXT>(node);
             f.presentTiming = sys::VK_FALSE;

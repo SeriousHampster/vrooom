@@ -154,6 +154,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_2_FEATURES_KHR, &["VK_KHR_present_id2"]),
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, &["VK_KHR_present_wait"]),
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR, &["VK_KHR_present_wait2"]),
+    #[cfg(not(target_os = "android"))]
     wsi_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, &["VK_EXT_present_timing"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES, &["VK_KHR_shader_expect_assume"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR, &["VK_KHR_shader_clock"]),

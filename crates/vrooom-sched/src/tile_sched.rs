@@ -1379,25 +1379,28 @@ mod tests {
         assert_eq!(Arc::strong_count(&shared), 1);
 
         // A panicking element drop still drops remaining elements and frees the backing allocation.
-        struct PanicOnFirst(Option<Box<(Arc<AtomicUsize>, bool)>>);
-        impl Drop for PanicOnFirst {
-            fn drop(&mut self) {
-                if let Some(inner) = self.0.take() {
-                    inner.0.fetch_add(1, Ordering::Relaxed);
-                    if inner.1 {
-                        panic!("intentional drop unwind");
+        #[cfg(panic = "unwind")]
+        {
+            struct PanicOnFirst(Option<Box<(Arc<AtomicUsize>, bool)>>);
+            impl Drop for PanicOnFirst {
+                fn drop(&mut self) {
+                    if let Some(inner) = self.0.take() {
+                        inner.0.fetch_add(1, Ordering::Relaxed);
+                        if inner.1 {
+                            panic!("intentional drop unwind");
+                        }
                     }
                 }
             }
+            let drops = Arc::new(AtomicUsize::new(0));
+            let mut panicky = unsafe { box_zeroed_array::<PanicOnFirst, 4>() };
+            for (i, slot) in panicky.iter_mut().enumerate() {
+                slot.0 = Some(Box::new((Arc::clone(&drops), i == 1)));
+            }
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(panicky)));
+            assert!(res.is_err());
+            assert_eq!(drops.load(Ordering::Relaxed), 4);
         }
-        let drops = Arc::new(AtomicUsize::new(0));
-        let mut panicky = unsafe { box_zeroed_array::<PanicOnFirst, 4>() };
-        for (i, slot) in panicky.iter_mut().enumerate() {
-            slot.0 = Some(Box::new((Arc::clone(&drops), i == 1)));
-        }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(panicky)));
-        assert!(res.is_err());
-        assert_eq!(drops.load(Ordering::Relaxed), 4);
     }
 
     #[test]

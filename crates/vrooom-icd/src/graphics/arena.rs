@@ -709,7 +709,7 @@ impl GraphicsArena {
                     entries,
                     next_unreleased: 0,
                 };
-                #[cfg(test)]
+                #[cfg(all(test, panic = "unwind"))]
                 if TEST_PANIC_IN_SUPERTILE.with(|c| c.replace(false)) {
                     panic!("simulated supertile worker unwind");
                 }
@@ -2145,12 +2145,12 @@ impl GraphicsArena {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, panic = "unwind"))]
 thread_local! {
     static TEST_PANIC_IN_SUPERTILE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, panic = "unwind"))]
 mod unwind_tests {
     use super::*;
 

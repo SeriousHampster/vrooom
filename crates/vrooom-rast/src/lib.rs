@@ -325,8 +325,9 @@ pub use clip::{
     clip_and_expand_line_vulkan_with_interp, clip_polygon_outline_vulkan, clip_triangle_vulkan,
     clip_triangle_vulkan_full, clip_triangle_vulkan_guard_band, clip_triangle_vulkan_opts,
     clip_triangle_vulkan_with_interp, clipped_polygon_depth_bias, clipped_polygon_edge_count,
-    expand_clipped_line_vulkan, expand_clipped_point_vulkan, expand_point_vulkan,
-    triangle_is_front_facing, ExpandedQuadVerts, MAX_CLIP_POLY_VERTS,
+    expand_clipped_line_vulkan, expand_clipped_point_vulkan, expand_outline_edge_vulkan,
+    expand_outline_point_vulkan, expand_point_vulkan, triangle_is_front_facing, ExpandedQuadVerts,
+    MAX_CLIP_POLY_VERTS,
 };
 pub use edges::{
     evaluate_quad_coverage, evaluate_quad_coverage_clamped, evaluate_supertile_64x64,

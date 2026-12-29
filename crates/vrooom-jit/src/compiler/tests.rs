@@ -892,16 +892,16 @@ mod atomic_float32 {
             "layout(binding=0) buffer B { float x; float outv[4]; };
              shared float y;
              void main() {
-                 atomicStore(x, 1.5, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                 atomicStore(x, 1.5, gl_ScopeDevice, gl_StorageSemanticsNone,
                              gl_SemanticsRelaxed);
-                 atomicStore(y, -2.5, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                 atomicStore(y, -2.5, gl_ScopeWorkgroup, gl_StorageSemanticsNone,
                              gl_SemanticsRelaxed);
                  outv[0] = atomicExchange(x, 3.25);
                  outv[1] = atomicExchange(y, 4.5);
-                 float v = atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                 float v = atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsNone,
                                       gl_SemanticsRelaxed);
                  outv[2] = atomicAdd(y, v);
-                 outv[3] = atomicLoad(y, gl_ScopeWorkgroup, gl_StorageSemanticsShared,
+                 outv[3] = atomicLoad(y, gl_ScopeWorkgroup, gl_StorageSemanticsNone,
                                       gl_SemanticsRelaxed);
              }",
         )
@@ -979,7 +979,7 @@ mod atomic_float32 {
     #[test]
     fn rejects_float64_atomics() {
         for op in [
-            "atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelaxed)",
+            "atomicLoad(x, gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed)",
             "atomicExchange(x, 1.0lf)",
             "atomicAdd(x, 1.0lf)",
         ] {
@@ -994,7 +994,7 @@ mod atomic_float32 {
         let store = compute(
             "layout(binding=0) buffer B { double x; };
              void main() {
-                 atomicStore(x, 1.0lf, gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                 atomicStore(x, 1.0lf, gl_ScopeDevice, gl_StorageSemanticsNone,
                              gl_SemanticsRelaxed);
              }",
         );
@@ -1011,7 +1011,7 @@ mod atomic_float32 {
 
     #[test]
     fn rejects_image_float_atomics_and_float2_min_max() {
-        const SEM: &str = "gl_ScopeDevice, gl_StorageSemanticsImage, gl_SemanticsRelaxed";
+        const SEM: &str = "gl_ScopeDevice, gl_StorageSemanticsNone, gl_SemanticsRelaxed";
         for (ty, at) in [("image2D", "ivec2(0)"), ("imageBuffer", "0")] {
             for op in [
                 format!("imageAtomicAdd(img, {at}, 1.0)"),

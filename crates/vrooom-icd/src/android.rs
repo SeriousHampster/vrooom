@@ -879,8 +879,10 @@ pub unsafe fn fill_ahb_properties_from_desc(
     let features2: sys::VkFormatFeatureFlags2 = if is_ycbcr {
         (sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT
             | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+            | sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT
             | sys::VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT
             | sys::VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT
+            | sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_SRC_BIT
             | sys::VK_FORMAT_FEATURE_TRANSFER_DST_BIT) as u64
     } else {
@@ -2160,6 +2162,16 @@ mod tests {
         assert_eq!(
             resolve_props.color_attachment_format,
             sys::VK_FORMAT_R8G8B8A8_UNORM
+        );
+        assert_ne!(
+            fmt_props.format_features & sys::VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT,
+            0,
+            "external-format YCbCr AHBs must advertise COLOR_ATTACHMENT_BIT for VK_ANDROID_external_format_resolve"
+        );
+        assert_ne!(
+            fmt_props.format_features
+                & sys::VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT,
+            0
         );
 
         let (cons, prod) = gralloc2_usage_for_vk_image(

@@ -3131,7 +3131,8 @@ mod tests {
             "core 1.1 proc must remain queryable"
         );
         assert!(
-            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCreateSwapchainKHR".as_ptr()) }.is_some(),
+            unsafe { vk_icdGetInstanceProcAddr(inst, c"vkCmdSetPolygonModeEXT".as_ptr()) }
+                .is_some(),
             "device extension proc must remain queryable via vkGetInstanceProcAddr"
         );
 

@@ -1559,9 +1559,9 @@ mod tests {
     }
 
     #[test]
-    fn outline_clip_ignores_guard_band_and_keeps_flat_bits() {
-        // Left frustum plane, user plane, and no clipping at all.
-        for (x0, clip0, verts) in [(-1.75, 1.0, 4), (-0.75, -1.0, 4), (-0.75, 1.0, 3)] {
+    fn outline_clip_ignores_xy_and_keeps_user_clip_and_flat_bits() {
+        // Left XY crossing stays unsplit (3 verts), user ClipDistance splits (4 verts), inside stays 3.
+        for (x0, clip0, verts) in [(-1.75, 1.0, 3), (-0.75, -1.0, 4), (-0.75, 1.0, 3)] {
             let poly = outline(x0, 0.5, clip0, false);
             assert_eq!(poly.len(), verts, "x0={x0} clip0={clip0}");
             for v in &poly {
@@ -1569,7 +1569,7 @@ mod tests {
             }
         }
         let left = outline(-1.75, 0.5, 1.0, false);
-        assert_eq!(left.iter().filter(|v| v.pos[0] == -1.0).count(), 2);
+        assert_eq!(left.iter().filter(|v| v.pos[0] == -1.0).count(), 0);
     }
 
     #[test]
@@ -1582,15 +1582,18 @@ mod tests {
 
     #[test]
     fn outline_clip_merges_on_plane_duplicates() {
-        // (-1, -0.75) is on the left plane, (-1.75, 0) outside it.
-        let v = [[-1.0, -0.75], [-1.75, 0.0], [-0.25, 0.0]].map(|p| ClipVertex {
+        // (0, -0.75) lies on the user ClipDistance == 0 plane, (-0.75, 0) is outside it.
+        let mut v = [[0.0, -0.75], [-0.75, 0.0], [0.5, 0.0]].map(|p| ClipVertex {
             pos: [p[0], p[1], 0.5, 1.0],
             ..Default::default()
         });
+        v[0].clip_dist[0] = 0.0;
+        v[1].clip_dist[0] = -1.0;
+        v[2].clip_dist[0] = 1.0;
         let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
         let vp = Viewport::new(64, 64);
         let mut clip = |a: &ClipVertex, b: &ClipVertex, c: &ClipVertex| {
-            clip_polygon_outline_vulkan(a, b, c, 0, &vp, false, 0, 0, 0, 0, &mut poly)
+            clip_polygon_outline_vulkan(a, b, c, 0, &vp, false, 1, 0, 0, 0, &mut poly)
         };
         assert_eq!(clip(&v[0], &v[1], &v[2]), 3);
         // Coincident vertices of a triangle that needs no clipping are not touched.
@@ -1883,5 +1886,82 @@ mod tests {
             0.0,
         )
         .is_some());
+    }
+
+    #[test]
+    fn outline_point_and_edge_skip_synthetic_xy_border() {
+        let vp = Viewport::new(64, 64);
+        let mk = |pos: [f32; 4]| ClipVertex {
+            pos,
+            point_size: 1.0,
+            ..Default::default()
+        };
+        // Oversized triangle covering the entire viewport: stays unsplit by XY planes, and all 3
+        // original vertices fail the XY point clip test -> zero points emitted.
+        let oversized = [
+            mk([-2.0, -2.0, 0.5, 1.0]),
+            mk([-2.0, 6.0, 0.5, 1.0]),
+            mk([6.0, -2.0, 0.5, 1.0]),
+        ];
+        let mut poly = [ClipVertex::default(); MAX_CLIP_POLY_VERTS];
+        let n = clip_polygon_outline_vulkan(
+            &oversized[0],
+            &oversized[1],
+            &oversized[2],
+            0,
+            &vp,
+            false,
+            0,
+            0,
+            0,
+            0,
+            &mut poly,
+        );
+        assert_eq!(n, 3);
+        for pv in &poly[..n] {
+            assert!(expand_outline_point_vulkan(pv, &vp).is_none());
+        }
+
+        // Near-plane Z clip creates vertices inside XY -> expand_outline_point_vulkan emits them
+        // with unclamped `cz` so polygon depth bias runs before depth clamp.
+        let near = [
+            mk([-0.75, 0.0, -0.5, 1.0]),
+            mk([0.75, -0.75, 0.5, 1.0]),
+            mk([0.75, 0.75, 0.5, 1.0]),
+        ];
+        let n_near = clip_polygon_outline_vulkan(
+            &near[0], &near[1], &near[2], 0, &vp, false, 0, 0, 0, 0, &mut poly,
+        );
+        assert_eq!(n_near, 4);
+        assert_eq!(
+            poly[..n_near]
+                .iter()
+                .filter(|pv| expand_outline_point_vulkan(pv, &vp).is_some())
+                .count(),
+            4
+        );
+
+        // Diagonal edge crossing x = -1 clips cleanly to x = -1 without synthesizing a border edge.
+        let e0 = mk([-1.75, 0.0, 0.5, 1.0]);
+        let e1 = mk([-0.25, -0.75, 0.5, 1.0]);
+        let (q, _) = expand_outline_edge_vulkan(&e0, &e1, 0, &vp, 2.0, 0, 0.0, 0, 0)
+            .expect("crossing edge must survive XY clip");
+        assert!(q
+            .corners
+            .iter()
+            .all(|c| c[0].is_finite() && c[1].is_finite()));
+        // Edge wholly outside x < -1 is rejected.
+        assert!(expand_outline_edge_vulkan(
+            &mk([-2.0, -2.0, 0.5, 1.0]),
+            &mk([-2.0, 6.0, 0.5, 1.0]),
+            0,
+            &vp,
+            2.0,
+            0,
+            0.0,
+            0,
+            0,
+        )
+        .is_none());
     }
 }

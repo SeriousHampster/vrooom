@@ -571,13 +571,16 @@ impl CpTokenSink<'_> {
                 };
                 if eff_polygon_mode == sys::VK_POLYGON_MODE_LINE {
                     for i in 0..clipped_polygon_edge_count(poly_n) {
-                        if let Some((mut q, _)) = expand_clipped_line_vulkan(
+                        if let Some((mut q, _)) = expand_outline_edge_vulkan(
                             &poly[i],
                             &poly[(i + 1) % poly_n],
+                            active_varyings,
                             viewport,
                             eff_line_width,
                             pipe.line_rasterization_mode,
                             0.0,
+                            flat_mask,
+                            nopersp_mask,
                         ) {
                             q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
@@ -597,10 +600,11 @@ impl CpTokenSink<'_> {
                     }
                 } else {
                     for pv in poly {
-                        // Vulkan §26.9.2 / §26.10: polygon depth bias runs before depth clamping.
-                        // Keep `cz` unclamped during point expansion so `poly_bias` adds to the
-                        // un-clamped depth and `quad_opts.depth_clamp` clamps in `build_screen_triangle`.
-                        if let Some(mut q) = expand_clipped_point_vulkan(pv, viewport, false) {
+                        // Vulkan §26.7 / §27.1 / §26.9.2: `poly` was clipped only against `w`, Z,
+                        // and user `ClipDistance` planes (never XY viewport borders), so filter
+                        // out-of-frustum XY vertices without synthesizing viewport-border points
+                        // and keep `cz` unclamped so `poly_bias` adds before depth clamping.
+                        if let Some(mut q) = expand_outline_point_vulkan(pv, viewport) {
                             q.is_front_facing = is_front;
                             if poly_bias != 0.0 {
                                 for c in &mut q.corners {

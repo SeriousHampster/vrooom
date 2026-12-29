@@ -1936,8 +1936,11 @@ static int draw_clipped_cases(void) {
             v->clip_cull[0] = v->clip_cull[1] = 1.0f;
         }
     }
-    const Texel xy[] = {{12, 32, 255, 0, 0}, {0, 32, 0, 255, 0}, {0, 20, 0, 0, 255},
-                        {0, 44, 0, 0, 255},  {24, 8, 0, 0, 255}};
+    // XY viewport clipping must not synthesize border lines at (0,32) or border points at
+    // (0,20)/(0,44) (Vulkan §26.7 / §27.1); diagonal LINE edges reach (0,20) and (0,44), while
+    // near-plane Z clipping DOES create the boundary edge and points at x=32 unless clamped.
+    const Texel xy[] = {{12, 32, 255, 0, 0}, {0, 32, 255, 0, 0}, {0, 20, 0, 255, 0},
+                        {0, 44, 0, 255, 0},  {24, 8, 0, 0, 255}};
     const Texel near_clip[] = {{44, 32, 255, 0, 0}, {32, 32, 0, 255, 0}, {32, 20, 0, 0, 255},
                                {32, 44, 0, 0, 255}, {8, 32, 0, 0, 0}};
     const Texel near_clamp[] = {{32, 32, 255, 0, 0}, {32, 20, 0, 255, 0}, {8, 32, 0, 0, 255}};

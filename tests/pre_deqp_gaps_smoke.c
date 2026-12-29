@@ -946,12 +946,19 @@ static int test_points_lines_polymode_and_restart(const Ctx* c) {
             submit_and_wait(c, cb);
             readback_rgba8(c, &rt, px);
             if (pass == 0) {
-                CHECK_EQ(px[(32 * W + x) * 4 + 2], 255, user ? "LINE ClipDistance boundary" : "LINE left clip boundary");
+                // User ClipDistance creates a boundary edge at x=32; XY viewport clipping must
+                // not fabricate a synthetic vertical border edge along x=0 (Vulkan §26.7 / §27.1).
+                CHECK_EQ(px[(32 * W + x) * 4 + 2], user ? 255 : 0,
+                         user ? "LINE ClipDistance boundary" : "LINE no synthetic XY border edge");
                 CHECK_EQ(px[(32 * W + x + 12) * 4 + 2], 0, "LINE clipped interior empty");
                 CHECK_EQ(px[(32 * W + x + 24) * 4 + 2], 255, "LINE mixed CullDistance keeps far edge");
             } else if (pass == 1) {
-                CHECK_EQ(px[(20 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance top" : "POINT left clip top");
-                CHECK_EQ(px[(44 * W + x) * 4 + 2], 255, user ? "POINT ClipDistance bottom" : "POINT left clip bottom");
+                // User ClipDistance creates clipped vertices at (32,20)/(32,44); XY viewport
+                // clipping must not synthesize border points at (0,20)/(0,44).
+                CHECK_EQ(px[(20 * W + x) * 4 + 2], user ? 255 : 0,
+                         user ? "POINT ClipDistance top" : "POINT no synthetic XY border top");
+                CHECK_EQ(px[(44 * W + x) * 4 + 2], user ? 255 : 0,
+                         user ? "POINT ClipDistance bottom" : "POINT no synthetic XY border bottom");
                 CHECK_EQ(px[(8 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 1 kept");
                 CHECK_EQ(px[(56 * W + x + 24) * 4 + 2], 255, "POINT inside vertex 2 kept");
                 CHECK_EQ(px[(32 * W + x) * 4 + 2], 0, "POINT no clamped outside vertex");

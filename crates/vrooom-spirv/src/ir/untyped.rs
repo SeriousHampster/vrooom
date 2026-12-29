@@ -44,10 +44,17 @@ fn invalid<T>(id: u32, reason: &'static str) -> Result<T> {
 pub(super) fn lower_untyped_pointers(
     module: &mut SpirvModule,
     untyped_types: &HashSet<u32>,
+    has_untyped_ops: bool,
     max_seen_id: u32,
 ) -> Result<()> {
-    if untyped_types.is_empty() {
+    if untyped_types.is_empty() && !has_untyped_ops {
         return Ok(());
+    }
+    if !module.untyped_pointers {
+        return invalid(
+            0,
+            "untyped pointer instructions require UntypedPointersKHR capability",
+        );
     }
     // `validate_for_jit` rejects id 0 too, but only after this pass, which gives it a meaning.
     if module.types.contains_key(&UNTYPED_POINTEE) {

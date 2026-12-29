@@ -351,7 +351,7 @@ impl VrooomDriver {
                 }
             }
             if !inline_demand.inline_fits() {
-                return sys::VK_ERROR_INITIALIZATION_FAILED;
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             }
 
             let mut used_mask: u16 = 0;
@@ -3136,13 +3136,13 @@ mod descriptor_layout_support_tests {
         let mut list = vec![(SAMPLED, GUARANTEED)];
         list.extend([(INLINE, 256); 5]);
         let (res, layout) = dev.layout_result(&list, false);
-        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert_eq!(res, sys::VK_ERROR_OUT_OF_HOST_MEMORY);
         assert!(layout.is_null());
 
         let mut list = vec![(SAMPLED, GUARANTEED)];
         list.extend([(INLINE, 4); 17]);
         let (res, layout) = dev.layout_result(&list, false);
-        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert_eq!(res, sys::VK_ERROR_OUT_OF_HOST_MEMORY);
         assert!(layout.is_null());
     }
 
@@ -3323,7 +3323,7 @@ mod descriptor_layout_support_tests {
         let five = [(INLINE, 256); 5];
         assert!(!supported(&five));
         let (res, layout) = dev.layout_result(&five, false);
-        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert_eq!(res, sys::VK_ERROR_OUT_OF_HOST_MEMORY);
         assert!(layout.is_null());
         // A packed layout that fits the slab is recorded in full, including the
         // fifth block that a raw copy path used to lose from inline_mask.
@@ -3369,7 +3369,7 @@ mod descriptor_layout_support_tests {
             ],
             true,
         );
-        assert_eq!(res, sys::VK_ERROR_INITIALIZATION_FAILED);
+        assert_eq!(res, sys::VK_ERROR_OUT_OF_HOST_MEMORY);
         assert!(rejected.is_null());
 
         // When 16 bytes remain in the 1024-byte slab, a 0-byte variable inline block stays

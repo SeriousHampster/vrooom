@@ -491,15 +491,60 @@ fn select_fast_simd_single_mip(key: &SamplerCacheKey) -> Option<SpecializedSampl
         _ => return None,
     };
     if key.swizzle != [0; 4] {
-        return Some(match (bgra, srgb, linear) {
-            (false, false, false) => vrooom_sample_2d_single_mip_swizzled::<false, false, false>,
-            (false, false, true) => vrooom_sample_2d_single_mip_swizzled::<false, false, true>,
-            (true, false, false) => vrooom_sample_2d_single_mip_swizzled::<true, false, false>,
-            (true, false, true) => vrooom_sample_2d_single_mip_swizzled::<true, false, true>,
-            (false, true, false) => vrooom_sample_2d_single_mip_swizzled::<false, true, false>,
-            (false, true, true) => vrooom_sample_2d_single_mip_swizzled::<false, true, true>,
-            (true, true, false) => vrooom_sample_2d_single_mip_swizzled::<true, true, false>,
-            (true, true, true) => vrooom_sample_2d_single_mip_swizzled::<true, true, true>,
+        return Some(if key.is_uncached_ro {
+            match (bgra, srgb, linear) {
+                (false, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, false, true>
+                }
+                (false, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, true, true>
+                }
+                (true, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, false, true>
+                }
+                (true, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, true, true>
+                }
+                (false, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, false, true>
+                }
+                (false, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, true, true>
+                }
+                (true, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, false, true>
+                }
+                (true, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, true, true>
+                }
+            }
+        } else {
+            match (bgra, srgb, linear) {
+                (false, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, false, false>
+                }
+                (false, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, false, true, false>
+                }
+                (true, false, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, false, false>
+                }
+                (true, false, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, false, true, false>
+                }
+                (false, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, false, false>
+                }
+                (false, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<false, true, true, false>
+                }
+                (true, true, false) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, false, false>
+                }
+                (true, true, true) => {
+                    vrooom_sample_2d_single_mip_swizzled::<true, true, true, false>
+                }
+            }
         });
     }
     if key.is_uncached_ro {
@@ -3196,6 +3241,27 @@ mod tests {
                         &SWIZZLE_SITE,
                     );
                     assert!(key.is_uncached_ro);
+                    // Must select the tile-cached swizzled variant, not the raw uncached one.
+                    let selected = select_fast_simd_single_mip(&key).expect("fast simd single mip");
+                    let bgra = format == VK_FORMAT_B8G8R8A8_SRGB;
+                    let srgb = format == VK_FORMAT_B8G8R8A8_SRGB;
+                    let linear = filter == VK_FILTER_LINEAR;
+                    let expected_fn: SpecializedSampleFn = match (bgra, srgb, linear) {
+                        (false, false, false) => {
+                            vrooom_sample_2d_single_mip_swizzled::<false, false, false, true>
+                        }
+                        (false, false, true) => {
+                            vrooom_sample_2d_single_mip_swizzled::<false, false, true, true>
+                        }
+                        (true, true, false) => {
+                            vrooom_sample_2d_single_mip_swizzled::<true, true, false, true>
+                        }
+                        (true, true, true) => {
+                            vrooom_sample_2d_single_mip_swizzled::<true, true, true, true>
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(selected as usize, expected_fn as usize);
                     // Inside one tile, straddling all four tiles, and wrapping around the edge.
                     for origin in [32.5 / 256.0, 127.5 / 256.0, 255.5 / 256.0] {
                         let uv = swizzle_quad(origin, origin, 1.0 / 256.0);

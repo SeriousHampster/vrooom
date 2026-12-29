@@ -336,7 +336,60 @@ fn f16_to_f32_bits(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Convert `f64` directly to IEEE-754 binary16 bits (single round-to-nearest-even,
+/// avoiding double rounding through `f32`).
+fn f64_to_f16_bits(v: f64) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    let mant = bits & 0x000F_FFFF_FFFF_FFFF;
+    if exp == 0x7FF {
+        return if mant != 0 {
+            sign | 0x7E00 | ((mant >> 42) as u16)
+        } else {
+            sign | 0x7C00
+        };
+    }
+    let unbiased = exp - 1023;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal binary16 (including exact midpoint 2^-25 -> 0 and > 2^-25 -> 0x0001).
+        let shift = (-14 - unbiased) as u32;
+        let full_mant = mant | (1u64 << 52);
+        let total_shift = 42 + shift;
+        let half = 1u64 << (total_shift - 1);
+        let rem_mask = (1u64 << total_shift) - 1;
+        let rem = full_mant & rem_mask;
+        let mut hmant = full_mant >> total_shift;
+        if rem > half || (rem == half && (hmant & 1) != 0) {
+            hmant += 1;
+        }
+        return sign | (hmant as u16);
+    }
+    let hexp = (unbiased + 15) as u32;
+    let rem_mask = (1u64 << 42) - 1;
+    let half = 1u64 << 41;
+    let rem = mant & rem_mask;
+    let mut hmant = mant >> 42;
+    if rem > half || (rem == half && (hmant & 1) != 0) {
+        hmant += 1;
+        if hmant == 0x0400 {
+            if hexp + 1 >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | (((hexp + 1) << 10) as u16);
+        }
+    }
+    sign | ((hexp << 10) as u16) | (hmant as u16)
+}
+
 /// Convert `f32` to IEEE-754 binary16 bits (round-to-nearest-even).
+#[cfg(test)]
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -604,6 +657,7 @@ impl SpirvModule {
         let mut cur_func: Option<SpirvFunction> = None;
         let mut cur_block: Option<SpirvBlock> = None;
         let mut untyped_ptr_types: HashSet<u32> = HashSet::new();
+        let mut has_untyped_ops = false;
         let mut max_seen_id: u32 = 0;
 
         for inst_res in view.instructions() {
@@ -863,6 +917,13 @@ impl SpirvModule {
                     }
                 }
                 Op::TypeUntypedPointerKHR if ops.len() >= 2 => {
+                    if !module.untyped_pointers {
+                        return Err(SpirvDecodeError::InvalidUntypedPointer {
+                            id: ops[0],
+                            reason:
+                                "OpTypeUntypedPointerKHR requires UntypedPointersKHR capability",
+                        });
+                    }
                     let Some(sc) = StorageClass::from_u32(ops[1]) else {
                         return Err(SpirvDecodeError::InvalidUntypedPointer {
                             id: ops[0],
@@ -977,6 +1038,13 @@ impl SpirvModule {
                     let sc = StorageClass::from_u32(ops[2]).unwrap_or(StorageClass::Function);
                     // An untyped variable has its Data Type before the initializer.
                     let (pointee_ty, init) = if inst.op == Op::UntypedVariableKHR {
+                        if !module.untyped_pointers {
+                            return Err(SpirvDecodeError::InvalidUntypedPointer {
+                                id,
+                                reason:
+                                    "OpUntypedVariableKHR requires UntypedPointersKHR capability",
+                            });
+                        }
                         if !untyped_ptr_types.contains(&ptr_ty) {
                             return Err(SpirvDecodeError::InvalidUntypedPointer {
                                 id,
@@ -1125,6 +1193,16 @@ impl SpirvModule {
                     }
                 }
                 _ => {
+                    if matches!(
+                        inst.op,
+                        Op::UntypedAccessChainKHR
+                            | Op::UntypedInBoundsAccessChainKHR
+                            | Op::UntypedPtrAccessChainKHR
+                            | Op::UntypedInBoundsPtrAccessChainKHR
+                            | Op::UntypedArrayLengthKHR
+                    ) {
+                        has_untyped_ops = true;
+                    }
                     if let (Some(rid), Some(rty)) = (inst.result_id(), inst.result_type()) {
                         val_types.insert(rid, rty);
                     }
@@ -1406,7 +1484,12 @@ impl SpirvModule {
                 var.decorations = d.clone();
             }
         }
-        untyped::lower_untyped_pointers(&mut module, &untyped_ptr_types, max_seen_id)?;
+        untyped::lower_untyped_pointers(
+            &mut module,
+            &untyped_ptr_types,
+            has_untyped_ops,
+            max_seen_id,
+        )?;
 
         Ok(module)
     }
@@ -1816,7 +1899,7 @@ impl SpirvModule {
         };
         let make_float = |v: f64| {
             let bits = match res_type {
-                SpirvType::Float { width: 16 } => f32_to_f16_bits(v as f32) as u64,
+                SpirvType::Float { width: 16 } => f64_to_f16_bits(v) as u64,
                 SpirvType::Float { width: 64 } => v.to_bits(),
                 _ => (v as f32).to_bits() as u64,
             };
@@ -1880,7 +1963,7 @@ impl SpirvModule {
             Op::ConvertSToF if !args.is_empty() && res_is_float => {
                 let v = self.const_as_i64(args[0])?;
                 let bits = match res_type {
-                    SpirvType::Float { width: 16 } => f32_to_f16_bits(v as f32) as u64,
+                    SpirvType::Float { width: 16 } => f64_to_f16_bits(v as f64) as u64,
                     SpirvType::Float { width: 64 } => (v as f64).to_bits(),
                     _ => (v as f32).to_bits() as u64,
                 };
@@ -1892,7 +1975,7 @@ impl SpirvModule {
             Op::ConvertUToF if !args.is_empty() && res_is_float => {
                 let v = self.const_as_u64(args[0])?;
                 let bits = match res_type {
-                    SpirvType::Float { width: 16 } => f32_to_f16_bits(v as f32) as u64,
+                    SpirvType::Float { width: 16 } => f64_to_f16_bits(v as f64) as u64,
                     SpirvType::Float { width: 64 } => (v as f64).to_bits(),
                     _ => (v as f32).to_bits() as u64,
                 };
@@ -2880,7 +2963,9 @@ impl SpirvModule {
                                 storage_class: sc2,
                                 pointee_ty: pt2,
                             }),
-                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                        ) if sc1 == sc2
+                            && (pt1 == pt2
+                                || (*pt2 == untyped::UNTYPED_POINTEE && self.untyped_pointers))
                     );
                 if !ok {
                     return Err(SpirvValidationError::TypeMismatch {
@@ -2903,7 +2988,9 @@ impl SpirvModule {
                                 storage_class: sc2,
                                 pointee_ty: pt2,
                             }),
-                        ) if sc1 == sc2 && (pt1 == pt2 || *pt2 == untyped::UNTYPED_POINTEE)
+                        ) if sc1 == sc2
+                            && (pt1 == pt2
+                                || (*pt2 == untyped::UNTYPED_POINTEE && self.untyped_pointers))
                     );
                 if !ok {
                     return Err(SpirvValidationError::TypeMismatch {
@@ -7202,5 +7289,86 @@ mod tests {
         );
         let m_local_small = SpirvModule::from_words(&build_local(2)).expect("parse local rq 2");
         assert_eq!(m_local_small.validate_for_jit(), Ok(()));
+    }
+
+    #[test]
+    fn f64_to_f16_spec_const_single_rounds_without_double_rounding() {
+        // Double-rounding traps where `v as f32` rounds to an f16 midpoint, causing
+        // `f32_to_f16_bits(v as f32)` to round a second time into the wrong half-float:
+        // 1. `1.0 + 2^-10 + 2^-11 - 2^-35`: strictly < midpoint between 0x3C01 and 0x3C02 -> 0x3C01.
+        let trap_normal = f64::from_bits(0x3FF0_05FF_FFFF_F000);
+        assert_eq!(f32_to_f16_bits(trap_normal as f32), 0x3C02);
+        assert_eq!(f64_to_f16_bits(trap_normal), 0x3C01);
+        // 2. `2^-25 + 2^-77`: strictly > subnormal midpoint 2^-25 -> 0x0001 (not 0x0000).
+        let trap_sub = f64::from_bits(0x3E60_0000_0000_0001);
+        assert_eq!(f32_to_f16_bits(trap_sub as f32), 0x0000);
+        assert_eq!(f64_to_f16_bits(trap_sub), 0x0001);
+        // 3. Exact subnormal midpoint `2^-25` ties to even -> 0x0000; max subnormal + half ULP -> 0x0400.
+        assert_eq!(f64_to_f16_bits(2.0f64.powi(-25)), 0x0000);
+        assert_eq!(f64_to_f16_bits(2.0f64.powi(-14) - 2.0f64.powi(-25)), 0x0400);
+        // 4. `65520.0 - 2^-30`: strictly < overflow threshold 65520 -> 0x7BFF (not +Inf 0x7C00).
+        let trap_max = f64::from_bits(0x40EF_FDFF_FFFF_FFFF);
+        assert_eq!(f32_to_f16_bits(trap_max as f32), 0x7C00);
+        assert_eq!(f64_to_f16_bits(trap_max), 0x7BFF);
+
+        // End-to-end SpecConstantOp OpFConvert f64 -> f16.
+        let mut w = base_header(16);
+        w.extend(mk_inst(Op::TypeFloat, &[1, 64]));
+        w.extend(mk_inst(Op::TypeFloat, &[2, 16]));
+        let lo = trap_normal.to_bits() as u32;
+        let hi = (trap_normal.to_bits() >> 32) as u32;
+        w.extend(mk_inst(Op::SpecConstant, &[1, 3, lo, hi]));
+        w.extend(mk_inst(Op::SpecConstantOp, &[2, 4, Op::FConvert as u32, 3]));
+        let m = SpirvModule::from_words(&w).expect("parse f64->f16 spec op");
+        assert!(matches!(
+            m.consts.get(&4),
+            Some(SpirvConst::Scalar {
+                ty_id: 2,
+                bits: 0x3C01
+            })
+        ));
+    }
+
+    #[test]
+    fn untyped_pointer_ops_require_capability_and_reject_orphan_access_chains() {
+        // 1. OpTypeUntypedPointerKHR without OpCapability UntypedPointersKHR must be rejected.
+        let mut w_no_cap = base_header(16);
+        w_no_cap.extend(mk_inst(
+            Op::TypeUntypedPointerKHR,
+            &[1, StorageClass::StorageBuffer as u32],
+        ));
+        assert!(matches!(
+            SpirvModule::from_words(&w_no_cap),
+            Err(SpirvDecodeError::InvalidUntypedPointer { .. })
+        ));
+
+        // 2. OpUntypedAccessChainKHR without any OpTypeUntypedPointerKHR must still be rejected
+        //    (must not early-return when `untyped_types.is_empty()`).
+        let mut w_orphan = base_header(20);
+        w_orphan.extend(mk_inst(
+            Op::Capability,
+            &[Capability::UntypedPointersKHR as u32],
+        ));
+        w_orphan.extend(mk_inst(Op::TypeVoid, &[1]));
+        w_orphan.extend(mk_inst(Op::TypeFunction, &[2, 1]));
+        w_orphan.extend(mk_inst(Op::TypeInt, &[3, 32, 0]));
+        w_orphan.extend(mk_inst(
+            Op::TypePointer,
+            &[4, StorageClass::StorageBuffer as u32, 3],
+        ));
+        w_orphan.extend(mk_inst(Op::Constant, &[3, 5, 0]));
+        w_orphan.extend(mk_inst(
+            Op::Variable,
+            &[4, 6, StorageClass::StorageBuffer as u32],
+        ));
+        w_orphan.extend(mk_inst(Op::Function, &[1, 7, 0, 2]));
+        w_orphan.extend(mk_inst(Op::Label, &[8]));
+        w_orphan.extend(mk_inst(Op::UntypedAccessChainKHR, &[4, 9, 3, 6]));
+        w_orphan.extend(mk_inst(Op::Return, &[]));
+        w_orphan.extend(mk_inst(Op::FunctionEnd, &[]));
+        assert!(matches!(
+            SpirvModule::from_words(&w_orphan),
+            Err(SpirvDecodeError::InvalidUntypedPointer { .. })
+        ));
     }
 }

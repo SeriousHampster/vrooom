@@ -582,14 +582,27 @@ pub const fn clipped_polygon_edge_count(poly_n: usize) -> usize {
 
 /// Depth-bias offset shared by the edges or vertices of a clipped polygon, taken from its first
 /// vertex and the fan triangle with the largest screen area. `poly` holds exactly the polygon's
-/// vertices; fewer than 3 define no slope and get no offset.
+/// vertices; when fewer than 3 vertices survive or the polygon has degenerate area, slope is 0
+/// while `depthBiasConstantFactor * r` (clamped by `depthBiasClamp`) is still applied.
 pub fn clipped_polygon_depth_bias(
     poly: &[ClipVertex],
     viewport: &Viewport,
     rast_opts: &RasterOptions,
 ) -> f32 {
-    if !rast_opts.depth_bias_enable || poly.len() < 3 {
+    if !rast_opts.depth_bias_enable || poly.is_empty() {
         return 0.0;
+    }
+    let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
+    let const_only_bias = || {
+        let mut zmax = 0.0f32;
+        for v in poly {
+            let sz = z_bias + (v.pos[2] / v.pos[3]) * z_scale;
+            zmax = zmax.max(sz.abs());
+        }
+        compute_depth_bias_offset(rast_opts, zmax, zmax, zmax, 0.0, 0.0)
+    };
+    if poly.len() < 3 {
+        return const_only_bias();
     }
     let screen = |v: &ClipVertex| {
         (
@@ -616,7 +629,6 @@ pub fn clipped_polygon_depth_bias(
     let (sx2, sy2) = screen(p2);
     let bias_det = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0);
     if bias_det.abs() > 1e-20 {
-        let (z_bias, z_scale) = viewport.ndc_z_bias_scale();
         let sz0 = z_bias + (p0.pos[2] / p0.pos[3]) * z_scale;
         let sz1 = z_bias + (p1.pos[2] / p1.pos[3]) * z_scale;
         let sz2 = z_bias + (p2.pos[2] / p2.pos[3]) * z_scale;
@@ -629,7 +641,7 @@ pub fn clipped_polygon_depth_bias(
         let dz_dy = db1_dy * (sz1 - sz0) + db2_dy * (sz2 - sz0);
         compute_depth_bias_offset(rast_opts, sz0, sz1, sz2, dz_dx, dz_dy)
     } else {
-        0.0
+        const_only_bias()
     }
 }
 

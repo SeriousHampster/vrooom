@@ -731,9 +731,6 @@ pub(super) struct WaveLowerer<'a> {
     /// Deferred zero-init variables for the outermost enclosing loop's `pre_init_blk` (so inner
     /// loops never wipe exited outer lanes on outer iteration 2+).
     pub(super) outer_loop_pre_init_vars: Option<Vec<(Variable, types::Type)>>,
-    /// True while emitting a loop header's non-Phi instructions inside `clif_body` so `define_ssa`
-    /// lane-blends by `exec_mask_var` (preserving exited lanes' last-active values).
-    pub(super) in_loop_hdr_emit: bool,
 }
 
 /// Returns `true` if `OpControlBarrier` has execution scope <= `Scope::Workgroup` (2),
@@ -1236,7 +1233,6 @@ impl<'a> WaveLowerer<'a> {
             emitted_blocks: 0,
             hdr_var_recording: Vec::new(),
             outer_loop_pre_init_vars: None,
-            in_loop_hdr_emit: false,
         }
     }
 
@@ -2408,8 +2404,8 @@ impl<'a> WaveLowerer<'a> {
     }
 
     #[inline(always)]
-    pub(super) fn is_escaping_loop_hdr_def(&self, id: u32) -> bool {
-        self.in_loop_hdr_emit && self.ssa_plan.loop_hdr_escaping_ids.contains(&id)
+    pub(super) fn is_escaping_loop_def(&self, id: u32) -> bool {
+        self.outer_loop_pre_init_vars.is_some() && self.ssa_plan.loop_escaping_ids.contains(&id)
     }
 
     pub(super) fn get_or_build_ssa_plan(&mut self, func: &SpirvFunction) -> Arc<FuncSsaPlan> {
@@ -2521,7 +2517,7 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        let escaping_hdr = self.is_escaping_loop_hdr_def(id);
+        let escaping_loop = self.is_escaping_loop_def(id);
         let comps = val.as_components();
         let vars: Vec<Variable> = match self.ssa_vars.get(&id) {
             Some(SsaBinding::VarScalar(v)) => vec![*v],
@@ -2530,7 +2526,7 @@ impl<'a> WaveLowerer<'a> {
                 let mut declared = Vec::with_capacity(comps.len());
                 for &v in &comps {
                     let vty = self.fb.func.dfg.value_type(v);
-                    declared.push(self.declare_tracked_var_opt_hdr(vty, escaping_hdr));
+                    declared.push(self.declare_tracked_var_opt_hdr(vty, escaping_loop));
                 }
                 let binding = if declared.len() == 1 {
                     SsaBinding::VarScalar(declared[0])
@@ -2541,7 +2537,7 @@ impl<'a> WaveLowerer<'a> {
                 declared
             }
         };
-        if escaping_hdr && vars.len() == comps.len() && !comps.is_empty() {
+        if escaping_loop && vars.len() == comps.len() && !comps.is_empty() {
             let em = self.fb.use_var(self.exec_mask_var);
             let old_vals: Vec<Value> = vars
                 .iter()
@@ -2567,12 +2563,14 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn declare_tracked_var_opt_hdr(
         &mut self,
         vty: types::Type,
-        record_for_hdr: bool,
+        record_for_loop: bool,
     ) -> Variable {
         let var = self.fb.declare_var(vty);
-        if record_for_hdr {
+        if record_for_loop {
             if let Some(rec) = self.hdr_var_recording.last_mut() {
                 rec.push((var, vty));
+            } else if let Some(outer_vars) = self.outer_loop_pre_init_vars.as_mut() {
+                outer_vars.push((var, vty));
             }
         }
         if self.has_barrier_coroutine {
@@ -2661,7 +2659,7 @@ impl<'a> WaveLowerer<'a> {
     /// Cranelift SSA builds valid loop phis, and lane-blending by `exec_mask_var` during
     /// `in_loop_hdr_emit` so exited lanes preserve their last-active pointers.
     pub(super) fn define_ptr(&mut self, res_id: u32, res_ty: u32, ptr: PtrVal) {
-        let blend = self.is_escaping_loop_hdr_def(res_id);
+        let blend = self.is_escaping_loop_def(res_id);
         let is_bda = matches!(
             self.spv.types.get(&res_ty),
             Some(SpirvType::Pointer {
@@ -3301,7 +3299,7 @@ impl<'a> WaveLowerer<'a> {
         is_image: bool,
         is_readonly: bool,
     ) {
-        let blend = self.is_escaping_loop_hdr_def(res_id);
+        let blend = self.is_escaping_loop_def(res_id);
         if let Some(PtrVal::RawAddr {
             addrs: prev_a,
             bounds: prev_b,

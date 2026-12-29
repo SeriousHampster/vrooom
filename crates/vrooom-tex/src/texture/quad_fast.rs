@@ -311,6 +311,7 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_swizzled<
     const BGRA: bool,
     const SRGB: bool,
     const LINEAR: bool,
+    const CACHED: bool,
 >(
     desc: *const DescriptorTable,
     img_sb: u32,
@@ -328,7 +329,11 @@ pub unsafe extern "C" fn vrooom_sample_2d_single_mip_swizzled<
     crate::hist::record_quad_sample(crate::hist::SamplePath::QuadSimd, img, samp, flags);
     let u = &*(u4 as *const [f32; 4]);
     let v = &*(v4 as *const [f32; 4]);
-    let soa = sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, 0, 0, u, v, LINEAR);
+    let soa = if CACHED {
+        sample_quad_rgba8_cached_soa::<BGRA, SRGB>(img, samp, 0, 0, u, v, LINEAR)
+    } else {
+        sample_quad_rgba8_level_soa::<BGRA, SRGB>(img, samp, 0, 0, u, v, LINEAR)
+    };
     store_soa_quad(out_rgba4, &apply_swizzle_soa(&soa, img.swizzle));
 }
 

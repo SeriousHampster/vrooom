@@ -1652,14 +1652,11 @@ fn compile_stage_internal(
         hsig.returns.push(AbiParam::new(types::I32));
 
         let hname = format!("{export_name}_h{hfid}");
-        let h_clif_id = jit_module
-            .declare_function(&hname, Linkage::Local, &hsig)
-            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
-        ctx.func.signature = hsig;
+        ctx.func.signature = hsig.clone();
         if dump_asm {
             ctx.set_disasm(true);
         }
-        {
+        let lower_res = {
             let fb = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
             let math_refs = import_math_helpers(&mut jit_module, fb.func, &math_helpers);
             let mut h_refs = HashMap::with_capacity(outlined_func_ids.len());
@@ -1690,26 +1687,52 @@ fn compile_stage_internal(
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
-            lowerer.emit_outlined_helper(spec)?;
-            if let Some(t0) = t_lower {
-                eprintln!(
-                    "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
-                    t0.elapsed().as_secs_f64() * 1000.0,
-                    lowerer.fb.func.layout.blocks().count(),
-                    lowerer.fb.func.dfg.num_values(),
-                );
+            let res = lowerer.emit_outlined_helper(spec);
+            if res.is_ok() {
+                if let Some(t0) = t_lower {
+                    eprintln!(
+                        "[vrooom-prof]   lower helper ({hname}): {:.2} ms | blocks={} vals={}",
+                        t0.elapsed().as_secs_f64() * 1000.0,
+                        lowerer.fb.func.layout.blocks().count(),
+                        lowerer.fb.func.dfg.num_values(),
+                    );
+                }
+                lowerer.fb.finalize(target_cfg);
             }
-            lowerer.fb.finalize(target_cfg);
+            res
+        };
+        match lower_res {
+            Ok(()) => {}
+            Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
+            Err(_) => {
+                // Outlining is purely an optimization; fall back to standard inline emission
+                // for this helper if outlined lowering fails (e.g. dead/unreachable helper or
+                // outlining-only restriction) instead of aborting the whole shader.
+                jit_module.clear_context(&mut ctx);
+                fb_ctx = FunctionBuilderContext::new();
+                continue;
+            }
         }
+        let h_clif_id = jit_module
+            .declare_function(&hname, Linkage::Local, &hsig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
         peak_clif_values = peak_clif_values.max(ctx.func.dfg.num_values());
-        define_optimized_function(
+        match define_optimized_function(
             &mut jit_module,
             h_clif_id,
             &mut ctx,
             ptr_ty,
             spv.uses_float_controls,
             &hname,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(e @ CompileError::OutOfMemory(_)) => return Err(e),
+            Err(_) => {
+                jit_module.clear_context(&mut ctx);
+                fb_ctx = FunctionBuilderContext::new();
+                continue;
+            }
+        }
         if dump_asm {
             if let Some(vcode) = ctx.compiled_code().and_then(|c| c.vcode.as_deref()) {
                 eprintln!("=== VROOOM ASM: {hname} ===\n{vcode}");
@@ -1778,7 +1801,7 @@ fn compile_stage_internal(
             let esc_cnt: usize = lowerer
                 .func_ssa_plans
                 .values()
-                .map(|p| p.loop_hdr_escaping_ids.len())
+                .map(|p| p.loop_escaping_ids.len())
                 .sum();
             eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
@@ -1913,7 +1936,7 @@ fn compile_stage_internal(
                 let esc_cnt: usize = lowerer
                     .func_ssa_plans
                     .values()
-                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .map(|p| p.loop_escaping_ids.len())
                     .sum();
                 eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",
@@ -2000,7 +2023,7 @@ fn compile_stage_internal(
                 let esc_cnt: usize = lowerer
                     .func_ssa_plans
                     .values()
-                    .map(|p| p.loop_hdr_escaping_ids.len())
+                    .map(|p| p.loop_escaping_ids.len())
                     .sum();
                 eprintln!(
                 "[vrooom-prof]   lower ({export_name}): {:.2} ms | blocks={} vals={} direct_ok={} lh_esc={}",

@@ -1838,6 +1838,45 @@ mod tests {
         // Polygons without area: collinear, and repeating non-adjacent vertices.
         assert_eq!(bias(&[a, at(4.0, 4.0, 0.5), at(8.0, 8.0, 0.9)]), 0.0);
         assert_eq!(bias(&[a, d, a, d]), 0.0);
+
+        // Constant depth bias MUST still apply when clipping leaves a single point (len == 1),
+        // a 2-vertex segment (len == 2), or a degenerate/collinear polygon (both fixed-point
+        // depth_res_r and D32_SFLOAT depth_res_r == 0.0, respecting depth_bias_clamp).
+        let const_opts = RasterOptions {
+            depth_bias_enable: true,
+            depth_bias_constant: 2.0,
+            depth_bias_slope: 1.0,
+            depth_res_r: 1.0 / 65535.0,
+            ..Default::default()
+        };
+        assert_eq!(clipped_polygon_depth_bias(&[], &vp, &const_opts), 0.0);
+        let expected_const = 2.0 / 65535.0;
+        assert_eq!(
+            clipped_polygon_depth_bias(&[buf[0]], &vp, &const_opts),
+            expected_const
+        );
+        assert_eq!(
+            clipped_polygon_depth_bias(&buf[..2], &vp, &const_opts),
+            expected_const
+        );
+        assert_eq!(
+            clipped_polygon_depth_bias(
+                &[a, at(4.0, 4.0, 0.5), at(8.0, 8.0, 0.9)],
+                &vp,
+                &const_opts
+            ),
+            expected_const
+        );
+        // D32_SFLOAT (`depth_res_r == 0.0`) computes `r` from vertex depth `z`, and respects clamp.
+        let float_opts = RasterOptions {
+            depth_bias_enable: true,
+            depth_bias_constant: 4.0,
+            depth_bias_clamp: 1e-6,
+            depth_res_r: 0.0,
+            ..Default::default()
+        };
+        let b_pt = clipped_polygon_depth_bias(&[at(8.0, 8.0, 0.5)], &vp, &float_opts);
+        assert!(b_pt > 0.0 && b_pt <= 1e-6, "got {b_pt}");
     }
 
     #[test]

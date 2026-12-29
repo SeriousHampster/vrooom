@@ -13189,4 +13189,118 @@ pub(super) mod shader_clock {
             "barrier-free helper loop must compute exact escaping header sum across outer barrier iterations"
         );
     }
+
+    #[test]
+    fn non_header_loop_body_escaping_ssa_and_ptr_preserve_exited_lanes() {
+        // Loop where the header unconditionally branches to a body block, and the body block
+        // defines both an SSA value (`%val = (i + 1) * 10 + lane`) and a buffer pointer
+        // (`&in_buf[i * 4 + lane]`) that dominate the loop merge and are used after the loop.
+        // Lanes exit on different iterations (lane k exits when i == k).
+        // Exited lanes must preserve the SSA value and pointer computed on their exit iteration.
+        let mut w = vec![vrooom_spirv::SPIRV_MAGIC, 0x0001_0500, 0, 100, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1])); // Logical GLSL450
+        w.extend(spv_inst(
+            Op::EntryPoint,
+            &[5, 40, 0x6e69_616d, 0, 20, 21, 22],
+        ));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+        w.extend(spv_inst(Op::Decorate, &[10, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[20, 34, 0])); // out: set 0, binding 0
+        w.extend(spv_inst(Op::Decorate, &[20, 33, 0]));
+        w.extend(spv_inst(Op::Decorate, &[22, 34, 0])); // in_buf: set 0, binding 1
+        w.extend(spv_inst(Op::Decorate, &[22, 33, 1]));
+        w.extend(spv_inst(
+            Op::Decorate,
+            &[21, 11, BuiltIn::LocalInvocationIndex as u32],
+        ));
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0]));
+        w.extend(spv_inst(Op::TypeBool, &[4]));
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0]));
+        w.extend(spv_inst(Op::Constant, &[3, 6, 1]));
+        w.extend(spv_inst(Op::Constant, &[3, 7, 4]));
+        w.extend(spv_inst(Op::Constant, &[3, 8, 10]));
+        w.extend(spv_inst(Op::Constant, &[3, 9, 1000]));
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[10, 3]));
+        w.extend(spv_inst(Op::TypeStruct, &[11, 10]));
+        w.extend(spv_inst(Op::TypePointer, &[12, 12, 11]));
+        w.extend(spv_inst(Op::TypePointer, &[13, 12, 3]));
+        w.extend(spv_inst(Op::TypePointer, &[14, 1, 3]));
+        w.extend(spv_inst(Op::Variable, &[12, 20, 12])); // out
+        w.extend(spv_inst(Op::Variable, &[14, 21, 1])); // lane
+        w.extend(spv_inst(Op::Variable, &[12, 22, 12])); // in_buf
+
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        w.extend(spv_inst(Op::Load, &[3, 42, 21])); // lane = 0..3
+        w.extend(spv_inst(Op::Branch, &[43]));
+
+        // Loop header (43): Phi + LoopMerge + unconditional branch to body (44).
+        w.extend(spv_inst(Op::Label, &[43]));
+        w.extend(spv_inst(Op::Phi, &[3, 45, 5, 41, 56, 48])); // i
+        w.extend(spv_inst(Op::LoopMerge, &[49, 48, 0]));
+        w.extend(spv_inst(Op::Branch, &[44]));
+
+        // Non-header body (44): defines escaping SSA %52 and escaping pointer %54.
+        w.extend(spv_inst(Op::Label, &[44]));
+        w.extend(spv_inst(Op::IAdd, &[3, 50, 45, 6])); // i + 1
+        w.extend(spv_inst(Op::IMul, &[3, 51, 50, 8])); // (i + 1) * 10
+        w.extend(spv_inst(Op::IAdd, &[3, 52, 51, 42])); // %val = (i + 1) * 10 + lane
+        w.extend(spv_inst(Op::IMul, &[3, 53, 45, 7])); // i * 4
+        w.extend(spv_inst(Op::IAdd, &[3, 57, 53, 42])); // i * 4 + lane
+        w.extend(spv_inst(Op::AccessChain, &[13, 54, 22, 5, 57])); // &in_buf[i * 4 + lane]
+        w.extend(spv_inst(Op::ULessThan, &[4, 55, 45, 42])); // i < lane
+        w.extend(spv_inst(Op::BranchConditional, &[55, 48, 49]));
+
+        // Continue block (48).
+        w.extend(spv_inst(Op::Label, &[48]));
+        w.extend(spv_inst(Op::IAdd, &[3, 56, 45, 6])); // i + 1
+        w.extend(spv_inst(Op::Branch, &[43]));
+
+        // Merge block (49): uses escaping %52 and %54 after divergent loop exit.
+        w.extend(spv_inst(Op::Label, &[49]));
+        w.extend(spv_inst(Op::Load, &[3, 58, 54])); // in_buf[exit_i * 4 + lane]
+        w.extend(spv_inst(Op::IMul, &[3, 59, 58, 9])); // loaded * 1000
+        w.extend(spv_inst(Op::IAdd, &[3, 60, 59, 52])); // loaded * 1000 + %val
+        w.extend(spv_inst(Op::AccessChain, &[13, 61, 20, 5, 42]));
+        w.extend(spv_inst(Op::Store, &[61, 60]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main")
+            .expect("non-header loop body escaping SSA/ptr must compile and verify");
+        let in_buf: [u32; 16] = core::array::from_fn(|idx| (idx as u32) + 1);
+        let mut out = [0u32; 4];
+        let mut desc = DescriptorTable::default();
+        desc.buffers[0][0] = DescriptorBufferBinding {
+            ptr: out.as_mut_ptr().cast(),
+            size: std::mem::size_of_val(&out) as u64,
+        };
+        desc.buffers[0][1] = DescriptorBufferBinding {
+            ptr: in_buf.as_ptr() as *mut u8,
+            size: std::mem::size_of_val(&in_buf) as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        // lane 0: exit_i=0 -> in_buf[0]=1,  val=10 -> 1010
+        // lane 1: exit_i=1 -> in_buf[5]=6,  val=21 -> 6021
+        // lane 2: exit_i=2 -> in_buf[10]=11, val=32 -> 11032
+        // lane 3: exit_i=3 -> in_buf[15]=16, val=43 -> 16043
+        assert_eq!(
+            out,
+            [1010, 6021, 11032, 16043],
+            "exited lanes must keep escaping non-header loop body SSA values and pointers"
+        );
+    }
 }

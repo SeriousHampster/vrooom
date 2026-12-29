@@ -4336,11 +4336,9 @@ impl<'a> WaveLowerer<'a> {
                 };
                 // A loop runs this again for the lanes still inside, so only active lanes may
                 // take the new value: a lane that left keeps its own last read. `define_ssa`
-                // blends only the reads that `declare_loop_clock_reads` marked; any other read
-                // is a plain SSA definition.
-                let outer = core::mem::replace(&mut self.in_loop_hdr_emit, true);
+                // blends whenever inside a loop and listed in `loop_escaping_ids` (populated by
+                // `declare_loop_clock_reads`); outside a loop it is a plain SSA definition.
                 self.define_ssa(rid, rt, SimdVal::Vector(comps));
-                self.in_loop_hdr_emit = outer;
                 Ok(())
             }
             Op::AssumeTrueKHR => Ok(()),

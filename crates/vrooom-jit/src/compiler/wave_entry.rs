@@ -2860,20 +2860,10 @@ impl<'a> WaveLowerer<'a> {
                         let s = &plan.samples[s_idx];
                         let slot = slots[s_idx];
                         let req_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
-                        let iset = (s.img_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                        let ibind = (s.img_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                        let sset = (s.samp_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                        let sbind = (s.samp_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                        let img_off = (offset_of!(DescriptorTable, images)
-                            + (iset * MAX_BINDINGS_PER_SET + ibind)
-                                * core::mem::size_of::<DescriptorImageBinding>())
-                            as i64;
-                        let samp_off = (offset_of!(DescriptorTable, samplers)
-                            + (sset * MAX_BINDINGS_PER_SET + sbind)
-                                * core::mem::size_of::<DescriptorSamplerBinding>())
-                            as i64;
-                        let img_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, img_off);
-                        let samp_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, samp_off);
+                        let (img_ptr, _) =
+                            self.emit_static_img_ptr(s.img_set as u32, s.img_binding);
+                        let (samp_ptr, _) =
+                            self.emit_static_samp_ptr(s.samp_set as u32, s.samp_binding);
                         let flags_v = self.fb.ins().iconst(types::I32, s.flags as i64);
                         let lod_off_v = self.fb.ins().f32const(s.uniform_lod_offset.unwrap_or(0.0));
                         self.fb.ins().store(
@@ -3207,20 +3197,8 @@ impl<'a> WaveLowerer<'a> {
                 let s = &plan.samples[s_idx];
                 let slot = slots[s_idx];
                 let req_ptr = self.fb.ins().stack_addr(self.ptr_ty, slot, 0);
-                let iset = (s.img_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                let ibind = (s.img_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                let sset = (s.samp_set as usize).min(MAX_DESCRIPTOR_SETS - 1);
-                let sbind = (s.samp_binding as usize).min(MAX_BINDINGS_PER_SET - 1);
-                let img_off = (offset_of!(DescriptorTable, images)
-                    + (iset * MAX_BINDINGS_PER_SET + ibind)
-                        * core::mem::size_of::<DescriptorImageBinding>())
-                    as i64;
-                let samp_off = (offset_of!(DescriptorTable, samplers)
-                    + (sset * MAX_BINDINGS_PER_SET + sbind)
-                        * core::mem::size_of::<DescriptorSamplerBinding>())
-                    as i64;
-                let img_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, img_off);
-                let samp_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, samp_off);
+                let (img_ptr, _) = self.emit_static_img_ptr(s.img_set as u32, s.img_binding);
+                let (samp_ptr, _) = self.emit_static_samp_ptr(s.samp_set as u32, s.samp_binding);
                 let flags_v = self.fb.ins().iconst(types::I32, s.flags as i64);
                 let lod_off_v = self.fb.ins().f32const(s.uniform_lod_offset.unwrap_or(0.0));
                 self.fb

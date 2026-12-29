@@ -39,8 +39,9 @@ use cranelift_module::{Linkage, Module, ModuleError};
 use crate::compiler::CompileError;
 use crate::jit_arena::{cached_native_isa, JitArenaPool, JitCodeLease, Sha256};
 use crate::runtime::{
-    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, WaveSampleFn,
-    IMG_CHROMA_UNCACHED_RO, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    empty_img_dir_ptr, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, WaveSampleFn, DESC_PAGE_MASK, DESC_PAGE_SHIFT, IMG_CHROMA_UNCACHED_RO,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
 };
 use crate::shared_cache::SharedCachePool;
 use crate::texture::{
@@ -82,9 +83,9 @@ const VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE: u32 = 4;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SampleSiteDesc {
     pub img_set: u8,
-    pub img_binding: u8,
+    pub img_binding: u32,
     pub samp_set: u8,
-    pub samp_binding: u8,
+    pub samp_binding: u32,
     pub is_explicit_lod: bool,
     pub is_dref: bool,
     pub is_arrayed: bool,
@@ -1059,26 +1060,66 @@ fn build_cranelift_sampler_kernel(
 
         let flags = MemFlagsData::trusted();
 
-        // Validate `iset < MAX_DESCRIPTOR_SETS` and `ibind < MAX_BINDINGS_PER_SET` before
-        // indexing `&desc.images[iset][ibind]` so OOB descriptors never alias slot 15 / set 7.
+        // Validate `iset < MAX_DESCRIPTOR_SETS` and resolve either paged `set_ext[iset].images_dir`
+        // (supporting arbitrary bindless bindings `0..1M`) or inline `desc.images[iset][ibind]`.
         let iset = fb.ins().ushr_imm_u(img_sb, 24);
         let ibind = fb.ins().band_imm_u(img_sb, 0x00FF_FFFF);
         let set_ok = fb
             .ins()
             .icmp_imm_u(IntCC::UnsignedLessThan, iset, MAX_DESCRIPTOR_SETS as i64);
-        let bind_ok =
-            fb.ins()
-                .icmp_imm_u(IntCC::UnsignedLessThan, ibind, MAX_BINDINGS_PER_SET as i64);
-        let sb_ok = fb.ins().band(set_ok, bind_ok);
         let null_blk = fb.create_block();
         let lookup_blk = fb.create_block();
         let body_blk = fb.create_block();
-        fb.ins().brif(sb_ok, lookup_blk, &[], null_blk, &[]);
+        fb.ins().brif(set_ok, lookup_blk, &[], null_blk, &[]);
 
         fb.switch_to_block(lookup_blk);
         fb.seal_block(lookup_blk);
+        let iset64 = fb.ins().uextend(types::I64, iset);
+        let ext_entry_off = fb
+            .ins()
+            .imul_imm_u(iset64, core::mem::size_of::<DescriptorSetExt>() as i64);
+        let ext_base = fb
+            .ins()
+            .iadd_imm_u(desc_ptr, offset_of!(DescriptorTable, set_ext) as i64);
+        let ext_ptr = fb.ins().iadd(ext_base, ext_entry_off);
+        let ext_dir = fb.ins().load(
+            ptr_ty,
+            flags,
+            ext_ptr,
+            offset_of!(DescriptorSetExt, images_dir) as i32,
+        );
+        let ext_len = fb.ins().load(
+            types::I32,
+            flags,
+            ext_ptr,
+            offset_of!(DescriptorSetExt, images_len) as i32,
+        );
+        let has_ext = fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
+        let inline_len = fb.ins().iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
+        let eff_len = fb.ins().select(has_ext, ext_len, inline_len);
+        let bind_ok = fb.ins().icmp(IntCC::UnsignedLessThan, ibind, eff_len);
+        let zero_i32 = fb.ins().iconst(types::I32, 0);
+        let safe_bind = fb.ins().select(bind_ok, ibind, zero_i32);
+        let page_idx = fb.ins().ushr_imm_u(safe_bind, DESC_PAGE_SHIFT as i64);
+        let slot_in_page = fb.ins().band_imm_u(safe_bind, DESC_PAGE_MASK as i64);
+        let ext_valid = fb.ins().band(has_ext, bind_ok);
+        let empty_dir = fb.ins().iconst(ptr_ty, empty_img_dir_ptr() as usize as i64);
+        let safe_dir = fb.ins().select(ext_valid, ext_dir, empty_dir);
+        let safe_page_idx = fb.ins().select(ext_valid, page_idx, zero_i32);
+        let safe_page_u64 = fb.ins().uextend(types::I64, safe_page_idx);
+        let dir_off = fb.ins().ishl_imm_u(safe_page_u64, 3);
+        let dir_entry = fb.ins().iadd(safe_dir, dir_off);
+        let page_ptr = fb.ins().load(ptr_ty, flags, dir_entry, 0);
+        let slot_u64 = fb.ins().uextend(types::I64, slot_in_page);
+        let ext_elem_off = fb.ins().imul_imm_u(
+            slot_u64,
+            core::mem::size_of::<DescriptorImageBinding>() as i64,
+        );
+        let ext_img_ptr = fb.ins().iadd(page_ptr, ext_elem_off);
+
+        let safe_inline_bind = fb.ins().select(has_ext, zero_i32, safe_bind);
         let idx = fb.ins().imul_imm_u(iset, MAX_BINDINGS_PER_SET as i64);
-        let flat_idx = fb.ins().iadd(idx, ibind);
+        let flat_idx = fb.ins().iadd(idx, safe_inline_bind);
         let flat_idx64 = fb.ins().uextend(types::I64, flat_idx);
         let img_entry_off = fb.ins().imul_imm_u(
             flat_idx64,
@@ -1087,7 +1128,8 @@ fn build_cranelift_sampler_kernel(
         let images_base = fb
             .ins()
             .iadd_imm_u(desc_ptr, offset_of!(DescriptorTable, images) as i64);
-        let img_ptr = fb.ins().iadd(images_base, img_entry_off);
+        let inline_img_ptr = fb.ins().iadd(images_base, img_entry_off);
+        let img_ptr = fb.ins().select(has_ext, ext_img_ptr, inline_img_ptr);
 
         let data_ptr = fb.ins().load(
             ptr_ty,
@@ -1096,7 +1138,8 @@ fn build_cranelift_sampler_kernel(
             offset_of!(DescriptorImageBinding, ptr) as i32,
         );
         let non_null = fb.ins().icmp_imm_u(IntCC::NotEqual, data_ptr, 0);
-        fb.ins().brif(non_null, body_blk, &[], null_blk, &[]);
+        let ok = fb.ins().band(bind_ok, non_null);
+        fb.ins().brif(ok, body_blk, &[], null_blk, &[]);
 
         // A null descriptor returns zero in all four components.
         fb.switch_to_block(null_blk);

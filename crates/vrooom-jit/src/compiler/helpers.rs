@@ -26,6 +26,7 @@ pub(super) struct MathHelperIds {
     pub(super) frexp_exp: FuncId,
     pub(super) ldexp: FuncId,
     pub(super) sample_2d: FuncId,
+    pub(super) sample_2d_uniform_dyn: FuncId,
     pub(super) image_fetch: FuncId,
     pub(super) image_write: FuncId,
     pub(super) image_query_size: FuncId,
@@ -73,6 +74,7 @@ pub(super) struct MathHelperRefs {
     pub(super) frexp_exp: FuncRef,
     pub(super) ldexp: FuncRef,
     pub(super) sample_2d: FuncRef,
+    pub(super) sample_2d_uniform_dyn: FuncRef,
     pub(super) image_fetch: FuncRef,
     pub(super) image_write: FuncRef,
     pub(super) image_query_size: FuncRef,
@@ -276,6 +278,13 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let sample_2d = module
         .declare_function("vrooom_sample_2d_quad", Linkage::Import, &sample_2d_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let sample_2d_uniform_dyn = module
+        .declare_function(
+            "vrooom_sample_2d_quad_uniform_dyn",
+            Linkage::Import,
+            &sample_2d_sig,
+        )
         .map_err(|e| CompileError::Cranelift(e.to_string()))?;
     let image_fetch = module
         .declare_function("vrooom_image_fetch_quad", Linkage::Import, &image_fetch_sig)
@@ -533,6 +542,7 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         frexp_exp,
         ldexp,
         sample_2d,
+        sample_2d_uniform_dyn,
         image_fetch,
         image_write,
         image_query_size,
@@ -593,6 +603,7 @@ pub(super) fn import_math_helpers(
     let frexp_exp = module.declare_func_in_func(ids.frexp_exp, func);
     let ldexp = module.declare_func_in_func(ids.ldexp, func);
     let sample_2d = module.declare_func_in_func(ids.sample_2d, func);
+    let sample_2d_uniform_dyn = module.declare_func_in_func(ids.sample_2d_uniform_dyn, func);
     let image_fetch = module.declare_func_in_func(ids.image_fetch, func);
     let image_write = module.declare_func_in_func(ids.image_write, func);
     let image_query_size = module.declare_func_in_func(ids.image_query_size, func);
@@ -638,6 +649,7 @@ pub(super) fn import_math_helpers(
         frexp_exp,
         ldexp,
         sample_2d,
+        sample_2d_uniform_dyn,
         image_fetch,
         image_write,
         image_query_size,

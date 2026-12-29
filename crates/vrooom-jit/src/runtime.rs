@@ -704,6 +704,18 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         crate::texture::vrooom_sample_2d_quad_nu as *const u8,
     ),
     (
+        "vrooom_sample_2d_quad_uniform_dyn",
+        crate::texture::vrooom_sample_2d_quad_uniform_dyn as *const u8,
+    ),
+    (
+        "vrooom_sample_2d_quad_fast_ptr",
+        crate::texture::vrooom_sample_2d_quad_fast_ptr as *const u8,
+    ),
+    (
+        "vrooom_sample_wave_dynamic",
+        crate::texture::vrooom_sample_wave_dynamic as *const u8,
+    ),
+    (
         "vrooom_image_gather_quad_nu",
         crate::texture::vrooom_image_gather_quad_nu as *const u8,
     ),

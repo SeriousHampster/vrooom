@@ -1570,16 +1570,98 @@ impl<'a> WaveLowerer<'a> {
                         "OpLoad from descriptor array is not permitted".into(),
                     ));
                 }
-                if dyn_binding.is_some() {
-                    // Validate layout arithmetic, then check each element against its lane's range.
+                if let Some(dv) = dyn_binding {
+                    // Validate layout arithmetic, then take the fast single-lookup vectorized
+                    // path whenever all 4 lanes reference the same descriptor index (Cranelift
+                    // folds the branch away completely for compile-time uniform indices).
                     self.typed_mem_byte_extent(res_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor load extent".into(),
                             )
                         })?;
+                    let b_v = self.fb.use_var(dv);
+                    let b0 = self.fb.ins().extractlane(b_v, 0);
+                    let b0_splat = self.fb.ins().splat(types::I32X4, b0);
+                    let diff = self.fb.ins().icmp(IntCC::NotEqual, b_v, b0_splat);
+                    let any_diff = self.fb.ins().vany_true(diff);
+                    let uni_blk = self.fb.create_block();
+                    let div_blk = self.fb.create_block();
+                    let merge_blk = self.fb.create_block();
+                    self.fb.ins().brif(any_diff, div_blk, &[], uni_blk, &[]);
+
+                    self.fb.switch_to_block(uni_blk);
+                    self.maybe_seal(uni_blk);
+                    let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b0);
+                    let uni_val = if let Some(base_off) = const_offset {
+                        if is_readonly_ubo {
+                            if let Some(val) = self.try_emit_uniform_ro_load(
+                                base_ptr,
+                                size_u64,
+                                base_off,
+                                res_ty,
+                                matrix_stride,
+                                row_major,
+                            ) {
+                                val
+                            } else {
+                                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                                self.emit_load_from_mem(
+                                    base_ptr,
+                                    size_u64,
+                                    bo,
+                                    res_ty,
+                                    matrix_stride,
+                                    row_major,
+                                )
+                            }
+                        } else if let Some(val) = self.try_emit_uniform_ssbo_load(
+                            base_ptr,
+                            size_u64,
+                            base_off,
+                            res_ty,
+                            matrix_stride,
+                            row_major,
+                        ) {
+                            val
+                        } else {
+                            let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                            self.emit_load_from_mem(
+                                base_ptr,
+                                size_u64,
+                                bo,
+                                res_ty,
+                                matrix_stride,
+                                row_major,
+                            )
+                        }
+                    } else {
+                        let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                        self.emit_load_from_mem(
+                            base_ptr,
+                            size_u64,
+                            bo,
+                            res_ty,
+                            matrix_stride,
+                            row_major,
+                        )
+                    };
+                    let uni_comps = uni_val.as_components();
+                    for &v in &uni_comps {
+                        let ty = self.fb.func.dfg.value_type(v);
+                        self.fb.append_block_param(merge_blk, ty);
+                    }
+                    let uni_args: Vec<cranelift_codegen::ir::BlockArg> = uni_comps
+                        .iter()
+                        .copied()
+                        .map(cranelift_codegen::ir::BlockArg::Value)
+                        .collect();
+                    self.fb.ins().jump(merge_blk, &uni_args);
+
+                    self.fb.switch_to_block(div_blk);
+                    self.maybe_seal(div_blk);
                     let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
-                    let mut out = Vec::new();
+                    let mut div_comps = Vec::with_capacity(uni_comps.len());
                     self.emit_load_typed_raw(
                         raw_vals,
                         bounds,
@@ -1587,12 +1669,22 @@ impl<'a> WaveLowerer<'a> {
                         res_ty,
                         matrix_stride,
                         row_major,
-                        &mut out,
+                        &mut div_comps,
                     );
-                    return Ok(if out.len() == 1 {
-                        SimdVal::Scalar(out[0])
+                    let div_args: Vec<cranelift_codegen::ir::BlockArg> = div_comps
+                        .iter()
+                        .copied()
+                        .map(cranelift_codegen::ir::BlockArg::Value)
+                        .collect();
+                    self.fb.ins().jump(merge_blk, &div_args);
+
+                    self.fb.switch_to_block(merge_blk);
+                    self.maybe_seal(merge_blk);
+                    let merged: Vec<Value> = self.fb.block_params(merge_blk).to_vec();
+                    return Ok(if merged.len() == 1 {
+                        SimdVal::Scalar(merged[0])
                     } else {
-                        SimdVal::Vector(out)
+                        SimdVal::Vector(merged)
                     });
                 }
                 let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
@@ -4696,14 +4788,45 @@ impl<'a> WaveLowerer<'a> {
                     return Ok(());
                 }
                 self.verify_store_comps_match(pointee_ty, comps, "Buffer")?;
-                if dyn_binding.is_some() {
-                    // Validate layout arithmetic, then check each element against its lane's range.
+                if let Some(dv) = dyn_binding {
+                    // Validate layout arithmetic, then take the fast single-lookup vectorized
+                    // path whenever all 4 lanes reference the same descriptor index.
                     self.typed_mem_byte_extent(pointee_ty, matrix_stride, row_major)
                         .ok_or_else(|| {
                             CompileError::Unsupported(
                                 "unbounded or overflowing dynamic descriptor store extent".into(),
                             )
                         })?;
+                    let b_v = self.fb.use_var(dv);
+                    let b0 = self.fb.ins().extractlane(b_v, 0);
+                    let b0_splat = self.fb.ins().splat(types::I32X4, b0);
+                    let diff = self.fb.ins().icmp(IntCC::NotEqual, b_v, b0_splat);
+                    let any_diff = self.fb.ins().vany_true(diff);
+                    let uni_blk = self.fb.create_block();
+                    let div_blk = self.fb.create_block();
+                    let merge_blk = self.fb.create_block();
+                    self.fb.ins().brif(any_diff, div_blk, &[], uni_blk, &[]);
+
+                    self.fb.switch_to_block(uni_blk);
+                    self.maybe_seal(uni_blk);
+                    let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b0);
+                    let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                    let mut cursor = 0usize;
+                    self.emit_store_typed_mem(
+                        base_ptr,
+                        size_u64,
+                        bo,
+                        0,
+                        pointee_ty,
+                        matrix_stride,
+                        row_major,
+                        comps,
+                        &mut cursor,
+                    )?;
+                    self.fb.ins().jump(merge_blk, &[]);
+
+                    self.fb.switch_to_block(div_blk);
+                    self.maybe_seal(div_blk);
                     let (raw_vals, bounds) = self.emit_ptr_to_raw_addrs_and_bounds(&ptr)?;
                     let mut cursor = 0usize;
                     self.emit_store_typed_raw(
@@ -4716,6 +4839,10 @@ impl<'a> WaveLowerer<'a> {
                         comps,
                         &mut cursor,
                     )?;
+                    self.fb.ins().jump(merge_blk, &[]);
+
+                    self.fb.switch_to_block(merge_blk);
+                    self.maybe_seal(merge_blk);
                 } else {
                     let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);

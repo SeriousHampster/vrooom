@@ -3098,13 +3098,57 @@ pub extern "C" fn vrooom_sample_2d_quad_nu(
     out_rgba4: *mut f32,
 ) {
     unsafe {
+        if out_rgba4.is_null() || img_sb4.is_null() || samp_sb4.is_null() || mask4.is_null() {
+            return;
+        }
+        let isbs = *(img_sb4 as *const [u32; 4]);
+        let ssbs = *(samp_sb4 as *const [u32; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut active_bits = 0u8;
+        let mut first_isb = 0u32;
+        let mut first_ssb = 0u32;
+        let mut all_same = true;
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                if active_bits == 0 {
+                    first_isb = isbs[l];
+                    first_ssb = ssbs[l];
+                } else if isbs[l] != first_isb || ssbs[l] != first_ssb {
+                    all_same = false;
+                }
+                active_bits |= 1u8 << l;
+            }
+        }
+        if active_bits == 0 {
+            core::ptr::write_bytes(out_rgba4, 0, 16);
+            return;
+        }
+        if all_same {
+            // Fast uniform path: zero scratch copies, dispatches directly to portable
+            // `fearless_simd` quad kernels (`sample_2d_quad_fast_resolved`).
+            super::quad_fast::vrooom_sample_2d_quad_uniform_dyn(
+                desc, first_isb, first_ssb, u4, v4, extra4, flags, out_rgba4,
+            );
+            if active_bits != 0xF {
+                for l in 0..4usize {
+                    if (active_bits & (1u8 << l)) == 0 {
+                        for c in 0..4usize {
+                            *out_rgba4.add(c * 4 + l) = 0.0;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         waterfall_quad_nu::<64, 64, 4>(
             img_sb4,
             Some(samp_sb4),
             mask4,
             out_rgba4,
             |isb, ssb, tmp| {
-                vrooom_sample_2d_quad(desc, isb, ssb, u4, v4, extra4, flags, tmp);
+                super::quad_fast::vrooom_sample_2d_quad_uniform_dyn(
+                    desc, isb, ssb, u4, v4, extra4, flags, tmp,
+                );
             },
         );
     }

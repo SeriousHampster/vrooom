@@ -348,9 +348,9 @@ pub(super) struct WaveTexSamplePlan {
     pub(super) result_id: u32,
     pub(super) level: usize,
     pub(super) img_set: u8,
-    pub(super) img_binding: u8,
+    pub(super) img_binding: u32,
     pub(super) samp_set: u8,
-    pub(super) samp_binding: u8,
+    pub(super) samp_binding: u32,
     pub(super) site_desc: SampleSiteDesc,
     pub(super) flags: u32,
     pub(super) uniform_lod_offset: Option<f32>,
@@ -2716,7 +2716,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
     };
     let func_vars: HashSet<u32> = func.local_vars.iter().map(|v| v.id).collect();
     let mut ro_ptrs: HashSet<u32> = HashSet::new();
-    let mut uc_var_binding: HashMap<u32, (u8, u8, u32)> = HashMap::new();
+    let mut uc_var_binding: HashMap<u32, (u8, u32, u32)> = HashMap::new();
     for gv in spv.global_vars.values() {
         let is_ro_sc = match gv.storage_class {
             StorageClass::Input | StorageClass::UniformConstant | StorageClass::PushConstant => {
@@ -2739,16 +2739,13 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 spv.types.get(&gv.pointee_ty),
                 Some(SpirvType::Array { .. } | SpirvType::RuntimeArray { .. })
             );
-            if !is_arr
-                && (set_raw as usize) < MAX_DESCRIPTOR_SETS
-                && (binding_raw as usize) < MAX_BINDINGS_PER_SET
-            {
-                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw as u8, gv.pointee_ty));
+            if !is_arr && (set_raw as usize) < MAX_DESCRIPTOR_SETS {
+                uc_var_binding.insert(gv.id, (set_raw as u8, binding_raw, gv.pointee_ty));
             }
         }
     }
 
-    let mut static_res: HashMap<u32, (u8, u8, u8, u8, u32)> = HashMap::new();
+    let mut static_res: HashMap<u32, (u8, u32, u8, u32, u32)> = HashMap::new();
     let mut id_to_inst: HashMap<u32, usize> = HashMap::new();
     let mut pure_level: HashMap<u32, usize> = HashMap::new();
     let mut func_var_val: HashMap<u32, u32> = HashMap::new();

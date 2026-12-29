@@ -379,19 +379,16 @@ fn resolve_shader_sampler_sites(
         let ibind = site.img_binding as usize;
         let sset = site.samp_set as usize;
         let sbind = site.samp_binding as usize;
-        if iset >= MAX_DESCRIPTOR_SETS
-            || ibind >= MAX_BINDINGS_PER_SET
-            || sset >= MAX_DESCRIPTOR_SETS
-            || sbind >= MAX_BINDINGS_PER_SET
-        {
+        let (Some(img), Some(samp)) = (
+            desc_table.lookup_image(iset, ibind),
+            desc_table.lookup_sampler(sset, sbind),
+        ) else {
             desc_table.site_fns[site_id] =
                 crate::sampler_jit::fallback_specialized_sample as *const () as usize;
             desc_table.site_wave_fns[site_id] =
                 crate::texture::vrooom_sample_wave_fallback as *const () as usize;
             continue;
-        }
-        let img = &desc_table.images[iset][ibind];
-        let samp = &desc_table.samplers[sset][sbind];
+        };
         let key = SamplerCacheKey::from_bindings(img, samp, site);
         let helper = cache.get_or_compile_for_shader(key, shader_refs);
         desc_table.site_fns[site_id] = helper.entry_fn as usize;

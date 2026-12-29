@@ -404,9 +404,7 @@ impl<'a> WaveLowerer<'a> {
             && img_dyn_binding.is_none()
             && samp_dyn_binding.is_none()
             && (img_set as usize) < MAX_DESCRIPTOR_SETS
-            && (img_binding as usize) < MAX_BINDINGS_PER_SET
             && (samp_set as usize) < MAX_DESCRIPTOR_SETS
-            && (samp_binding as usize) < MAX_BINDINGS_PER_SET
             && self.fb.func.dfg.value_type(extra_v) == types::F32X4
             && !crate::texture::kill_tex_enabled();
         if can_inline_lod_rg16f {
@@ -529,6 +527,50 @@ impl<'a> WaveLowerer<'a> {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
+            let img_sb0 = self.fb.ins().extractlane(img_sb4_v, 0);
+            let samp_sb0 = self.fb.ins().extractlane(samp_sb4_v, 0);
+            let img_diff = if img_dyn_binding.is_some() {
+                let s0 = self.fb.ins().splat(types::I32X4, img_sb0);
+                let ne = self.fb.ins().icmp(IntCC::NotEqual, img_sb4_v, s0);
+                self.fb.ins().vany_true(ne)
+            } else {
+                self.fb.ins().iconst(types::I8, 0)
+            };
+            let samp_diff = if samp_dyn_binding.is_some() {
+                let s0 = self.fb.ins().splat(types::I32X4, samp_sb0);
+                let ne = self.fb.ins().icmp(IntCC::NotEqual, samp_sb4_v, s0);
+                self.fb.ins().vany_true(ne)
+            } else {
+                self.fb.ins().iconst(types::I8, 0)
+            };
+            let any_diff = self.fb.ins().bor(img_diff, samp_diff);
+            let no_diff = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+            let all_active = self.fb.ins().vall_true(mask_v);
+            let uniform_fast = self.fb.ins().band(all_active, no_diff);
+            let uni_blk = self.fb.create_block();
+            let nu_blk = self.fb.create_block();
+            let join_blk = self.fb.create_block();
+            self.fb.ins().brif(uniform_fast, uni_blk, &[], nu_blk, &[]);
+
+            self.fb.switch_to_block(uni_blk);
+            self.maybe_seal(uni_blk);
+            self.fb.ins().call(
+                self.math.sample_2d_uniform_dyn,
+                &[
+                    self.desc_table_ptr,
+                    img_sb0,
+                    samp_sb0,
+                    u4_ptr,
+                    v4_ptr,
+                    extra4_ptr,
+                    flags_v,
+                    out_ptr,
+                ],
+            );
+            self.fb.ins().jump(join_blk, &[]);
+
+            self.fb.switch_to_block(nu_blk);
+            self.maybe_seal(nu_blk);
             let img_sb4_ptr = self
                 .fb
                 .ins()
@@ -564,6 +606,10 @@ impl<'a> WaveLowerer<'a> {
                     out_ptr,
                 ],
             );
+            self.fb.ins().jump(join_blk, &[]);
+
+            self.fb.switch_to_block(join_blk);
+            self.maybe_seal(join_blk);
         } else {
             let img_sb_v = self.emit_sb_i32(img_set, img_binding, None);
             let samp_sb_v = self.emit_sb_i32(samp_set, samp_binding, None);
@@ -579,14 +625,12 @@ impl<'a> WaveLowerer<'a> {
             ];
             let site_opt = if (img_set as usize) < MAX_DESCRIPTOR_SETS
                 && (samp_set as usize) < MAX_DESCRIPTOR_SETS
-                && (img_binding as usize) < MAX_BINDINGS_PER_SET
-                && (samp_binding as usize) < MAX_BINDINGS_PER_SET
             {
                 let site_desc = SampleSiteDesc {
                     img_set: img_set as u8,
-                    img_binding: img_binding as u8,
+                    img_binding,
                     samp_set: samp_set as u8,
-                    samp_binding: samp_binding as u8,
+                    samp_binding,
                     is_explicit_lod: is_explicit,
                     is_dref,
                     is_arrayed,
@@ -837,9 +881,7 @@ impl<'a> WaveLowerer<'a> {
             && img_dyn_binding.is_none()
             && samp_dyn_binding.is_none()
             && (img_set as usize) < MAX_DESCRIPTOR_SETS
-            && (img_binding as usize) < MAX_BINDINGS_PER_SET
             && (samp_set as usize) < MAX_DESCRIPTOR_SETS
-            && (samp_binding as usize) < MAX_BINDINGS_PER_SET
             && const_comp_opt.is_some_and(|c| c <= 1)
             && !crate::texture::kill_tex_enabled();
         if can_inline_gather {
@@ -1331,7 +1373,6 @@ impl<'a> WaveLowerer<'a> {
         let is_frag_subpass = is_subpass && self.stage == CompileStage::Fragment;
         let can_inline_fetch = dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
-            && (binding as usize) < MAX_BINDINGS_PER_SET
             && !is_1d
             && !is_3d
             && !is_cube
@@ -1557,7 +1598,6 @@ impl<'a> WaveLowerer<'a> {
         // Checked BEFORE `tex_scratch_slot` stores so the fast path emits zero stack writes!
         let can_inline_write = dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
-            && (binding as usize) < MAX_BINDINGS_PER_SET
             && !is_3d
             && !is_cube
             && !is_arrayed
@@ -3797,9 +3837,9 @@ impl<'a> WaveLowerer<'a> {
             ];
             let site_desc = SampleSiteDesc {
                 img_set: img_set as u8,
-                img_binding: img_binding as u8,
+                img_binding,
                 samp_set: samp_set as u8,
-                samp_binding: samp_binding as u8,
+                samp_binding,
                 is_explicit_lod: true,
                 is_dref: false,
                 is_arrayed: false,
@@ -3863,10 +3903,7 @@ impl<'a> WaveLowerer<'a> {
                 ))
             }
         };
-        if dyn_binding.is_none()
-            && (set as usize) < MAX_DESCRIPTOR_SETS
-            && (binding as usize) < MAX_BINDINGS_PER_SET
-        {
+        if dyn_binding.is_none() && (set as usize) < MAX_DESCRIPTOR_SETS {
             let ro = MemFlagsData::trusted().with_readonly().with_can_move();
             let (img_ptr, valid) = self.emit_static_img_ptr(set, binding);
             let raw = self.fb.ins().uload8(
@@ -3945,7 +3982,6 @@ impl<'a> WaveLowerer<'a> {
         };
         if dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
-            && (binding as usize) < MAX_BINDINGS_PER_SET
             && (levels_only || const_lod_opt.is_some())
         {
             let ro = MemFlagsData::trusted().with_readonly().with_can_move();

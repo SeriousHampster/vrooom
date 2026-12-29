@@ -13296,4 +13296,219 @@ pub(super) mod shader_clock {
             "exited lanes must keep escaping non-header loop body SSA values and pointers"
         );
     }
+
+    #[test]
+    fn phase2_uniform_and_divergent_paged_bindless_buffers_and_static_high_binding_tex() {
+        // Compute shader with a dynamic SSBO array at set 0, binding 0 and an index/output
+        // control SSBO at set 1, binding 0:
+        //   idx = ctrl.indices[lane];
+        //   val = bufs[idx].data[lane];
+        //   bufs[idx].data[lane] = val + 100;
+        //   ctrl.out[lane] = val;
+        let mut w = vec![0x0723_0203u32, 0x0001_0500, 0, 64, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::Capability, &[5301])); // RuntimeDescriptorArray
+        w.extend(spv_inst(Op::Capability, &[5306])); // StorageBufferArrayDynamicIndexing
+        w.extend(spv_inst(Op::Capability, &[5308])); // StorageBufferArrayNonUniformIndexing
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(Op::EntryPoint, &[5, 40, 0x6E69_616D, 0, 21]));
+        w.extend(spv_inst(Op::ExecutionMode, &[40, 17, 4, 1, 1]));
+
+        w.extend(spv_inst(Op::Decorate, &[10, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block (SSBO elem)
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0]));
+        w.extend(spv_inst(Op::Decorate, &[20, 34, 0])); // DescriptorSet 0
+        w.extend(spv_inst(Op::Decorate, &[20, 33, 0])); // Binding 0
+        w.extend(spv_inst(Op::Decorate, &[22, 34, 1])); // DescriptorSet 1
+        w.extend(spv_inst(Op::Decorate, &[22, 33, 0])); // Binding 0
+        w.extend(spv_inst(Op::Decorate, &[21, 11, 27])); // LocalInvocationIndex
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::Constant, &[3, 5, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[3, 6, 4])); // 4u
+        w.extend(spv_inst(Op::Constant, &[3, 7, 100])); // 100u
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[10, 3])); // uint[]
+        w.extend(spv_inst(Op::TypeStruct, &[11, 10])); // struct { uint data[]; }
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[12, 11])); // Buffer[]
+        w.extend(spv_inst(Op::TypePointer, &[13, 12, 12])); // ptr StorageBuffer Buffer[]
+        w.extend(spv_inst(Op::TypePointer, &[14, 12, 11])); // ptr StorageBuffer Buffer
+        w.extend(spv_inst(Op::TypePointer, &[15, 12, 3])); // ptr StorageBuffer u32
+        w.extend(spv_inst(Op::TypePointer, &[16, 1, 3])); // ptr Input u32
+        w.extend(spv_inst(Op::Variable, &[13, 20, 12])); // bufs[]
+        w.extend(spv_inst(Op::Variable, &[16, 21, 1])); // lane
+        w.extend(spv_inst(Op::Variable, &[14, 22, 12])); // ctrl { indices[0..4], out[4..8] }
+
+        w.extend(spv_inst(Op::Function, &[1, 40, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[41]));
+        w.extend(spv_inst(Op::Load, &[3, 42, 21])); // lane
+        w.extend(spv_inst(Op::AccessChain, &[15, 43, 22, 5, 42])); // &ctrl[lane]
+        w.extend(spv_inst(Op::Load, &[3, 44, 43])); // idx = ctrl[lane]
+        w.extend(spv_inst(Op::AccessChain, &[15, 45, 20, 44, 5, 42])); // &bufs[idx].data[lane]
+        w.extend(spv_inst(Op::Load, &[3, 46, 45])); // val
+        w.extend(spv_inst(Op::IAdd, &[3, 47, 46, 7])); // val + 100
+        w.extend(spv_inst(Op::Store, &[45, 47])); // bufs[idx].data[lane] = val + 100
+        w.extend(spv_inst(Op::IAdd, &[3, 48, 42, 6])); // lane + 4
+        w.extend(spv_inst(Op::AccessChain, &[15, 49, 22, 5, 48])); // &ctrl[lane + 4]
+        w.extend(spv_inst(Op::Store, &[49, 46])); // ctrl.out[lane] = val
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let cs = compile_compute_shader(&w, "main").expect("bindless buffer shader must compile");
+
+        let mut buf_p0_slot5 = [10u32, 11, 12, 13];
+        let mut buf_p1_slot300 = [500u32, 501, 502, 503];
+        let mut p0 = vec![DescriptorBufferBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        let mut p1 = vec![DescriptorBufferBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        p0[5] = DescriptorBufferBinding {
+            ptr: buf_p0_slot5.as_mut_ptr().cast(),
+            size: 16,
+        };
+        p1[300 & crate::runtime::DESC_PAGE_MASK] = DescriptorBufferBinding {
+            ptr: buf_p1_slot300.as_mut_ptr().cast(),
+            size: 16,
+        };
+        let buf_dir = [p0.as_ptr(), p1.as_ptr()];
+
+        // 1. Uniform index across all 4 lanes -> Page 1 slot 300 (takes uniform fast path).
+        let mut ctrl = [300u32, 300, 300, 300, 0, 0, 0, 0];
+        let mut desc = DescriptorTable::default();
+        desc.set_ext[0].buffers_dir = buf_dir.as_ptr();
+        desc.set_ext[0].buffers_len = 512;
+        desc.buffers[1][0] = DescriptorBufferBinding {
+            ptr: ctrl.as_mut_ptr().cast(),
+            size: 32,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(&ctrl[4..8], &[500, 501, 502, 503]);
+        assert_eq!(buf_p1_slot300, [600, 601, 602, 603]);
+
+        // 2. Divergent indices across Page 0 (5), Page 1 (300), and OOB (999999).
+        ctrl = [5, 300, 5, 999_999, 0, 0, 0, 0];
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(&ctrl[4..8], &[10, 601, 12, 0]);
+        assert_eq!(buf_p0_slot5, [110, 11, 112, 13]);
+        assert_eq!(buf_p1_slot300, [600, 701, 602, 603]);
+
+        // 3. Fragment shader with static high binding (set 0, binding 300 on Page 1) gets
+        // full SampleSiteDesc + fast SamplerHelperCache specialization + wave-batched sampling.
+        let mut fw = vec![0x0723_0203u32, 0x0001_0500, 0, 48, 0];
+        fw.extend(spv_inst(Op::Capability, &[1])); // Shader
+        fw.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        fw.extend(spv_inst(Op::EntryPoint, &[4, 30, 0x6E69_616D, 0, 21]));
+        fw.extend(spv_inst(Op::ExecutionMode, &[30, 7])); // OriginUpperLeft
+        fw.extend(spv_inst(Op::Decorate, &[20, 34, 0])); // DescriptorSet 0
+        fw.extend(spv_inst(Op::Decorate, &[20, 33, 300])); // Binding 300 (Page 1!)
+        fw.extend(spv_inst(Op::Decorate, &[21, 30, 0])); // Location 0 output
+
+        fw.extend(spv_inst(Op::TypeVoid, &[1]));
+        fw.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        fw.extend(spv_inst(Op::TypeFloat, &[3, 32]));
+        fw.extend(spv_inst(Op::TypeVector, &[4, 3, 2])); // vec2
+        fw.extend(spv_inst(Op::TypeVector, &[5, 3, 4])); // vec4
+        fw.extend(spv_inst(Op::Constant, &[3, 6, 0.5f32.to_bits()]));
+        fw.extend(spv_inst(Op::ConstantComposite, &[4, 7, 6, 6])); // vec2(0.5)
+        fw.extend(spv_inst(Op::TypeImage, &[10, 3, 1, 0, 0, 0, 1, 0])); // 2D sampled
+        fw.extend(spv_inst(Op::TypeSampledImage, &[11, 10]));
+        fw.extend(spv_inst(Op::TypePointer, &[12, 0, 11])); // UniformConstant
+        fw.extend(spv_inst(Op::TypePointer, &[13, 3, 5])); // Output vec4
+        fw.extend(spv_inst(Op::Variable, &[12, 20, 0]));
+        fw.extend(spv_inst(Op::Variable, &[13, 21, 3]));
+
+        fw.extend(spv_inst(Op::Function, &[1, 30, 0, 2]));
+        fw.extend(spv_inst(Op::Label, &[31]));
+        fw.extend(spv_inst(Op::Load, &[11, 32, 20]));
+        fw.extend(spv_inst(Op::ImageSampleImplicitLod, &[5, 33, 32, 7]));
+        fw.extend(spv_inst(Op::Store, &[21, 33]));
+        fw.extend(spv_inst(Op::Return, &[]));
+        fw.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let fs = compile_fragment_shader(&fw, "main")
+            .expect("high-binding static texture fragment shader must compile");
+        assert!(
+            fs.sample_sites.iter().any(|s| s.img_binding == 300),
+            "static binding 300 must register a SampleSiteDesc for specialized/wave sampling"
+        );
+
+        let px: [u32; 4] = [0xFF40_80FF; 4]; // R=1.0, G=128/255, B=64/255, A=1.0
+        let mut img300 = DescriptorImageBinding::default();
+        img300.ptr = px.as_ptr() as *mut u8;
+        img300.size = 16;
+        img300.width = 2;
+        img300.height = 2;
+        img300.depth = 1;
+        img300.mip_count = 1;
+        img300.layer_count = 1;
+        img300.bpp = 4;
+        img300.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        img300.view_type = 1;
+        img300.samples = 1;
+        img300.mip0_stride = 8;
+        img300.fmt_codec_id = crate::texture::resolve_fmt_codec_id(37, 0);
+        let mut samp300 = DescriptorSamplerBinding::default();
+        samp300.mag_filter = 1;
+        samp300.min_filter = 1;
+        samp300.address_u = 2;
+        samp300.address_v = 2;
+
+        let mut img_p0 = vec![DescriptorImageBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        let mut img_p1 = vec![DescriptorImageBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        img_p1[300 & crate::runtime::DESC_PAGE_MASK] = img300;
+        let img_dir = [img_p0.as_ptr(), img_p1.as_ptr()];
+        let mut samp_p0 = vec![DescriptorSamplerBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        let mut samp_p1 = vec![DescriptorSamplerBinding::default(); crate::runtime::DESC_PAGE_SIZE];
+        samp_p1[300 & crate::runtime::DESC_PAGE_MASK] = samp300;
+        let samp_dir = [samp_p0.as_ptr(), samp_p1.as_ptr()];
+        let _ = (&mut img_p0, &mut samp_p0);
+
+        let mut fdesc = DescriptorTable::default();
+        fdesc.set_ext[0].images_dir = img_dir.as_ptr();
+        fdesc.set_ext[0].images_len = 512;
+        fdesc.set_ext[0].samplers_dir = samp_dir.as_ptr();
+        fdesc.set_ext[0].samplers_len = 512;
+
+        let cache = SamplerHelperCache::new();
+        fs.resolve_sampler_sites(&mut fdesc, &cache);
+        assert_ne!(
+            fdesc.site_fns[0],
+            crate::sampler_jit::fallback_specialized_sample as *const () as usize,
+            "binding 300 must resolve to a fast specialized quad sampler"
+        );
+        assert_ne!(
+            fdesc.site_wave_fns[0],
+            crate::texture::vrooom_sample_wave_fallback as *const () as usize,
+            "binding 300 must resolve to a fast specialized wave sampler"
+        );
+
+        let setup = vrooom_rast::TriangleSetup::default();
+        let mut out_color = [0.0f32; 4 * 64];
+        let mut out_depth = [0.0f32; 64];
+        let mut fctx = FragmentWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            live_mask: 0xF,
+            tri: &setup,
+            z_lut: Z_QUAD_F32_LUT.0.as_ptr(),
+            out_color: out_color.as_mut_ptr(),
+            out_depth: out_depth.as_mut_ptr(),
+            descriptors: &fdesc,
+            ..Default::default()
+        };
+        unsafe { (fs.entry_fn)(&mut fctx) };
+        for lane in 0..4 {
+            assert!((out_color[lane] - 1.0).abs() < 1e-3);
+            assert!((out_color[64 + lane] - 128.0 / 255.0).abs() < 1e-3);
+            assert!((out_color[128 + lane] - 64.0 / 255.0).abs() < 1e-3);
+            assert!((out_color[192 + lane] - 1.0).abs() < 1e-3);
+        }
+    }
 }

@@ -48,12 +48,13 @@ pub use formats::{
     CODEC_ID_UNSUPPORTED, CODEC_TABLE,
 };
 pub use quad_fast::{
-    select_wave_compressed_8bit, select_wave_compressed_bc_8bit, select_wave_rgba8_aniso,
-    vrooom_sample_2d_mip_rgba8_fast, vrooom_sample_2d_mip_rgba8_swizzled,
-    vrooom_sample_2d_single_mip_cached, vrooom_sample_2d_single_mip_fast,
-    vrooom_sample_2d_single_mip_swizzled, vrooom_sample_wave_astc_unorm,
-    vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_fallback, vrooom_sample_wave_kill,
-    vrooom_sample_wave_rgba8_aniso,
+    sample_2d_quad_fast_resolved, select_wave_compressed_8bit, select_wave_compressed_bc_8bit,
+    select_wave_rgba8_aniso, select_wave_sampler_for_binding, vrooom_sample_2d_mip_rgba8_fast,
+    vrooom_sample_2d_mip_rgba8_swizzled, vrooom_sample_2d_quad_fast_ptr,
+    vrooom_sample_2d_quad_uniform_dyn, vrooom_sample_2d_single_mip_cached,
+    vrooom_sample_2d_single_mip_fast, vrooom_sample_2d_single_mip_swizzled,
+    vrooom_sample_wave_astc_unorm, vrooom_sample_wave_compressed_8bit, vrooom_sample_wave_dynamic,
+    vrooom_sample_wave_fallback, vrooom_sample_wave_kill, vrooom_sample_wave_rgba8_aniso,
 };
 pub use scalar_ops::{
     kill_tex_enabled, vrooom_atomic_u32, vrooom_atomic_u64, vrooom_image_fetch_quad,

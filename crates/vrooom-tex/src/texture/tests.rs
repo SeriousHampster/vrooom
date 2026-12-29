@@ -2748,3 +2748,170 @@ fn codec_table_matches_resolve_texel_read_and_write_fns() {
     assert_eq!(core::mem::size_of::<DescriptorImageBinding>(), 128);
     assert_eq!(core::mem::size_of::<DescriptorSamplerBinding>(), 64);
 }
+
+#[test]
+fn phase2_dynamic_quad_and_wave_dispatch_matches_reference() {
+    let px_red: [u32; 4] = [0xFF00_00FF; 4]; // R=1,G=0,B=0,A=1
+    let px_green: [u32; 4] = [0xFF00_FF00; 4]; // R=0,G=1,B=0,A=1
+
+    let make_img = |px: &[u32; 4], fmt: u32, swizzle: [u8; 4]| {
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = px.as_ptr() as *mut u8;
+        img.size = 16;
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.bpp = 4;
+        img.format = fmt;
+        img.view_type = 1;
+        img.samples = 1;
+        img.swizzle = swizzle;
+        img.mip0_stride = 8;
+        img.fmt_codec_id = resolve_fmt_codec_id(fmt, 0);
+        img
+    };
+
+    let img_red = make_img(&px_red, VK_FORMAT_R8G8B8A8_UNORM, [0; 4]);
+    let img_green_swiz = make_img(&px_green, VK_FORMAT_R8G8B8A8_UNORM, [4, 3, 5, 6]); // G,R,B,A -> red!
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.mag_filter = VK_FILTER_LINEAR;
+    samp.min_filter = VK_FILTER_LINEAR;
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+
+    // Build 2-page extended table: slot 2 on Page 0 (img_red), slot 300 on Page 1 (img_green_swiz).
+    let mut img_p0 = vec![DescriptorImageBinding::default(); crate::DESC_PAGE_SIZE];
+    let mut img_p1 = vec![DescriptorImageBinding::default(); crate::DESC_PAGE_SIZE];
+    img_p0[2] = img_red;
+    img_p1[300 & crate::DESC_PAGE_MASK] = img_green_swiz;
+    let img_dir = [img_p0.as_ptr(), img_p1.as_ptr()];
+
+    let mut samp_p0 = vec![DescriptorSamplerBinding::default(); crate::DESC_PAGE_SIZE];
+    let mut samp_p1 = vec![DescriptorSamplerBinding::default(); crate::DESC_PAGE_SIZE];
+    samp_p0[2] = samp;
+    samp_p1[300 & crate::DESC_PAGE_MASK] = samp;
+    let samp_dir = [samp_p0.as_ptr(), samp_p1.as_ptr()];
+
+    let mut desc = crate::DescriptorTable::default();
+    desc.set_ext[0].images_dir = img_dir.as_ptr();
+    desc.set_ext[0].images_len = 512;
+    desc.set_ext[0].samplers_dir = samp_dir.as_ptr();
+    desc.set_ext[0].samplers_len = 512;
+
+    let u4 = [0.25f32, 0.75, 0.25, 0.75];
+    let v4 = [0.25f32, 0.25, 0.75, 0.75];
+    let extra4 = [0.0f32; 4];
+
+    // 1. Uniform dynamic dispatch on Page 1 swizzled image matches reference bit-for-bit.
+    let mut out_ref = [0.0f32; 16];
+    let mut out_uni = [0.0f32; 16];
+    let mut out_ptr = [0.0f32; 16];
+    vrooom_sample_2d_quad(
+        &desc,
+        300,
+        300,
+        u4.as_ptr(),
+        v4.as_ptr(),
+        extra4.as_ptr(),
+        0,
+        out_ref.as_mut_ptr(),
+    );
+    unsafe {
+        vrooom_sample_2d_quad_uniform_dyn(
+            &desc,
+            300,
+            300,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            extra4.as_ptr(),
+            0,
+            out_uni.as_mut_ptr(),
+        );
+        vrooom_sample_2d_quad_fast_ptr(
+            &img_green_swiz,
+            &samp,
+            u4.as_ptr(),
+            v4.as_ptr(),
+            extra4.as_ptr(),
+            0,
+            out_ptr.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out_uni, out_ref);
+    assert_eq!(out_ptr, out_ref);
+    assert_eq!(out_uni[0], 1.0); // G swizzled into R -> 1.0
+    assert_eq!(out_uni[4], 0.0); // R swizzled into G -> 0.0
+
+    // 2. Non-uniform quad: uniform active shortcut (with inactive lane 3 zeroed) & divergent split.
+    let isbs_uni = [2u32, 2, 2, 99999];
+    let ssbs_uni = [2u32, 2, 2, 99999];
+    let mask_partial = [-1i32, -1, -1, 0];
+    let mut out_nu = [9.0f32; 16];
+    vrooom_sample_2d_quad_nu(
+        &desc,
+        isbs_uni.as_ptr(),
+        ssbs_uni.as_ptr(),
+        mask_partial.as_ptr(),
+        u4.as_ptr(),
+        v4.as_ptr(),
+        extra4.as_ptr(),
+        0,
+        out_nu.as_mut_ptr(),
+    );
+    assert_eq!(
+        [out_nu[0], out_nu[1], out_nu[2], out_nu[3]],
+        [1.0, 1.0, 1.0, 0.0]
+    );
+    assert_eq!(
+        [out_nu[12], out_nu[13], out_nu[14], out_nu[15]],
+        [1.0, 1.0, 1.0, 0.0]
+    );
+
+    // Divergent lanes: lane 0 -> slot 2 (red), lane 1 -> slot 300 (green swizzled to red),
+    // lane 2 -> OOB 9999 (zeros), lane 3 -> inactive (zeros).
+    let isbs_div = [2u32, 300, 9999, 2];
+    let ssbs_div = [2u32, 300, 9999, 2];
+    let mut out_div = [0.0f32; 16];
+    vrooom_sample_2d_quad_nu(
+        &desc,
+        isbs_div.as_ptr(),
+        ssbs_div.as_ptr(),
+        mask_partial.as_ptr(),
+        u4.as_ptr(),
+        v4.as_ptr(),
+        extra4.as_ptr(),
+        0,
+        out_div.as_mut_ptr(),
+    );
+    assert_eq!(
+        [out_div[0], out_div[1], out_div[2], out_div[3]],
+        [1.0, 1.0, 0.0, 0.0]
+    );
+    assert_eq!(
+        [out_div[12], out_div[13], out_div[14], out_div[15]],
+        [1.0, 1.0, 0.0, 0.0]
+    );
+
+    // 3. Dynamic 64-lane wave dispatcher matches fallback on single-mip RGBA8.
+    let make_req = || {
+        let mut req: crate::TexWaveRequest = unsafe { core::mem::zeroed() };
+        req.img = &img_red;
+        req.samp = &samp;
+        req.lane_count = 4;
+        req.active_quad_mask = 1;
+        req.data[0][..4].copy_from_slice(&u4);
+        req.data[1][..4].copy_from_slice(&v4);
+        req
+    };
+    let mut req_dyn = make_req();
+    let mut req_fb = make_req();
+    unsafe {
+        vrooom_sample_wave_dynamic(&mut req_dyn);
+        vrooom_sample_wave_fallback(&mut req_fb);
+    }
+    for ch in 0..4 {
+        assert_eq!(req_dyn.data[ch][..4], req_fb.data[ch][..4]);
+    }
+}

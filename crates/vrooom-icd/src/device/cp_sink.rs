@@ -369,11 +369,16 @@ impl VsScratch {
         self.vs_inline_ubo_refs = Default::default();
         self.vs_db_embedded_refs = core::array::from_fn(|_| None);
         // Keep `vs_ext_dyn_page0` POD scratch buffers allocated across submits to avoid
-        // repeated 4 KiB heap churn; clear the raw pointers in `vs_descriptors`.
+        // repeated 4 KiB heap churn; clear the raw pointers in `vs_descriptors`/`gs_descriptors`.
         for s in 0..MAX_DESCRIPTOR_SETS {
             self.vs_descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.vs_descriptors.db_sets[s] = DescriptorBufferSetBinding::default();
             self.vs_descriptors.db_embedded_samplers[s] = core::ptr::null();
             self.vs_descriptors.db_embedded_sampler_lens[s] = 0;
+            self.gs_descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.gs_descriptors.db_sets[s] = DescriptorBufferSetBinding::default();
+            self.gs_descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.gs_descriptors.db_embedded_sampler_lens[s] = 0;
         }
     }
 
@@ -978,6 +983,12 @@ impl CpTokenSink<'_> {
             self.state.bound_db_ranges[i] = 0;
         }
         self.state.bound_db_count = cnt;
+        // Vulkan §14.2.5: binding descriptor buffers invalidates previously set descriptor buffer
+        // offsets for both graphics and compute bind points.
+        self.state.gfx_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+        self.state.comp_db_sets = [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS];
+        self.state.gfx_state_dirty = true;
+        self.state.comp_state_dirty = true;
     }
 
     #[inline]

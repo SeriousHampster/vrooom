@@ -1759,19 +1759,21 @@ unsafe impl Send for GraphicsDrawState {}
 unsafe impl Sync for GraphicsDrawState {}
 
 impl GraphicsDrawState {
-    /// Release retained descriptor `Arc`s and dynamic-offset Page-0 overlays at a quiescent
-    /// CP point so idle-GPU `vkUpdateDescriptorSets` sees `Arc::strong_count == 1`.
+    /// Release retained descriptor `Arc`s and clear populated inline/extended/DB descriptor
+    /// bindings at a quiescent CP point so idle-GPU `vkUpdateDescriptorSets` sees
+    /// `Arc::strong_count == 1` and reused slots never carry dangling pointers.
     #[inline]
     pub fn clear_desc_refs(&mut self) {
-        self.ext_desc_refs = core::array::from_fn(|_| None);
-        self.inline_ubo_refs = core::array::from_fn(|_| None);
-        self.db_embedded_refs = core::array::from_fn(|_| None);
         // Keep `ext_dyn_page0` POD scratch buffers warm across submits to avoid 4 KiB heap churn.
-        for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
-            self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
-            self.descriptors.db_embedded_samplers[s] = core::ptr::null();
-            self.descriptors.db_embedded_sampler_lens[s] = 0;
-        }
+        crate::device::clear_populated_traditional_descriptors(
+            &mut self.descriptors,
+            &mut self.populated_buf_masks,
+            &mut self.populated_img_masks,
+            &mut self.populated_samp_masks,
+            &mut self.ext_desc_refs,
+            &mut self.inline_ubo_refs,
+        );
+        crate::device::clear_db_descriptors(&mut self.descriptors, &mut self.db_embedded_refs);
     }
 }
 

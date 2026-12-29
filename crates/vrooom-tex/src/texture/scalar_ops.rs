@@ -535,6 +535,7 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && img.format == VK_FORMAT_R16G16_SFLOAT
         && img.bpp == 4
         && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && img.width > 0
         && img.height > 0
         && samp.unnormalized == 0
@@ -804,6 +805,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !(samp.anisotropy_enable != 0 && samp.max_anisotropy > 1.0)
         && samp.ycbcr_enable == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && img.bpp == 4
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && img.plane0_pixel_stride <= img.bpp
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
@@ -983,6 +987,8 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !use_aniso
         && !use_ycbcr
         && samp.unnormalized == 0
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && is_identity_swizzle(img.swizzle)
         && !img.ptr.is_null()
         && samp.address_u != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER
@@ -1082,6 +1088,9 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
         && !has_offset
         && samp.unnormalized == 0
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && img.bpp == 4
+        && img.samples <= 1
+        && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
         && img.plane0_pixel_stride <= img.bpp
         && (img.chroma_flags & IMG_CHROMA_UNCACHED_RO) == 0
         && is_identity_swizzle(img.swizzle)
@@ -3737,7 +3746,9 @@ pub unsafe fn sanitize_db_image_copy(
         }
     } else {
         let info = vrooom_vk::formats::format_info(fmt)?;
-        img.bpp = info.block_size.max(1);
+        img.bpp = vrooom_vk::depth_stencil_bpp(fmt)
+            .map_or(info.block_size, |b| b as u8)
+            .max(1);
         img.block_w = info.block_extent[0].max(1);
         img.block_h = info.block_extent[1].max(1);
         if img.samples > 1 {

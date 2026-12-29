@@ -46,6 +46,7 @@ mod resources;
 mod sync;
 
 pub use self::compute_rt::*;
+pub(crate) use self::cp_desc::{clear_db_descriptors, clear_populated_traditional_descriptors};
 pub use self::cp_sink::*;
 use self::cp_threaded::*;
 pub use self::cp_threaded::{

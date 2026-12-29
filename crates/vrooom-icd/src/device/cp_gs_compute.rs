@@ -150,13 +150,19 @@ impl CpTokenSink<'_> {
                         &mut dst_state.inline_ubo_refs,
                     )
                 } else {
-                    dst_state.ext_desc_refs = core::array::from_fn(|_| None);
-                    dst_state.inline_ubo_refs = core::array::from_fn(|_| None);
+                    clear_populated_traditional_descriptors(
+                        &mut dst_state.descriptors,
+                        &mut dst_state.populated_buf_masks,
+                        &mut dst_state.populated_img_masks,
+                        &mut dst_state.populated_samp_masks,
+                        &mut dst_state.ext_desc_refs,
+                        &mut dst_state.inline_ubo_refs,
+                    );
                     false
                 };
                 db_refs || push_refs
             } else {
-                dst_state.db_embedded_refs = core::array::from_fn(|_| None);
+                clear_db_descriptors(&mut dst_state.descriptors, &mut dst_state.db_embedded_refs);
                 self.populate_descriptor_table(
                     &self.state.bound_graphics_sets,
                     &self.state.bound_graphics_dyn_offsets,
@@ -2210,13 +2216,22 @@ impl CpTokenSink<'_> {
                             &mut dst_state.inline_ubo_refs,
                         )
                     } else {
-                        dst_state.ext_desc_refs = core::array::from_fn(|_| None);
-                        dst_state.inline_ubo_refs = core::array::from_fn(|_| None);
+                        clear_populated_traditional_descriptors(
+                            &mut dst_state.descriptors,
+                            &mut dst_state.populated_buf_masks,
+                            &mut dst_state.populated_img_masks,
+                            &mut dst_state.populated_samp_masks,
+                            &mut dst_state.ext_desc_refs,
+                            &mut dst_state.inline_ubo_refs,
+                        );
                         false
                     };
                     db_refs || push_refs
                 } else {
-                    dst_state.db_embedded_refs = core::array::from_fn(|_| None);
+                    clear_db_descriptors(
+                        &mut dst_state.descriptors,
+                        &mut dst_state.db_embedded_refs,
+                    );
                     self.populate_descriptor_table(
                         &self.state.bound_compute_sets,
                         &self.state.bound_compute_dyn_offsets,

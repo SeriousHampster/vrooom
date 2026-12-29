@@ -3008,3 +3008,202 @@ fn sanitize_db_image_clamps_forged_buffer_view_and_preserves_ahb_3plane_and_2x_m
         .expect("interleaved R8 valid");
     assert_eq!(san_il.plane0_pixel_stride, 2);
 }
+
+#[test]
+fn sanitize_db_image_preserves_depth_stencil_in_memory_bpp_and_wave_allowlist() {
+    let allow_all = |_: u64, _: u64| true;
+
+    // 1. D16_UNORM_S8_UINT uses 4 B/texel in memory ([d16_lo, d16_hi, stencil, pad]),
+    //    NOT Vulkan's packed block_size == 3.
+    let mut d16s8_mem = [0u8; 8];
+    d16s8_mem[0..2].copy_from_slice(&0x0000u16.to_le_bytes());
+    d16s8_mem[2] = 0x11;
+    d16s8_mem[4..6].copy_from_slice(&0x8000u16.to_le_bytes());
+    d16s8_mem[6] = 0x5A;
+    let mut d16_img = DescriptorImageBinding::default();
+    d16_img.ptr = d16s8_mem.as_mut_ptr();
+    d16_img.size = d16s8_mem.len() as u64;
+    d16_img.width = 2;
+    d16_img.height = 1;
+    d16_img.depth = 1;
+    d16_img.mip_count = 1;
+    d16_img.layer_count = 1;
+    d16_img.view_type = 1;
+    d16_img.format = VK_FORMAT_D16_UNORM_S8_UINT;
+    d16_img.aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT as u8;
+    d16_img.mip0_stride = 8;
+    let san_d16_depth = unsafe { crate::texture::sanitize_db_image_copy(&d16_img, allow_all) }
+        .expect("D16S8 depth valid");
+    assert_eq!(san_d16_depth.bpp, 4);
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samp.address_w = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    let u = [0.75f32; 4];
+    let v = [0.5f32; 4];
+    let lod = [0.0f32; 4];
+    let mut out = [0.0f32; 16];
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &san_d16_depth,
+            &samp,
+            u.as_ptr(),
+            v.as_ptr(),
+            lod.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+    assert!(
+        (out[0] - (0x8000 as f32 / 65535.0)).abs() < 1e-4,
+        "D16S8 depth texel (1,0) expected ~0.5, got {}",
+        out[0]
+    );
+
+    d16_img.aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT as u8;
+    let san_d16_stencil = unsafe { crate::texture::sanitize_db_image_copy(&d16_img, allow_all) }
+        .expect("D16S8 stencil valid");
+    assert_eq!(san_d16_stencil.bpp, 4);
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &san_d16_stencil,
+            &samp,
+            u.as_ptr(),
+            v.as_ptr(),
+            lod.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out[0].to_bits(), 0x5A);
+
+    // 2. D32_SFLOAT_S8_UINT uses 8 B/texel in memory ([f32, stencil, pad3]),
+    //    NOT Vulkan's packed block_size == 5.
+    let mut d32s8_mem = [0u8; 16];
+    d32s8_mem[0..4].copy_from_slice(&0.125f32.to_le_bytes());
+    d32s8_mem[4] = 0x22;
+    d32s8_mem[8..12].copy_from_slice(&0.75f32.to_le_bytes());
+    d32s8_mem[12] = 0xA5;
+    let mut d32_img = DescriptorImageBinding::default();
+    d32_img.ptr = d32s8_mem.as_mut_ptr();
+    d32_img.size = d32s8_mem.len() as u64;
+    d32_img.width = 2;
+    d32_img.height = 1;
+    d32_img.depth = 1;
+    d32_img.mip_count = 1;
+    d32_img.layer_count = 1;
+    d32_img.view_type = 1;
+    d32_img.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    d32_img.aspect_mask = VK_IMAGE_ASPECT_DEPTH_BIT as u8;
+    d32_img.mip0_stride = 16;
+    let san_d32_depth = unsafe { crate::texture::sanitize_db_image_copy(&d32_img, allow_all) }
+        .expect("D32FS8 depth valid");
+    assert_eq!(san_d32_depth.bpp, 8);
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &san_d32_depth,
+            &samp,
+            u.as_ptr(),
+            v.as_ptr(),
+            lod.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+    assert!(
+        (out[0] - 0.75).abs() < 1e-6,
+        "D32FS8 depth texel (1,0) expected 0.75, got {}",
+        out[0]
+    );
+
+    d32_img.aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT as u8;
+    let san_d32_stencil = unsafe { crate::texture::sanitize_db_image_copy(&d32_img, allow_all) }
+        .expect("D32FS8 stencil valid");
+    assert_eq!(san_d32_stencil.bpp, 8);
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &san_d32_stencil,
+            &samp,
+            u.as_ptr(),
+            v.as_ptr(),
+            lod.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out[0].to_bits(), 0xA5);
+
+    // 3. Positive allowlist guards in `select_wave_sampler_for_binding`: mismatched `bpp`
+    //    or stencil aspect must fall back to `vrooom_sample_wave_fallback`.
+    let fallback_ptr = crate::texture::vrooom_sample_wave_fallback as *const () as usize;
+    let mut base_img = DescriptorImageBinding::default();
+    base_img.ptr = d32s8_mem.as_mut_ptr();
+    base_img.size = d32s8_mem.len() as u64;
+    base_img.width = 2;
+    base_img.height = 1;
+    base_img.depth = 1;
+    base_img.mip_count = 1;
+    base_img.layer_count = 1;
+    base_img.view_type = 1;
+    base_img.layout_kind = crate::IMG_LAYOUT_LINEAR;
+    base_img.aspect_mask = vrooom_vk::sys::VK_IMAGE_ASPECT_COLOR_BIT as u8;
+
+    let mut rgba_bad_bpp = base_img;
+    rgba_bad_bpp.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rgba_bad_bpp.bpp = 1;
+    assert_eq!(
+        crate::texture::select_wave_sampler_for_binding(&rgba_bad_bpp, &samp, 0) as usize,
+        fallback_ptr
+    );
+
+    let mut rgba_stencil = base_img;
+    rgba_stencil.format = VK_FORMAT_R8G8B8A8_UNORM;
+    rgba_stencil.bpp = 4;
+    rgba_stencil.aspect_mask = VK_IMAGE_ASPECT_STENCIL_BIT as u8;
+    assert_eq!(
+        crate::texture::select_wave_sampler_for_binding(&rgba_stencil, &samp, 0) as usize,
+        fallback_ptr
+    );
+    // Also verify `vrooom_sample_2d_quad_fast_ptr` does not re-enter `fast_rgba8` inside
+    // `sample_2d_quad_resolved` when `STENCIL_BIT` is set (reads raw stencil byte, not UNORM float).
+    let mut stencil_px = [0x3Cu8, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00];
+    rgba_stencil.ptr = stencil_px.as_mut_ptr();
+    rgba_stencil.size = stencil_px.len() as u64;
+    rgba_stencil.mip0_stride = 8;
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &rgba_stencil,
+            &samp,
+            u.as_ptr(),
+            v.as_ptr(),
+            lod.as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+    assert_eq!(out[0].to_bits(), 0x42);
+
+    let mut r8_bad_bpp = base_img;
+    r8_bad_bpp.format = VK_FORMAT_R8_UNORM;
+    r8_bad_bpp.bpp = 4;
+    assert_eq!(
+        crate::texture::select_wave_sampler_for_binding(&r8_bad_bpp, &samp, 0) as usize,
+        fallback_ptr
+    );
+
+    let mut a2b10_bad_bpp = base_img;
+    a2b10_bad_bpp.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    a2b10_bad_bpp.bpp = 2;
+    assert_eq!(
+        crate::texture::select_wave_sampler_for_binding(&a2b10_bad_bpp, &samp, 0) as usize,
+        fallback_ptr
+    );
+
+    let mut r32f_bad_bpp = base_img;
+    r32f_bad_bpp.format = VK_FORMAT_R32_SFLOAT;
+    r32f_bad_bpp.bpp = 2;
+    assert_eq!(
+        crate::texture::select_wave_sampler_for_binding(&r32f_bad_bpp, &samp, 0) as usize,
+        fallback_ptr
+    );
+}

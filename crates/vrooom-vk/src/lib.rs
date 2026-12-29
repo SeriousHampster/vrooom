@@ -257,6 +257,23 @@ pub unsafe fn checked_raw_slice_mut<'a, T>(ptr: *mut T, len: usize) -> Option<&'
     Some(core::slice::from_raw_parts_mut(ptr, len))
 }
 
+/// Storage bytes per pixel for depth/stencil formats in VROOOM's in-memory layout
+/// (4 B aligned for `D16S8`/`D24S8`/`D32F`, 8 B aligned for `D32FS8`).
+/// Single source of truth shared across `vrooom-rop`, `vrooom-tex`, and `vrooom-icd`.
+#[inline]
+pub const fn depth_stencil_bpp(fmt: sys::VkFormat) -> Option<u32> {
+    match fmt {
+        sys::VK_FORMAT_S8_UINT => Some(1),
+        sys::VK_FORMAT_D16_UNORM => Some(2),
+        sys::VK_FORMAT_D16_UNORM_S8_UINT
+        | sys::VK_FORMAT_X8_D24_UNORM_PACK32
+        | sys::VK_FORMAT_D24_UNORM_S8_UINT
+        | sys::VK_FORMAT_D32_SFLOAT => Some(4),
+        sys::VK_FORMAT_D32_SFLOAT_S8_UINT => Some(8),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

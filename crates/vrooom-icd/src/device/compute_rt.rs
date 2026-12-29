@@ -85,19 +85,21 @@ pub struct ComputeDispatchState {
 }
 
 impl ComputeDispatchState {
-    /// Release retained descriptor `Arc`s and dynamic-offset scratch buffers at a quiescent
-    /// CP point so idle-GPU `vkUpdateDescriptorSets` sees `Arc::strong_count == 1`.
+    /// Release retained descriptor `Arc`s and clear populated inline/extended/DB descriptor
+    /// bindings at a quiescent CP point so idle-GPU `vkUpdateDescriptorSets` sees
+    /// `Arc::strong_count == 1` and reused slots never carry dangling pointers.
     #[inline]
     pub fn clear_desc_refs(&mut self) {
-        self.ext_desc_refs = core::array::from_fn(|_| None);
-        self.inline_ubo_refs = core::array::from_fn(|_| None);
-        self.db_embedded_refs = core::array::from_fn(|_| None);
         // Keep `ext_dyn_page0` POD scratch buffers warm across submits to avoid 4 KiB heap churn.
-        for s in 0..MAX_DESCRIPTOR_SETS {
-            self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
-            self.descriptors.db_embedded_samplers[s] = core::ptr::null();
-            self.descriptors.db_embedded_sampler_lens[s] = 0;
-        }
+        clear_populated_traditional_descriptors(
+            &mut self.descriptors,
+            &mut self.populated_buf_masks,
+            &mut self.populated_img_masks,
+            &mut self.populated_samp_masks,
+            &mut self.ext_desc_refs,
+            &mut self.inline_ubo_refs,
+        );
+        clear_db_descriptors(&mut self.descriptors, &mut self.db_embedded_refs);
     }
 }
 
@@ -675,9 +677,9 @@ pub struct DevicePools {
     /// exclusive `.write()` guard to guarantee no host reader holds a `&T` across drop/mutation.
     ///
     /// Lock order (strictly acyclic):
-    /// `hardened_host_read_lock` -> `{desc_pools, desc_sets, buffers, image_views, buffer_views,
-    /// samplers, desc_update_templates}` -> `slot.inner` -> `{images, pipeline_layouts,
-    /// accel_structs}`.
+    /// `hardened_host_read_lock` -> `{memories, desc_pools, desc_sets, buffers, desc_buffer_ranges,
+    /// image_views, buffer_views, samplers, desc_update_templates}` -> `slot.inner` -> `{images,
+    /// pipeline_layouts, accel_structs}`.
     #[cfg(feature = "hardened")]
     pub hardened_host_read_lock: std::sync::RwLock<()>,
 }

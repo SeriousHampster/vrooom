@@ -425,6 +425,7 @@ pub unsafe fn sample_2d_quad_fast_resolved(
     if (flags & SLOW_FLAGS) == 0
         && img.view_type == 1 /* VK_IMAGE_VIEW_TYPE_2D */
         && img.layout_kind == IMG_LAYOUT_LINEAR
+        && img.bpp == 4
         && img.plane0_pixel_stride <= img.bpp
         && img.samples <= 1
         && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) == 0
@@ -595,6 +596,7 @@ pub fn select_wave_sampler_for_binding(
     if (flags & UNSUP_FLAGS) != 0
         || img.plane0_pixel_stride > img.bpp
         || img.samples > 1
+        || (img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
         || samp.ycbcr_enable != 0
         || samp.unnormalized != 0
         || !is_identity_swizzle(img.swizzle)
@@ -614,12 +616,16 @@ pub fn select_wave_sampler_for_binding(
         && SharedCachePool::is_tex_cache_enabled()
         && SharedCachePool::try_global().is_some();
 
-    let rgba8_opt = match img.format {
-        VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
-        VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
-        VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
-        VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
-        _ => None,
+    let rgba8_opt = if img.bpp == 4 {
+        match img.format {
+            VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_A8B8G8R8_UNORM_PACK32 => Some((false, false)),
+            VK_FORMAT_B8G8R8A8_UNORM => Some((true, false)),
+            VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_A8B8G8R8_SRGB_PACK32 => Some((false, true)),
+            VK_FORMAT_B8G8R8A8_SRGB => Some((true, true)),
+            _ => None,
+        }
+    } else {
+        None
     };
     if has_border {
         if !matches!(samp.border_color, 0 | 2 | 4)
@@ -634,7 +640,11 @@ pub fn select_wave_sampler_for_binding(
         }
     }
     if !aniso_eff && !is_explicit && !is_cube && img.view_type == 1 {
-        if img.layout_kind == IMG_LAYOUT_ASTC_LDR {
+        if img.layout_kind == IMG_LAYOUT_ASTC_LDR
+            && img.bpp == 16
+            && crate::astc::astc_ldr_info(img.format)
+                .is_some_and(|(bw, bh, _)| img.block_w == bw as u8 && img.block_h == bh as u8)
+        {
             if crate::astc::is_astc_srgb_le8_format(img.format) {
                 return select_wave_compressed_8bit(true, true);
             }
@@ -642,13 +652,23 @@ pub fn select_wave_sampler_for_binding(
                 return select_wave_compressed_8bit(true, false);
             }
         }
-        if img.layout_kind == IMG_LAYOUT_ETC2_EAC && crate::etc2::is_etc2_8bit_format(img.format) {
+        if img.layout_kind == IMG_LAYOUT_ETC2_EAC
+            && crate::etc2::is_etc2_8bit_format(img.format)
+            && img.bpp == crate::etc2::etc2_eac_block_bytes(img.format) as u8
+            && img.block_w == 4
+            && img.block_h == 4
+        {
             return select_wave_compressed_8bit(
                 false,
                 crate::etc2::is_etc2_srgb_format(img.format),
             );
         }
-        if img.layout_kind == IMG_LAYOUT_BC && crate::bc::is_bc_8bit_format(img.format) {
+        if img.layout_kind == IMG_LAYOUT_BC
+            && crate::bc::is_bc_8bit_format(img.format)
+            && img.bpp == crate::bc::bc_block_bytes(img.format) as u8
+            && img.block_w == 4
+            && img.block_h == 4
+        {
             return select_wave_compressed_bc_8bit(crate::bc::is_bc_srgb_format(img.format));
         }
     }
@@ -688,6 +708,7 @@ pub fn select_wave_sampler_for_binding(
         return vrooom_sample_wave_fallback;
     }
     if (img.format == VK_FORMAT_R8_UNORM || img.format == VK_FORMAT_A8_UNORM)
+        && img.bpp == 1
         && !is_cube
         && img.view_type == 1
     {
@@ -698,7 +719,11 @@ pub fn select_wave_sampler_for_binding(
             select_wave_2d_mip_r8(is_alpha, mip_lin, addr_mode)
         };
     }
-    if img.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && !is_cube && img.view_type == 1 {
+    if img.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+        && img.bpp == 4
+        && !is_cube
+        && img.view_type == 1
+    {
         return if single_mip_noop {
             select_wave_2d_single_a2b10g10r10(mag_lin, addr_mode)
         } else {
@@ -717,11 +742,13 @@ pub fn select_wave_sampler_for_binding(
             return select_wave_cube(bgra, srgb, mip_lin);
         }
     } else if !is_cube && img.view_type == 1 {
-        let is_stencil = img.format == VK_FORMAT_S8_UINT
-            || ((img.aspect_mask as u32 & VK_IMAGE_ASPECT_STENCIL_BIT) != 0
-                && (img.aspect_mask as u32 & VK_IMAGE_ASPECT_DEPTH_BIT) == 0);
-        if let Some(f) = select_wave_2d_generic_fmt(img.format, is_stencil) {
-            return f;
+        let expected_bpp = vrooom_vk::depth_stencil_bpp(img.format)
+            .map(|b| b as u8)
+            .or_else(|| vrooom_vk::formats::format_info(img.format).map(|fi| fi.block_size));
+        if expected_bpp == Some(img.bpp) {
+            if let Some(f) = select_wave_2d_generic_fmt(img.format, false) {
+                return f;
+            }
         }
     }
     vrooom_sample_wave_fallback

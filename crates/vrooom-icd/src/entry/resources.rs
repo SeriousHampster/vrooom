@@ -133,6 +133,20 @@ pub(crate) unsafe fn emit_address_binding_report(
     }
 }
 
+fn prune_desc_buffer_ranges(dev: &VrooomDevice, mem_ptr: u64, mem_size: u64) {
+    if mem_ptr == 0 || mem_size == 0 {
+        return;
+    }
+    let mem_end = mem_ptr.saturating_add(mem_size);
+    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+    if !dbr.is_empty() {
+        dbr.retain(|&(_, ptr, sz)| {
+            let end = ptr.saturating_add(sz);
+            end <= mem_ptr || ptr >= mem_end
+        });
+    }
+}
+
 #[cfg(feature = "hardened")]
 pub(crate) fn scrub_freed_memory_range(
     dev: &VrooomDevice,
@@ -151,9 +165,10 @@ pub(crate) fn scrub_freed_memory_range(
     // Hold the exclusive host-reader lock across all slab scrubs so no concurrent
     // `vkUpdateDescriptorSets` / template update holds a lock-free `&T` while we mutate
     // `buffers`/`image_views`/`buffer_views`, and no host thread can copy a stale pointer
-    // into `desc_sets` after `desc_sets` is scrubbed.
+    // into `desc_sets` or `desc_buffer_ranges` after scrubbing finishes.
     let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
     vrooom_jit::unregister_as_ranges_in(mem_ptr, mem_size);
+    prune_desc_buffer_ranges(dev, mem_ptr, mem_size);
     dev.pools
         .buffers
         .lock()
@@ -894,16 +909,7 @@ impl VrooomDriver {
                 // readers either see `validate_device_addr_range == false` or finish inserting before
                 // scrubbing drains and clears `accel_structs` + `AS_RANGES`.
                 mem.unregister_range_once();
-                if mem_ptr != 0 && mem_size > 0 {
-                    let mem_end = mem_ptr.saturating_add(mem_size);
-                    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
-                    if !dbr.is_empty() {
-                        dbr.retain(|&(_, ptr, sz)| {
-                            let end = ptr.saturating_add(sz);
-                            end <= mem_ptr || ptr >= mem_end
-                        });
-                    }
-                }
+                prune_desc_buffer_ranges(dev, mem_ptr, mem_size);
                 #[cfg(feature = "hardened")]
                 scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
                 #[cfg(not(feature = "hardened"))]

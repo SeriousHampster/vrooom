@@ -17,6 +17,85 @@
 
 use super::*;
 
+/// Clear any populated traditional/push descriptor slots, extended table pointers,
+/// and retained `Arc` snapshots in `out` (O(1) with zero table writes when already clean).
+#[inline]
+pub(crate) fn clear_populated_traditional_descriptors(
+    out: &mut DescriptorTable,
+    pop_buf: &mut [u16; MAX_DESCRIPTOR_SETS],
+    pop_img: &mut [u16; MAX_DESCRIPTOR_SETS],
+    pop_samp: &mut [u16; MAX_DESCRIPTOR_SETS],
+    ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
+    inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+) {
+    for s in 0..MAX_DESCRIPTOR_SETS {
+        let mut bm = pop_buf[s];
+        if bm != 0 {
+            while bm != 0 {
+                let b = bm.trailing_zeros() as usize;
+                bm &= bm - 1;
+                out.buffers[s][b] = DescriptorBufferBinding::default();
+            }
+            pop_buf[s] = 0;
+        }
+        let mut im = pop_img[s];
+        if im != 0 {
+            while im != 0 {
+                let b = im.trailing_zeros() as usize;
+                im &= im - 1;
+                out.images[s][b] = DescriptorImageBinding::default();
+            }
+            pop_img[s] = 0;
+        }
+        let mut sm = pop_samp[s];
+        if sm != 0 {
+            while sm != 0 {
+                let b = sm.trailing_zeros() as usize;
+                sm &= sm - 1;
+                out.samplers[s][b] = DescriptorSamplerBinding::default();
+            }
+            pop_samp[s] = 0;
+        }
+        if ext_refs[s].is_some()
+            || !out.set_ext[s].buffers_dir.is_null()
+            || !out.set_ext[s].buffers_page0.is_null()
+            || !out.set_ext[s].images_dir.is_null()
+            || !out.set_ext[s].samplers_dir.is_null()
+            || out.set_ext[s].buffers_len != 0
+            || out.set_ext[s].images_len != 0
+            || out.set_ext[s].samplers_len != 0
+        {
+            ext_refs[s] = None;
+            out.set_ext[s] = DescriptorSetExt::default();
+        }
+        if inline_refs[s].is_some() {
+            inline_refs[s] = None;
+        }
+    }
+}
+
+/// Clear `VK_EXT_descriptor_buffer` set pointers, driver-owned immutable/embedded sampler
+/// pointers, and retained `Arc` references in `out` (O(1) when already clean).
+#[inline]
+pub(crate) fn clear_db_descriptors(
+    out: &mut DescriptorTable,
+    db_embedded_refs: &mut [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+) {
+    for s in 0..MAX_DESCRIPTOR_SETS {
+        if !out.db_sets[s].base_ptr.is_null() || out.db_sets[s].range_bytes != 0 {
+            out.db_sets[s] = DescriptorBufferSetBinding::default();
+        }
+        if db_embedded_refs[s].is_some()
+            || !out.db_embedded_samplers[s].is_null()
+            || out.db_embedded_sampler_lens[s] != 0
+        {
+            db_embedded_refs[s] = None;
+            out.db_embedded_samplers[s] = core::ptr::null();
+            out.db_embedded_sampler_lens[s] = 0;
+        }
+    }
+}
+
 impl CpTokenSink<'_> {
     /// Execute `vkCmdPushDescriptorSet{,2}` / `vkCmdPushDescriptorSetWithTemplate{,2}` token
     /// using record-time resolved descriptor snapshots (Vulkan §14.2.7; zero CP slab derefs).

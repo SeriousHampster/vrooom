@@ -83,8 +83,10 @@ use vrooom_cmd::{
     CmdSetRenderingAttachmentLocationsPayload, CmdSetSampleLocationsPayload, CmdSetScissorPayload,
     CmdSetStencilFaceValPayload, CmdSetStencilOpPayload, CmdSetVertexInputPayload,
     CmdSetViewportPayload, CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader,
-    CmdUpdateMemoryHeader, CmdWaitEventsPayload, PushDescriptorWriteEntry, TokenChunk, TokenHeader,
-    TokenPacket, TokenSink,
+    CmdUpdateMemoryHeader, CmdWaitEventsPayload, PushAccelPayload, PushBufferPayload,
+    PushWriteRecordHeader, TokenChunk, TokenHeader, TokenPacket, TokenSink, PUSH_FLAG_HAS_IMAGE,
+    PUSH_FLAG_HAS_SAMPLER, PUSH_WRITE_ACCEL_STRUCT, PUSH_WRITE_BUFFER,
+    PUSH_WRITE_COMBINED_IMAGE_SAMPLER, PUSH_WRITE_IMAGE, PUSH_WRITE_INLINE_UBO, PUSH_WRITE_SAMPLER,
 };
 use vrooom_jit::{
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
@@ -283,8 +285,10 @@ impl CpState {
             push_desc_layout_comp: [0; MAX_DESCRIPTOR_SETS],
             push_desc_mask_gfx: 0,
             push_desc_mask_comp: 0,
-            push_inline_gfx: Box::new([[0u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]),
-            push_inline_comp: Box::new([[0u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]),
+            gfx_has_desc_refs: false,
+            gfx_desc_ref_hwm: 0,
+            comp_has_desc_refs: false,
+            comp_desc_ref_hwm: 0,
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
             push_constants_compute: [0u8; MAX_PUSH_CONSTANT_BYTES],
@@ -632,6 +636,30 @@ impl CpRunCtx {
         cp_state.gfx_state_dirty = true;
         cp_state.last_gfx_state_slot = None;
         cp_state.vs_scratch.clear_desc_refs();
+        // Release retained `Arc<DescriptorSetExtStorage>` / `Arc<[u8; ...]` snapshots
+        // from arena state slots now that all GPU work in this submit has drained, so
+        // next-frame `vkUpdateDescriptorSets` observes `Arc::strong_count == 1` and
+        // mutates in place instead of cloning the full extended descriptor array.
+        if cp_state.gfx_has_desc_refs {
+            // SAFETY: All GPU work in this submit was drained above (or never spawned).
+            unsafe {
+                cp_clone
+                    .graphics_arena
+                    .clear_desc_refs_prefix(cp_state.gfx_desc_ref_hwm);
+            }
+            cp_state.gfx_has_desc_refs = false;
+            cp_state.gfx_desc_ref_hwm = 0;
+        }
+        if cp_state.comp_has_desc_refs {
+            // SAFETY: All GPU work in this submit was drained above (or never spawned).
+            unsafe {
+                cp_clone
+                    .arena
+                    .clear_desc_refs_prefix(cp_state.comp_desc_ref_hwm);
+            }
+            cp_state.comp_has_desc_refs = false;
+            cp_state.comp_desc_ref_hwm = 0;
+        }
 
         cp_clone
             .tokens_executed
@@ -1100,6 +1128,7 @@ mod tests {
             as_jobs: Vec::new(),
             secondary_snapshot: None,
             kept_secondaries: Vec::new(),
+            kept_push_layouts: Vec::new(),
         });
         let mut wait_payload = CmdWaitEventsPayload {
             event_count: 1,
@@ -1122,6 +1151,7 @@ mod tests {
             as_jobs: Vec::new(),
             secondary_snapshot: None,
             kept_secondaries: Vec::new(),
+            kept_push_layouts: Vec::new(),
         });
         let set_payload = CmdEventPayload {
             event: ev_h.0,

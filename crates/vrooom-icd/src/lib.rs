@@ -205,7 +205,7 @@ use vrooom_cmd::{
     CmdSetSampleLocationsPayload, CmdSetScissorPayload, CmdSetStencilFaceValPayload,
     CmdSetStencilOpPayload, CmdSetVertexInputPayload, CmdSetViewportPayload,
     CmdTransformFeedbackCounterPayload, CmdUpdateBufferHeader, CmdUpdateMemoryHeader,
-    CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, PushDescriptorWriteEntry, TokenChunk,
+    CmdWaitEventsPayload, DynVertexAttr, DynVertexBinding, TokenChunk,
 };
 use vrooom_jit::{
     astc, bc, compile_compute_shader_in_arena, compile_fragment_shader_in_arena,

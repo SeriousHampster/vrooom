@@ -113,6 +113,7 @@ fn command_buffer() -> VrooomCommandBuffer {
             crate::device::CP_END_SLAB_FN,
         ),
         as_jobs: Vec::new(),
+        kept_push_layouts: Vec::new(),
         secondary_snapshot: None,
         kept_secondaries: Vec::new(),
     }

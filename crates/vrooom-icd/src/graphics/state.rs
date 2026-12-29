@@ -1405,6 +1405,21 @@ pub struct GraphicsDrawState {
 unsafe impl Send for GraphicsDrawState {}
 unsafe impl Sync for GraphicsDrawState {}
 
+impl GraphicsDrawState {
+    /// Release retained descriptor `Arc`s and dynamic-offset scratch buffers at a quiescent
+    /// CP point so idle-GPU `vkUpdateDescriptorSets` sees `Arc::strong_count == 1`.
+    #[inline]
+    pub fn clear_desc_refs(&mut self) {
+        self.ext_desc_refs = core::array::from_fn(|_| None);
+        self.inline_ubo_refs = core::array::from_fn(|_| None);
+        for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
+            self.ext_dyn_buffers[s].clear();
+            self.ext_dyn_buffers[s].shrink_to(256);
+            self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+        }
+    }
+}
+
 impl Default for GraphicsDrawState {
     fn default() -> Self {
         Self {

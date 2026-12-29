@@ -158,6 +158,7 @@ pub struct CompiledComputeShader {
     pub subgroup_size: u32,
     pub has_control_barrier: bool,
     pub has_cross_strip_subgroup_ops: bool,
+    pub has_mem_writes: bool,
     pub workgroup_mem_bytes: u32,
     pub spill_frame_bytes: usize,
     pub sample_sites: Vec<SampleSiteDesc>,
@@ -1585,7 +1586,10 @@ fn compile_stage_internal(
         }
         fs_static.can_compile_fast_variant = false;
     }
-    let has_mem_writes = if matches!(stage, CompileStage::Vertex | CompileStage::Geometry) {
+    let has_mem_writes = if matches!(
+        stage,
+        CompileStage::Vertex | CompileStage::Geometry | CompileStage::Compute
+    ) {
         analyze_fragment_shader(&spv, func_id_spv).has_mem_writes
     } else {
         fs_static.has_mem_writes
@@ -2255,6 +2259,7 @@ fn compile_compute_shader_uncached(
         subgroup_size,
         has_control_barrier: out.has_control_barrier,
         has_cross_strip_subgroup_ops: out.has_cross_strip_subgroup_ops,
+        has_mem_writes: out.has_mem_writes,
         workgroup_mem_bytes: out.workgroup_mem_bytes,
         spill_frame_bytes: out.spill_frame_bytes,
         sample_sites: out.sample_sites,

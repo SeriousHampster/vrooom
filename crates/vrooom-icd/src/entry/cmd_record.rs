@@ -14,10 +14,299 @@
 
 //! Command pools, command buffers, and primary `vkCmd*` binary token recording.
 
+use crate::device::DevicePools;
 use crate::*;
 use vrooom_cmd::{
-    CmdDrawMultiPayload, CmdMultiDrawEntry, MAX_MULTI_DRAW_COUNT, MULTI_DRAW_TOKEN_MAX,
+    CmdDrawMultiPayload, CmdMultiDrawEntry, PushAccelPayload, PushBufferPayload,
+    PushWriteRecordHeader, MAX_MULTI_DRAW_COUNT, MULTI_DRAW_TOKEN_MAX, PUSH_FLAG_HAS_IMAGE,
+    PUSH_FLAG_HAS_SAMPLER, PUSH_WRITE_ACCEL_STRUCT, PUSH_WRITE_BUFFER,
+    PUSH_WRITE_COMBINED_IMAGE_SAMPLER, PUSH_WRITE_IMAGE, PUSH_WRITE_INLINE_UBO, PUSH_WRITE_SAMPLER,
 };
+
+/// Chunked encoder for record-time resolved `CmdOpcode::PushDescriptorSet` payloads.
+/// Uses a 4 KiB stack buffer for typical push-descriptor calls (zero heap allocation)
+/// and flushes into separate `PushDescriptorSet` tokens before exceeding 32 KiB so
+/// arbitrarily large push-descriptor batches never overflow `TokenChunk::USABLE_SLAB_BYTES`.
+struct PushDescRecordBuf<'a> {
+    cb: &'a mut VrooomCommandBuffer,
+    bind_point: u32,
+    set: u32,
+    layout_ptr: u64,
+    layout_id: u64,
+    record_mem_free_epoch: u64,
+    stack: [u8; 4096],
+    stack_len: usize,
+    heap: Vec<u8>,
+    entry_count: u32,
+    emitted_any: bool,
+}
+
+impl<'a> PushDescRecordBuf<'a> {
+    const FLUSH_THRESHOLD: usize = 32 * 1024;
+
+    fn new(
+        cb: &'a mut VrooomCommandBuffer,
+        bind_point: u32,
+        set: u32,
+        layout_ptr: u64,
+        layout_id: u64,
+        record_mem_free_epoch: u64,
+    ) -> Self {
+        Self {
+            cb,
+            bind_point,
+            set,
+            layout_ptr,
+            layout_id,
+            record_mem_free_epoch,
+            stack: [0u8; 4096],
+            stack_len: 0,
+            heap: Vec::new(),
+            entry_count: 0,
+            emitted_any: false,
+        }
+    }
+
+    #[inline]
+    fn current_len(&self) -> usize {
+        if self.heap.is_empty() {
+            self.stack_len
+        } else {
+            self.heap.len()
+        }
+    }
+
+    fn flush(&mut self) {
+        let hdr = CmdPushDescriptorSetHeader {
+            bind_point: self.bind_point,
+            set: self.set,
+            layout_ptr: self.layout_ptr,
+            layout_id: self.layout_id,
+            record_mem_free_epoch: self.record_mem_free_epoch,
+            entry_count: self.entry_count,
+            _pad: 0,
+        };
+        let bytes: &[u8] = if self.heap.is_empty() {
+            &self.stack[..self.stack_len]
+        } else {
+            &self.heap
+        };
+        let _ = self
+            .cb
+            .tokens
+            .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, bytes);
+        self.stack_len = 0;
+        self.heap.clear();
+        self.entry_count = 0;
+        self.emitted_any = true;
+    }
+
+    fn append_bytes(&mut self, bytes: &[u8]) -> bool {
+        if self.heap.is_empty() && self.stack_len + bytes.len() <= self.stack.len() {
+            self.stack[self.stack_len..self.stack_len + bytes.len()].copy_from_slice(bytes);
+            self.stack_len += bytes.len();
+            return true;
+        }
+        if self.heap.is_empty() {
+            let cap = (self.stack_len + bytes.len()).max(self.stack.len() * 2);
+            if self.heap.try_reserve(cap).is_err() {
+                self.cb.tokens.oom_or_overflow = true;
+                return false;
+            }
+            self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+            self.stack_len = 0;
+        } else if self.heap.try_reserve(bytes.len()).is_err() {
+            self.cb.tokens.oom_or_overflow = true;
+            return false;
+        }
+        self.heap.extend_from_slice(bytes);
+        true
+    }
+
+    fn push_record_parts(
+        &mut self,
+        kind: u8,
+        flags: u8,
+        dst_binding: u32,
+        dst_array_elem: u32,
+        part_a: &[u8],
+        part_b: &[u8],
+    ) -> bool {
+        let Some(byte_len) = part_a.len().checked_add(part_b.len()) else {
+            self.cb.tokens.oom_or_overflow = true;
+            return false;
+        };
+        let Ok(byte_len_u32) = u32::try_from(byte_len) else {
+            self.cb.tokens.oom_or_overflow = true;
+            return false;
+        };
+        let padded_len = (byte_len.saturating_add(7)) & !7;
+        let pad_bytes = padded_len - byte_len;
+        let rec_total = core::mem::size_of::<PushWriteRecordHeader>() + padded_len;
+        if self.entry_count > 0 && self.current_len() + rec_total > Self::FLUSH_THRESHOLD {
+            self.flush();
+        }
+        let rec = PushWriteRecordHeader {
+            kind,
+            flags,
+            _pad: 0,
+            dst_binding,
+            dst_array_elem,
+            byte_len: byte_len_u32,
+        };
+        let rec_bytes = unsafe {
+            core::slice::from_raw_parts(
+                &rec as *const PushWriteRecordHeader as *const u8,
+                core::mem::size_of::<PushWriteRecordHeader>(),
+            )
+        };
+        if !self.append_bytes(rec_bytes) {
+            return false;
+        }
+        if !part_a.is_empty() && !self.append_bytes(part_a) {
+            return false;
+        }
+        if !part_b.is_empty() && !self.append_bytes(part_b) {
+            return false;
+        }
+        if pad_bytes > 0 {
+            static ZEROS: [u8; 8] = [0u8; 8];
+            if !self.append_bytes(&ZEROS[..pad_bytes]) {
+                return false;
+            }
+        }
+        self.entry_count = self.entry_count.saturating_add(1);
+        true
+    }
+
+    fn finish(mut self) {
+        if self.entry_count > 0 || !self.emitted_any {
+            self.flush();
+        }
+    }
+}
+
+#[inline]
+unsafe fn pod_as_bytes<T>(val: &T) -> &[u8] {
+    core::slice::from_raw_parts(val as *const T as *const u8, core::mem::size_of::<T>())
+}
+
+unsafe fn resolve_push_buffer(
+    pools: &DevicePools,
+    bi: &sys::VkDescriptorBufferInfo,
+) -> PushBufferPayload {
+    if !bi.buffer.is_null() {
+        let buf_h = GenHandle::from_raw_handle(bi.buffer);
+        if buf_h.matches_kind(HandleKind::Buffer) {
+            if let Some(buf) = pools
+                .buffers
+                .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+            {
+                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                    let avail = buf.bound_size - bi.offset;
+                    let whole = bi.range == u64::MAX;
+                    let size = if whole { avail } else { bi.range.min(avail) };
+                    return PushBufferPayload {
+                        ptr: buf.bound_ptr.add(bi.offset as usize) as u64,
+                        size,
+                        avail,
+                        whole: u8::from(whole),
+                        _pad: [0; 7],
+                    };
+                }
+            }
+        }
+    }
+    PushBufferPayload {
+        ptr: 0,
+        size: 0,
+        avail: 0,
+        whole: 0,
+        _pad: [0; 7],
+    }
+}
+
+unsafe fn resolve_push_image(
+    pools: &DevicePools,
+    image_view: sys::VkImageView,
+) -> Option<DescriptorImageBinding> {
+    if image_view.is_null() {
+        return None;
+    }
+    let vh = GenHandle::from_raw_handle(image_view);
+    if !vh.matches_kind(HandleKind::ImageView) {
+        return None;
+    }
+    let view = pools
+        .image_views
+        .get_ref_lockfree(vh.slot(), vh.generation())?;
+    if let Some(ref binding) = view.cached_desc_binding {
+        return Some(*binding);
+    }
+    let imgs = pools.images.lock().unpoisoned();
+    let img = imgs.get(view.image.slot(), view.image.generation())?;
+    Some(img.to_descriptor_binding(view))
+}
+
+unsafe fn resolve_push_sampler(
+    pools: &DevicePools,
+    sampler: sys::VkSampler,
+) -> Option<DescriptorSamplerBinding> {
+    if sampler.is_null() {
+        return None;
+    }
+    let sh = GenHandle::from_raw_handle(sampler);
+    if !sh.matches_kind(HandleKind::Sampler) {
+        return None;
+    }
+    pools
+        .samplers
+        .get_ref_lockfree(sh.slot(), sh.generation())
+        .map(|s| s.0)
+}
+
+unsafe fn resolve_push_buffer_view(
+    pools: &DevicePools,
+    buffer_view: sys::VkBufferView,
+) -> Option<DescriptorImageBinding> {
+    if buffer_view.is_null() {
+        return None;
+    }
+    let bvh = GenHandle::from_raw_handle(buffer_view);
+    if !bvh.matches_kind(HandleKind::BufferView) {
+        return None;
+    }
+    let bv = pools
+        .buffer_views
+        .get_ref_lockfree(bvh.slot(), bvh.generation())?;
+    if let Some(ref binding) = bv.cached_desc_binding {
+        return Some(*binding);
+    }
+    let buf = pools
+        .buffers
+        .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())?;
+    Some(bv.to_descriptor_binding(buf))
+}
+
+unsafe fn resolve_push_accel(
+    pools: &DevicePools,
+    raw_as: sys::VkAccelerationStructureKHR,
+) -> PushAccelPayload {
+    if !raw_as.is_null() {
+        let ash = GenHandle::from_raw_handle(raw_as);
+        if ash.matches_kind(HandleKind::AccelerationStructureKHR) {
+            let accel_structs = pools.accel_structs.lock().unpoisoned();
+            if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
+                let (ptr, size) = resolve_as_ptr_size_lockfree(pools, a);
+                return PushAccelPayload {
+                    ptr: ptr as u64,
+                    size,
+                };
+            }
+        }
+    }
+    PushAccelPayload { ptr: 0, size: 0 }
+}
 
 // A bind token carries at most one set's dynamic offsets:
 // `CmdBindDescriptorSetsPayload::dynamic_offsets` is `[u32; 32]`.
@@ -136,6 +425,7 @@ impl VrooomDriver {
                     cb.as_jobs.clear();
                     cb.secondary_snapshot = None;
                     cb.kept_secondaries.clear();
+                    cb.kept_push_layouts.clear();
                     cb.recording = false;
                 }
             }
@@ -188,6 +478,7 @@ impl VrooomDriver {
                 as_jobs: Vec::new(),
                 secondary_snapshot: None,
                 kept_secondaries: Vec::new(),
+                kept_push_layouts: Vec::new(),
             });
             newly_alloc.push(Box::into_raw(cb));
         }
@@ -280,6 +571,7 @@ impl VrooomDriver {
         cb.as_jobs.clear();
         cb.secondary_snapshot = None;
         cb.kept_secondaries.clear();
+        cb.kept_push_layouts.clear();
         cb.recording = false;
         sys::VK_SUCCESS
     }
@@ -305,6 +597,7 @@ impl VrooomDriver {
         cb.as_jobs.clear();
         cb.secondary_snapshot = None;
         cb.kept_secondaries.clear();
+        cb.kept_push_layouts.clear();
         cb.recording = true;
         sys::VK_SUCCESS
     }
@@ -404,11 +697,16 @@ impl VrooomDriver {
         let mut dyn_counts = [0usize; MAX_DESCRIPTOR_SETS];
         if !cb.device.is_null() {
             let dev = &*cb.device;
-            let sets = dev.pools.desc_sets.lock().unpoisoned();
+            #[cfg(feature = "hardened")]
+            let _host_slab_guard = dev.pools.hardened_host_read_lock.read().unpoisoned();
             for (i, dc) in dyn_counts.iter_mut().take(set_count as usize).enumerate() {
                 let set_h = GenHandle::from_raw_handle(*p_descriptor_sets.add(i));
                 if set_h.matches_kind(HandleKind::DescriptorSet) {
-                    if let Some(slot) = sets.get(set_h.slot(), set_h.generation()) {
+                    if let Some(slot) = dev
+                        .pools
+                        .desc_sets
+                        .get_ref_lockfree(set_h.slot(), set_h.generation())
+                    {
                         *dc = (slot.inner.read().unpoisoned().dynamic_count as usize)
                             .min(MAX_DYNAMIC_BUFFERS_PER_SET);
                     }
@@ -535,61 +833,41 @@ impl VrooomDriver {
             return;
         }
         let dev = &*cb.device;
-        let dsl_id = if !layout.is_null() && (set as usize) < MAX_DESCRIPTOR_SETS {
+        let (layout_ptr, layout_id) = if !layout.is_null() && (set as usize) < MAX_DESCRIPTOR_SETS {
             let lh = GenHandle::from_raw_handle(layout);
-            let dsl_opt = {
+            let dsl_opt = if lh.matches_kind(HandleKind::PipelineLayout) {
                 let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                 pls.get(lh.slot(), lh.generation())
                     .and_then(|pl| pl.set_layouts[set as usize].clone())
+            } else {
+                None
             };
             if let Some(dsl_arc) = dsl_opt {
                 let id = dsl_arc.id;
-                dev.pools
-                    .retained_push_layouts
-                    .lock()
-                    .unpoisoned()
-                    .entry(id)
-                    .or_insert(dsl_arc);
-                id
+                let Some(ptr) = cb.retain_push_layout(&dsl_arc) else {
+                    cb.tokens.oom_or_overflow = true;
+                    return;
+                };
+                (ptr, id)
             } else {
-                0
+                (0, 0)
             }
         } else {
-            0
+            (0, 0)
         };
 
-        let mut stack_entries = [PushDescriptorWriteEntry {
-            dst_binding: 0,
-            dst_array_elem: 0,
-            desc_type: 0,
-            kind: 0,
-            handle_a: 0,
-            handle_b: 0,
-            offset: 0,
-            range: 0,
-        }; 16];
-        let mut stack_len: usize = 0;
-        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
-        let mut inline_blobs: Vec<u8> = Vec::new();
-        let mut push_entry = |e: PushDescriptorWriteEntry| {
-            if heap_entries.is_empty() && stack_len < stack_entries.len() {
-                stack_entries[stack_len] = e;
-                stack_len += 1;
-                true
-            } else {
-                if heap_entries.is_empty() {
-                    if heap_entries.try_reserve(stack_len + 16).is_err() {
-                        return false;
-                    }
-                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
-                }
-                if heap_entries.try_reserve(1).is_err() {
-                    return false;
-                }
-                heap_entries.push(e);
-                true
-            }
-        };
+        let record_mem_free_epoch = dev.cp_shared.mem_free_epoch.load(Ordering::Acquire);
+        #[cfg(feature = "hardened")]
+        let _host_slab_guard = dev.pools.hardened_host_read_lock.read().unpoisoned();
+        let pools = &dev.pools;
+        let mut enc = PushDescRecordBuf::new(
+            cb,
+            pipeline_bind_point as u32,
+            set,
+            layout_ptr,
+            layout_id,
+            record_mem_free_epoch,
+        );
         for i in 0..descriptor_write_count as usize {
             let w = &*p_descriptor_writes.add(i);
             match w.descriptorType {
@@ -602,42 +880,98 @@ impl VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bi = &*w.pBufferInfo.add(d);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: w.dstBinding,
-                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
-                            desc_type: w.descriptorType as u32,
-                            kind: 0,
-                            handle_a: GenHandle::from_raw_handle(bi.buffer).0,
-                            handle_b: 0,
-                            offset: bi.offset,
-                            range: bi.range,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let payload = resolve_push_buffer(pools, bi);
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_BUFFER,
+                            0,
+                            w.dstBinding,
+                            w.dstArrayElement.saturating_add(d as u32),
+                            pod_as_bytes(&payload),
+                            &[],
+                        ) {
                             return;
                         }
                     }
                 }
-                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
-                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
                     if w.pImageInfo.is_null() {
                         continue;
                     }
                     for d in 0..w.descriptorCount as usize {
                         let ii = &*w.pImageInfo.add(d);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: w.dstBinding,
-                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
-                            desc_type: w.descriptorType as u32,
-                            kind: 1,
-                            handle_a: GenHandle::from_raw_handle(ii.imageView).0,
-                            handle_b: GenHandle::from_raw_handle(ii.sampler).0,
-                            offset: 0,
-                            range: 0,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let img = resolve_push_image(pools, ii.imageView);
+                        let samp = resolve_push_sampler(pools, ii.sampler);
+                        let mut flags = 0u8;
+                        let part_a = if let Some(ref b) = img {
+                            flags |= PUSH_FLAG_HAS_IMAGE;
+                            pod_as_bytes(b)
+                        } else {
+                            &[]
+                        };
+                        let part_b = if let Some(ref s) = samp {
+                            flags |= PUSH_FLAG_HAS_SAMPLER;
+                            pod_as_bytes(s)
+                        } else {
+                            &[]
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_COMBINED_IMAGE_SAMPLER,
+                            flags,
+                            w.dstBinding,
+                            w.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            part_b,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => {
+                    if w.pImageInfo.is_null() {
+                        continue;
+                    }
+                    for d in 0..w.descriptorCount as usize {
+                        let ii = &*w.pImageInfo.add(d);
+                        let img = resolve_push_image(pools, ii.imageView);
+                        let (flags, part_a) = if let Some(ref b) = img {
+                            (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_IMAGE,
+                            flags,
+                            w.dstBinding,
+                            w.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    if w.pImageInfo.is_null() {
+                        continue;
+                    }
+                    for d in 0..w.descriptorCount as usize {
+                        let ii = &*w.pImageInfo.add(d);
+                        let samp = resolve_push_sampler(pools, ii.sampler);
+                        let (flags, part_a) = if let Some(ref s) = samp {
+                            (PUSH_FLAG_HAS_SAMPLER, pod_as_bytes(s))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_SAMPLER,
+                            flags,
+                            w.dstBinding,
+                            w.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
                             return;
                         }
                     }
@@ -649,17 +983,20 @@ impl VrooomDriver {
                     }
                     for d in 0..w.descriptorCount as usize {
                         let bv = *w.pTexelBufferView.add(d);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: w.dstBinding,
-                            dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
-                            desc_type: w.descriptorType as u32,
-                            kind: 2,
-                            handle_a: GenHandle::from_raw_handle(bv).0,
-                            handle_b: 0,
-                            offset: 0,
-                            range: 0,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let img = resolve_push_buffer_view(pools, bv);
+                        let (flags, part_a) = if let Some(ref b) = img {
+                            (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_IMAGE,
+                            flags,
+                            w.dstBinding,
+                            w.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
                             return;
                         }
                     }
@@ -681,22 +1018,16 @@ impl VrooomDriver {
                             .min(w.descriptorCount as usize)
                             .min(MAX_INLINE_UBO_SLAB_BYTES);
                         if let Some(blob) = checked_raw_slice(inline_ptr, n) {
-                            if inline_blobs.try_reserve(blob.len()).is_err()
-                                || !push_entry(PushDescriptorWriteEntry {
-                                    dst_binding: w.dstBinding,
-                                    dst_array_elem: w.dstArrayElement,
-                                    desc_type: w.descriptorType as u32,
-                                    kind: 3,
-                                    handle_a: 0,
-                                    handle_b: 0,
-                                    offset: 0,
-                                    range: n as u64,
-                                })
-                            {
-                                cb.tokens.oom_or_overflow = true;
+                            if !enc.push_record_parts(
+                                PUSH_WRITE_INLINE_UBO,
+                                0,
+                                w.dstBinding,
+                                w.dstArrayElement,
+                                blob,
+                                &[],
+                            ) {
                                 return;
                             }
-                            inline_blobs.extend_from_slice(blob);
                         }
                     }
                 }
@@ -717,17 +1048,15 @@ impl VrooomDriver {
                         let n = as_count.min(w.descriptorCount as usize);
                         for d in 0..n {
                             let raw_as = *as_ptr_arr.add(d);
-                            if !push_entry(PushDescriptorWriteEntry {
-                                dst_binding: w.dstBinding,
-                                dst_array_elem: w.dstArrayElement.saturating_add(d as u32),
-                                desc_type: w.descriptorType as u32,
-                                kind: 4,
-                                handle_a: GenHandle::from_raw_handle(raw_as).0,
-                                handle_b: 0,
-                                offset: 0,
-                                range: 0,
-                            }) {
-                                cb.tokens.oom_or_overflow = true;
+                            let payload = resolve_push_accel(pools, raw_as);
+                            if !enc.push_record_parts(
+                                PUSH_WRITE_ACCEL_STRUCT,
+                                0,
+                                w.dstBinding,
+                                w.dstArrayElement.saturating_add(d as u32),
+                                pod_as_bytes(&payload),
+                                &[],
+                            ) {
                                 return;
                             }
                         }
@@ -736,48 +1065,7 @@ impl VrooomDriver {
                 _ => {}
             }
         }
-        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
-            &stack_entries[..stack_len]
-        } else {
-            &heap_entries
-        };
-        let hdr = CmdPushDescriptorSetHeader {
-            bind_point: pipeline_bind_point as u32,
-            set,
-            layout: dsl_id,
-            entry_count: entries_slice.len() as u32,
-            _pad: 0,
-        };
-        let entry_bytes_len = std::mem::size_of_val(entries_slice);
-        if inline_blobs.is_empty() {
-            let entry_bytes = if entry_bytes_len > 0 {
-                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
-            } else {
-                &[]
-            };
-            let _ =
-                cb.tokens
-                    .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
-        } else {
-            let Some(total_extra) = entry_bytes_len.checked_add(inline_blobs.len()) else {
-                cb.tokens.oom_or_overflow = true;
-                return;
-            };
-            let Some(mut extra) = try_vec_with_capacity::<u8>(total_extra) else {
-                cb.tokens.oom_or_overflow = true;
-                return;
-            };
-            if entry_bytes_len > 0 {
-                extra.extend_from_slice(core::slice::from_raw_parts(
-                    entries_slice.as_ptr() as *const u8,
-                    entry_bytes_len,
-                ));
-            }
-            extra.extend_from_slice(&inline_blobs);
-            let _ = cb
-                .tokens
-                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
-        }
+        enc.finish();
     }
 
     pub(crate) unsafe fn cmd_push_descriptor_set2(
@@ -843,72 +1131,50 @@ impl VrooomDriver {
         let tpl_bind_point = tpl.pipeline_bind_point;
         let tpl_layout = tpl.pipeline_layout;
         let tpl_set = tpl.set;
-        let tpl_push_dsl_id = tpl.push_dsl_id;
         let eff_layout_h = if !layout.is_null() {
             GenHandle::from_raw_handle(layout)
         } else {
             tpl_layout
         };
         let eff_set = set;
-        let dsl_id = if tpl_push_dsl_id != 0 && eff_layout_h == tpl_layout && eff_set == tpl_set {
-            tpl_push_dsl_id
-        } else if eff_layout_h.matches_kind(HandleKind::PipelineLayout)
-            && (eff_set as usize) < MAX_DESCRIPTOR_SETS
-        {
-            let dsl_opt = {
+        let dsl_arc_opt = if eff_layout_h == tpl_layout && eff_set == tpl_set {
+            tpl.push_dsl.clone()
+        } else {
+            None
+        }
+        .or_else(|| {
+            if eff_layout_h.matches_kind(HandleKind::PipelineLayout)
+                && (eff_set as usize) < MAX_DESCRIPTOR_SETS
+            {
                 let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
                 pls.get(eff_layout_h.slot(), eff_layout_h.generation())
                     .and_then(|pl| pl.set_layouts[eff_set as usize].clone())
-            };
-            if let Some(dsl_arc) = dsl_opt {
-                let id = dsl_arc.id;
-                dev.pools
-                    .retained_push_layouts
-                    .lock()
-                    .unpoisoned()
-                    .entry(id)
-                    .or_insert(dsl_arc);
-                id
             } else {
-                0
+                None
             }
+        });
+        let (layout_ptr, layout_id) = if let Some(dsl_arc) = dsl_arc_opt {
+            let id = dsl_arc.id;
+            let Some(ptr) = cb.retain_push_layout(&dsl_arc) else {
+                cb.tokens.oom_or_overflow = true;
+                return;
+            };
+            (ptr, id)
         } else {
-            0
+            (0, 0)
         };
 
+        let record_mem_free_epoch = dev.cp_shared.mem_free_epoch.load(Ordering::Acquire);
+        let pools = &dev.pools;
         let data_bytes = p_data as *const u8;
-        let mut stack_entries = [PushDescriptorWriteEntry {
-            dst_binding: 0,
-            dst_array_elem: 0,
-            desc_type: 0,
-            kind: 0,
-            handle_a: 0,
-            handle_b: 0,
-            offset: 0,
-            range: 0,
-        }; 16];
-        let mut stack_len: usize = 0;
-        let mut heap_entries: Vec<PushDescriptorWriteEntry> = Vec::new();
-        let mut inline_blobs: Vec<u8> = Vec::new();
-        let mut push_entry = |e: PushDescriptorWriteEntry| -> bool {
-            if heap_entries.is_empty() && stack_len < stack_entries.len() {
-                stack_entries[stack_len] = e;
-                stack_len += 1;
-                true
-            } else {
-                if heap_entries.is_empty() {
-                    if heap_entries.try_reserve(stack_len + 16).is_err() {
-                        return false;
-                    }
-                    heap_entries.extend_from_slice(&stack_entries[..stack_len]);
-                }
-                if heap_entries.try_reserve(1).is_err() {
-                    return false;
-                }
-                heap_entries.push(e);
-                true
-            }
-        };
+        let mut enc = PushDescRecordBuf::new(
+            cb,
+            tpl_bind_point as u32,
+            eff_set,
+            layout_ptr,
+            layout_id,
+            record_mem_free_epoch,
+        );
         for entry in tpl_entries.iter() {
             let base = data_bytes.add(entry.offset);
             match entry.descriptorType {
@@ -921,42 +1187,98 @@ impl VrooomDriver {
                             break;
                         };
                         let bi = &*(base.add(step) as *const sys::VkDescriptorBufferInfo);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: entry.dstBinding,
-                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
-                            desc_type: entry.descriptorType as u32,
-                            kind: 0,
-                            handle_a: GenHandle::from_raw_handle(bi.buffer).0,
-                            handle_b: 0,
-                            offset: bi.offset,
-                            range: bi.range,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let payload = resolve_push_buffer(pools, bi);
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_BUFFER,
+                            0,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            pod_as_bytes(&payload),
+                            &[],
+                        ) {
                             return;
                         }
                     }
                 }
-                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-                | sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
-                | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
                     for d in 0..entry.descriptorCount as usize {
                         let Some(step) = d.checked_mul(entry.stride) else {
                             break;
                         };
                         let ii = &*(base.add(step) as *const sys::VkDescriptorImageInfo);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: entry.dstBinding,
-                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
-                            desc_type: entry.descriptorType as u32,
-                            kind: 1,
-                            handle_a: GenHandle::from_raw_handle(ii.imageView).0,
-                            handle_b: GenHandle::from_raw_handle(ii.sampler).0,
-                            offset: 0,
-                            range: 0,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let img = resolve_push_image(pools, ii.imageView);
+                        let samp = resolve_push_sampler(pools, ii.sampler);
+                        let mut flags = 0u8;
+                        let part_a = if let Some(ref b) = img {
+                            flags |= PUSH_FLAG_HAS_IMAGE;
+                            pod_as_bytes(b)
+                        } else {
+                            &[]
+                        };
+                        let part_b = if let Some(ref s) = samp {
+                            flags |= PUSH_FLAG_HAS_SAMPLER;
+                            pod_as_bytes(s)
+                        } else {
+                            &[]
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_COMBINED_IMAGE_SAMPLER,
+                            flags,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            part_b,
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let ii = &*(base.add(step) as *const sys::VkDescriptorImageInfo);
+                        let img = resolve_push_image(pools, ii.imageView);
+                        let (flags, part_a) = if let Some(ref b) = img {
+                            (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_IMAGE,
+                            flags,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
+                            return;
+                        }
+                    }
+                }
+                sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                    for d in 0..entry.descriptorCount as usize {
+                        let Some(step) = d.checked_mul(entry.stride) else {
+                            break;
+                        };
+                        let ii = &*(base.add(step) as *const sys::VkDescriptorImageInfo);
+                        let samp = resolve_push_sampler(pools, ii.sampler);
+                        let (flags, part_a) = if let Some(ref s) = samp {
+                            (PUSH_FLAG_HAS_SAMPLER, pod_as_bytes(s))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_SAMPLER,
+                            flags,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
                             return;
                         }
                     }
@@ -968,17 +1290,20 @@ impl VrooomDriver {
                             break;
                         };
                         let bv = *(base.add(step) as *const sys::VkBufferView);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: entry.dstBinding,
-                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
-                            desc_type: entry.descriptorType as u32,
-                            kind: 2,
-                            handle_a: GenHandle::from_raw_handle(bv).0,
-                            handle_b: 0,
-                            offset: 0,
-                            range: 0,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let img = resolve_push_buffer_view(pools, bv);
+                        let (flags, part_a) = if let Some(ref b) = img {
+                            (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
+                        } else {
+                            (0u8, &[][..])
+                        };
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_IMAGE,
+                            flags,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            part_a,
+                            &[],
+                        ) {
                             return;
                         }
                     }
@@ -986,22 +1311,16 @@ impl VrooomDriver {
                 sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => {
                     let n = (entry.descriptorCount as usize).min(MAX_INLINE_UBO_SLAB_BYTES);
                     if let Some(blob) = checked_raw_slice(base, n) {
-                        if inline_blobs.try_reserve(blob.len()).is_err()
-                            || !push_entry(PushDescriptorWriteEntry {
-                                dst_binding: entry.dstBinding,
-                                dst_array_elem: entry.dstArrayElement,
-                                desc_type: entry.descriptorType as u32,
-                                kind: 3,
-                                handle_a: 0,
-                                handle_b: 0,
-                                offset: 0,
-                                range: n as u64,
-                            })
-                        {
-                            cb.tokens.oom_or_overflow = true;
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_INLINE_UBO,
+                            0,
+                            entry.dstBinding,
+                            entry.dstArrayElement,
+                            blob,
+                            &[],
+                        ) {
                             return;
                         }
-                        inline_blobs.extend_from_slice(blob);
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
@@ -1010,17 +1329,15 @@ impl VrooomDriver {
                             break;
                         };
                         let raw_as = *(base.add(step) as *const sys::VkAccelerationStructureKHR);
-                        if !push_entry(PushDescriptorWriteEntry {
-                            dst_binding: entry.dstBinding,
-                            dst_array_elem: entry.dstArrayElement.saturating_add(d as u32),
-                            desc_type: entry.descriptorType as u32,
-                            kind: 4,
-                            handle_a: GenHandle::from_raw_handle(raw_as).0,
-                            handle_b: 0,
-                            offset: 0,
-                            range: 0,
-                        }) {
-                            cb.tokens.oom_or_overflow = true;
+                        let payload = resolve_push_accel(pools, raw_as);
+                        if !enc.push_record_parts(
+                            PUSH_WRITE_ACCEL_STRUCT,
+                            0,
+                            entry.dstBinding,
+                            entry.dstArrayElement.saturating_add(d as u32),
+                            pod_as_bytes(&payload),
+                            &[],
+                        ) {
                             return;
                         }
                     }
@@ -1028,48 +1345,7 @@ impl VrooomDriver {
                 _ => {}
             }
         }
-        let entries_slice: &[PushDescriptorWriteEntry] = if heap_entries.is_empty() {
-            &stack_entries[..stack_len]
-        } else {
-            &heap_entries
-        };
-        let hdr = CmdPushDescriptorSetHeader {
-            bind_point: tpl_bind_point as u32,
-            set: eff_set,
-            layout: dsl_id,
-            entry_count: entries_slice.len() as u32,
-            _pad: 0,
-        };
-        let entry_bytes_len = std::mem::size_of_val(entries_slice);
-        if inline_blobs.is_empty() {
-            let entry_bytes = if entry_bytes_len > 0 {
-                core::slice::from_raw_parts(entries_slice.as_ptr() as *const u8, entry_bytes_len)
-            } else {
-                &[]
-            };
-            let _ =
-                cb.tokens
-                    .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, entry_bytes);
-        } else {
-            let Some(total_extra) = entry_bytes_len.checked_add(inline_blobs.len()) else {
-                cb.tokens.oom_or_overflow = true;
-                return;
-            };
-            let Some(mut extra) = try_vec_with_capacity::<u8>(total_extra) else {
-                cb.tokens.oom_or_overflow = true;
-                return;
-            };
-            if entry_bytes_len > 0 {
-                extra.extend_from_slice(core::slice::from_raw_parts(
-                    entries_slice.as_ptr() as *const u8,
-                    entry_bytes_len,
-                ));
-            }
-            extra.extend_from_slice(&inline_blobs);
-            let _ = cb
-                .tokens
-                .push_pod_with_bytes(CmdOpcode::PushDescriptorSet, 0, &hdr, &extra);
-        }
+        enc.finish();
     }
 
     pub(crate) unsafe fn cmd_push_descriptor_set_with_template2(

@@ -80,6 +80,18 @@ impl<T: Default, const N: usize> StateRing<T, N> {
     pub(crate) unsafe fn read(&self, slot: usize) -> &T {
         (*self.slots[slot].get()).assume_init_ref()
     }
+
+    /// Invoke `f` on every initialized slot in `0..count` at a quiescent CP point.
+    ///
+    /// # Safety
+    /// Must only be called from the CP thread when no workers are reading any slot in `0..count`.
+    #[inline]
+    pub(crate) unsafe fn clear_prefix(&self, count: usize, mut f: impl FnMut(&mut T)) {
+        let n = count.min(self.initialized_len.get());
+        for i in 0..n {
+            f((*self.slots[i].get()).assume_init_mut());
+        }
+    }
 }
 
 impl<T, const N: usize> Drop for StateRing<T, N> {

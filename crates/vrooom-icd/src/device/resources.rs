@@ -674,18 +674,49 @@ pub struct PipelineLayoutState {
 }
 
 pub struct DescriptorPoolState {
-    #[allow(dead_code)]
     pub max_sets: u32,
     pub allocated_sets: Vec<GenHandle>,
+    /// O(1) handle -> index lookup into `allocated_sets` for `vkFreeDescriptorSets`.
+    pub allocated_index: HashMap<u64, usize>,
+}
+
+impl DescriptorPoolState {
+    #[inline]
+    pub fn push_set(&mut self, h: GenHandle) {
+        let idx = self.allocated_sets.len();
+        self.allocated_sets.push(h);
+        self.allocated_index.insert(h.0, idx);
+    }
+
+    #[inline]
+    pub fn pop_set(&mut self) -> Option<GenHandle> {
+        let h = self.allocated_sets.pop()?;
+        self.allocated_index.remove(&h.0);
+        Some(h)
+    }
+
+    #[inline]
+    pub fn remove_set(&mut self, h: GenHandle) -> bool {
+        let Some(pos) = self.allocated_index.remove(&h.0) else {
+            return false;
+        };
+        self.allocated_sets.swap_remove(pos);
+        if pos < self.allocated_sets.len() {
+            let moved = self.allocated_sets[pos];
+            self.allocated_index.insert(moved.0, pos);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn take_all_sets(&mut self) -> Vec<GenHandle> {
+        self.allocated_index.clear();
+        core::mem::take(&mut self.allocated_sets)
+    }
 }
 
 pub struct DescriptorSetState {
     pub layout: GenHandle,
-    /// Per-set monotonic update counter bumped via plain Relaxed load + Release store on
-    /// `vkUpdateDescriptorSets` / `vkUpdateDescriptorSetWithTemplate` (externally synchronized
-    /// per Vulkan §14.2.5) — avoids a global `lock xadd` and lets CP cache reuse check per-set
-    /// staleness lock-free.
-    pub update_version: AtomicU64,
     pub buffers: [DescriptorBufferBinding; MAX_BINDINGS_PER_SET],
     /// Total remaining bytes in the underlying VkBuffer starting at `VkDescriptorBufferInfo.offset`,
     /// needed for dynamic UBO/SSBO offsets (`offset + dynamicOffset + range <= bound_size`).
@@ -724,15 +755,15 @@ pub struct DescriptorSetState {
 
 impl DescriptorSetState {
     /// Lazily allocate the per-set inline UBO slab (if `inline_mask != 0`) and wire all
-    /// inline binding buffer pointers to it.
+    /// inline binding buffer pointers to it (mirroring into `ext.buffers` when extended).
     pub fn init_inline_ubo(&mut self) {
         if self.inline_mask == 0 {
             return;
         }
-        let slab = self
+        let base_ptr = self
             .inline_ubo
-            .get_or_insert_with(|| Arc::new([0u8; MAX_INLINE_UBO_SLAB_BYTES]));
-        let base_ptr = slab.as_ptr() as *mut u8;
+            .get_or_insert_with(|| Arc::new([0u8; MAX_INLINE_UBO_SLAB_BYTES]))
+            .as_ptr() as *mut u8;
         let mut m = self.inline_mask;
         while m != 0 {
             let b = m.trailing_zeros() as usize;
@@ -740,19 +771,18 @@ impl DescriptorSetState {
             let off = self.inline_offsets[b] as usize;
             let sz = self.inline_sizes[b] as usize;
             if off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
-                self.buffers[b] = DescriptorBufferBinding {
+                let binding = DescriptorBufferBinding {
                     ptr: unsafe { base_ptr.add(off) },
                     size: sz as u64,
                 };
-                self.buffer_avail_sizes[b] = sz as u64;
-                self.buffer_whole_size[b] = false;
-                self.buffers_mask |= 1u16 << b;
+                self.write_buffer(b, binding, sz as u64, false);
             }
         }
     }
 
     /// Copy-on-write update into an inline UBO binding, refreshing all inline binding pointers
-    /// if `Arc::make_mut` cloned a new backing slab while workers held the previous snapshot.
+    /// (both inline and extended `ext.buffers` mirrors) if `Arc::make_mut` cloned a new backing
+    /// slab while workers held the previous snapshot.
     pub fn write_inline_ubo(&mut self, binding_idx: usize, byte_off: usize, src: &[u8]) {
         if binding_idx >= MAX_BINDINGS_PER_SET
             || (self.inline_mask & (1u16 << binding_idx)) == 0
@@ -769,12 +799,15 @@ impl DescriptorSetState {
         if copy_n == 0 {
             return;
         }
-        let slab_arc = self
-            .inline_ubo
-            .get_or_insert_with(|| Arc::new([0u8; MAX_INLINE_UBO_SLAB_BYTES]));
-        let slab_mut = Arc::make_mut(slab_arc);
-        slab_mut[base_off + byte_off..base_off + byte_off + copy_n].copy_from_slice(&src[..copy_n]);
-        let base_ptr = slab_mut.as_mut_ptr();
+        let base_ptr = {
+            let slab_arc = self
+                .inline_ubo
+                .get_or_insert_with(|| Arc::new([0u8; MAX_INLINE_UBO_SLAB_BYTES]));
+            let slab_mut = Arc::make_mut(slab_arc);
+            slab_mut[base_off + byte_off..base_off + byte_off + copy_n]
+                .copy_from_slice(&src[..copy_n]);
+            slab_mut.as_mut_ptr()
+        };
         let mut m = self.inline_mask;
         while m != 0 {
             let b = m.trailing_zeros() as usize;
@@ -782,13 +815,69 @@ impl DescriptorSetState {
             let off = self.inline_offsets[b] as usize;
             let sz = self.inline_sizes[b] as usize;
             if off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
-                self.buffers[b] = DescriptorBufferBinding {
+                let binding = DescriptorBufferBinding {
                     ptr: unsafe { base_ptr.add(off) },
                     size: sz as u64,
                 };
-                self.buffer_avail_sizes[b] = sz as u64;
-                self.buffer_whole_size[b] = false;
-                self.buffers_mask |= 1u16 << b;
+                self.write_buffer(b, binding, sz as u64, false);
+            }
+        }
+    }
+
+    /// Copy-on-write self-copy within the same descriptor set's inline UBO slab (avoiding a full
+    /// set clone).
+    pub fn copy_inline_ubo_within(
+        &mut self,
+        src_binding: usize,
+        src_off: usize,
+        dst_binding: usize,
+        dst_off: usize,
+        len: usize,
+    ) {
+        if src_binding >= MAX_BINDINGS_PER_SET
+            || dst_binding >= MAX_BINDINGS_PER_SET
+            || (self.inline_mask & (1u16 << dst_binding)) == 0
+            || len == 0
+        {
+            return;
+        }
+        let d_base = self.inline_offsets[dst_binding] as usize;
+        let d_sz = self.inline_sizes[dst_binding] as usize;
+        let s_base = self.inline_offsets[src_binding] as usize;
+        let s_sz = self.inline_sizes[src_binding] as usize;
+        if dst_off >= d_sz
+            || src_off >= s_sz
+            || d_base.saturating_add(d_sz) > MAX_INLINE_UBO_SLAB_BYTES
+            || s_base.saturating_add(s_sz) > MAX_INLINE_UBO_SLAB_BYTES
+        {
+            return;
+        }
+        let copy_n = len.min(d_sz - dst_off).min(s_sz - src_off);
+        if copy_n == 0 {
+            return;
+        }
+        let base_ptr = {
+            let slab_arc = self
+                .inline_ubo
+                .get_or_insert_with(|| Arc::new([0u8; MAX_INLINE_UBO_SLAB_BYTES]));
+            let slab_mut = Arc::make_mut(slab_arc);
+            let s_start = s_base + src_off;
+            let d_start = d_base + dst_off;
+            slab_mut.copy_within(s_start..s_start + copy_n, d_start);
+            slab_mut.as_mut_ptr()
+        };
+        let mut m = self.inline_mask;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let off = self.inline_offsets[b] as usize;
+            let sz = self.inline_sizes[b] as usize;
+            if off.saturating_add(sz) <= MAX_INLINE_UBO_SLAB_BYTES {
+                let binding = DescriptorBufferBinding {
+                    ptr: unsafe { base_ptr.add(off) },
+                    size: sz as u64,
+                };
+                self.write_buffer(b, binding, sz as u64, false);
             }
         }
     }
@@ -798,7 +887,6 @@ impl Clone for DescriptorSetState {
     fn clone(&self) -> Self {
         Self {
             layout: self.layout,
-            update_version: AtomicU64::new(self.update_version.load(Ordering::Relaxed)),
             buffers: self.buffers,
             buffer_avail_sizes: self.buffer_avail_sizes,
             buffer_whole_size: self.buffer_whole_size,
@@ -825,21 +913,12 @@ impl Clone for DescriptorSetState {
 }
 
 impl DescriptorSetState {
-    /// Bump this set's version counter without a locked RMW instruction.
-    /// Caller holds exclusive access to this `DescriptorSetState` per Vulkan §14.2.5.
-    #[inline(always)]
-    pub fn bump_version(&self) {
-        let next = self.update_version.load(Ordering::Relaxed).wrapping_add(1);
-        self.update_version.store(next, Ordering::Release);
-    }
-
     /// Reset metadata & drop optional heap allocations in-place so the backing ~7 KiB
     /// descriptor slot arrays can be reused by `ConcurrentSlab::alloc_reused` without zeroing
     /// or moving untouched slots. Every reader checks `buffers_mask`/`images_mask`/`samplers_mask`.
     #[inline]
     pub fn reset_for_reuse(&mut self) {
         self.layout = GenHandle::NULL;
-        self.bump_version();
         self.buffers_mask = 0;
         self.images_mask = 0;
         self.samplers_mask = 0;
@@ -1032,6 +1111,35 @@ impl DescriptorSetState {
         }
     }
 
+    /// Clear a sampler descriptor slot when writing `VK_NULL_HANDLE`, preserving immutable
+    /// samplers and avoiding allocating/resizing `ext.samplers` for null writes.
+    #[inline]
+    pub fn clear_sampler(&mut self, slot: usize) {
+        let is_imm = if let Some(ref ext_arc) = self.ext {
+            ext_arc
+                .has_immutable_sampler
+                .get(slot)
+                .copied()
+                .unwrap_or(false)
+        } else if slot < MAX_BINDINGS_PER_SET {
+            self.has_immutable_sampler[slot]
+        } else {
+            return;
+        };
+        if is_imm {
+            return;
+        }
+        if slot < MAX_BINDINGS_PER_SET {
+            self.samplers[slot] = DescriptorSamplerBinding::default();
+            self.samplers_mask &= !(1u16 << slot);
+        }
+        if let Some(ref mut ext_arc) = self.ext {
+            if slot < ext_arc.samplers.len() {
+                Arc::make_mut(ext_arc).samplers[slot] = DescriptorSamplerBinding::default();
+            }
+        }
+    }
+
     #[inline]
     pub fn write_immutable_sampler(&mut self, slot: usize, binding: DescriptorSamplerBinding) {
         if let Some(ref mut ext_arc) = self.ext {
@@ -1186,31 +1294,106 @@ impl DescriptorSetState {
         if has_samp {
             self.write_sampler(d_idx, samp);
         } else {
-            let dst_imm = if let Some(ref ext_arc) = self.ext {
-                ext_arc
-                    .has_immutable_sampler
-                    .get(d_idx)
-                    .copied()
-                    .unwrap_or(false)
-            } else if d_idx < MAX_BINDINGS_PER_SET {
-                self.has_immutable_sampler[d_idx]
-            } else {
-                true
-            };
-            if !dst_imm {
-                if d_idx < MAX_BINDINGS_PER_SET {
-                    self.samplers[d_idx] = DescriptorSamplerBinding::default();
-                    self.samplers_mask &= !(1u16 << d_idx);
-                }
-                if let Some(ref mut ext_arc) = self.ext {
-                    if d_idx < ext_arc.samplers.len() {
-                        Arc::make_mut(ext_arc).samplers[d_idx] =
-                            DescriptorSamplerBinding::default();
-                    }
-                }
-            }
+            self.clear_sampler(d_idx);
         }
     }
+
+    /// Snapshot one descriptor slot for in-place self-copies (`vkCopyDescriptorSet` with
+    /// `srcSet == dstSet`) without cloning the entire set or its extended bindless arrays.
+    #[inline]
+    pub fn read_slot_snapshot(&self, s_idx: usize) -> SlotCopySnapshot {
+        let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = self.ext {
+            if s_idx < src_ext.buffers.len() {
+                let b = src_ext.buffers[s_idx];
+                (
+                    b,
+                    src_ext.buffer_avail_sizes[s_idx],
+                    src_ext.buffer_whole_size[s_idx],
+                    !b.ptr.is_null(),
+                )
+            } else {
+                (DescriptorBufferBinding::default(), 0, false, false)
+            }
+        } else if s_idx < MAX_BINDINGS_PER_SET && (self.buffers_mask & (1u16 << s_idx)) != 0 {
+            (
+                self.buffers[s_idx],
+                self.buffer_avail_sizes[s_idx],
+                self.buffer_whole_size[s_idx],
+                true,
+            )
+        } else {
+            (DescriptorBufferBinding::default(), 0, false, false)
+        };
+
+        let (img, has_img) = if let Some(ref src_ext) = self.ext {
+            if s_idx < src_ext.images.len() {
+                let im = src_ext.images[s_idx];
+                (im, !im.ptr.is_null())
+            } else {
+                (DescriptorImageBinding::default(), false)
+            }
+        } else if s_idx < MAX_BINDINGS_PER_SET && (self.images_mask & (1u16 << s_idx)) != 0 {
+            (self.images[s_idx], true)
+        } else {
+            (DescriptorImageBinding::default(), false)
+        };
+
+        let (samp, has_samp) = if let Some(ref src_ext) = self.ext {
+            if s_idx < src_ext.samplers.len() {
+                (src_ext.samplers[s_idx], true)
+            } else {
+                (DescriptorSamplerBinding::default(), false)
+            }
+        } else if s_idx < MAX_BINDINGS_PER_SET && (self.samplers_mask & (1u16 << s_idx)) != 0 {
+            (self.samplers[s_idx], true)
+        } else {
+            (DescriptorSamplerBinding::default(), false)
+        };
+
+        SlotCopySnapshot {
+            buf,
+            avail,
+            whole,
+            has_buf,
+            img,
+            has_img,
+            samp,
+            has_samp,
+        }
+    }
+
+    /// Apply a snapshot produced by [`Self::read_slot_snapshot`] into destination slot `d_idx`.
+    #[inline]
+    pub fn write_slot_snapshot(&mut self, d_idx: usize, snap: &SlotCopySnapshot) {
+        if snap.has_buf
+            || d_idx < MAX_BINDINGS_PER_SET
+            || self.ext.as_ref().is_some_and(|e| d_idx < e.buffers.len())
+        {
+            self.write_buffer(d_idx, snap.buf, snap.avail, snap.whole);
+        }
+        if snap.has_img
+            || d_idx < MAX_BINDINGS_PER_SET
+            || self.ext.as_ref().is_some_and(|e| d_idx < e.images.len())
+        {
+            self.write_image_ref(d_idx, &snap.img);
+        }
+        if snap.has_samp {
+            self.write_sampler_ref(d_idx, &snap.samp);
+        } else {
+            self.clear_sampler(d_idx);
+        }
+    }
+}
+
+pub struct SlotCopySnapshot {
+    pub buf: DescriptorBufferBinding,
+    pub avail: u64,
+    pub whole: bool,
+    pub has_buf: bool,
+    pub img: DescriptorImageBinding,
+    pub has_img: bool,
+    pub samp: DescriptorSamplerBinding,
+    pub has_samp: bool,
 }
 
 /// Thread-safe slot wrapper for `DescriptorSetState` inside `ConcurrentSlab`:
@@ -1248,7 +1431,6 @@ impl Default for DescriptorSetState {
     fn default() -> Self {
         Self {
             layout: GenHandle::NULL,
-            update_version: AtomicU64::new(1),
             buffers: [DescriptorBufferBinding::default(); MAX_BINDINGS_PER_SET],
             buffer_avail_sizes: [0; MAX_BINDINGS_PER_SET],
             buffer_whole_size: [false; MAX_BINDINGS_PER_SET],
@@ -1283,7 +1465,7 @@ pub struct DescriptorUpdateTemplateState {
     pub pipeline_layout: GenHandle,
     #[allow(dead_code)]
     pub set: u32,
-    pub push_dsl_id: u64,
+    pub push_dsl: Option<Arc<DescriptorSetLayoutState>>,
 }
 
 pub struct PrivateDataSlotState {

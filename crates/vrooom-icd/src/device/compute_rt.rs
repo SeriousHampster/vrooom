@@ -82,6 +82,21 @@ pub struct ComputeDispatchState {
     pub active_jobs: CachePadded<AtomicU32>,
 }
 
+impl ComputeDispatchState {
+    /// Release retained descriptor `Arc`s and dynamic-offset scratch buffers at a quiescent
+    /// CP point so idle-GPU `vkUpdateDescriptorSets` sees `Arc::strong_count == 1`.
+    #[inline]
+    pub fn clear_desc_refs(&mut self) {
+        self.ext_desc_refs = core::array::from_fn(|_| None);
+        self.inline_ubo_refs = core::array::from_fn(|_| None);
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            self.ext_dyn_buffers[s].clear();
+            self.ext_dyn_buffers[s].shrink_to(256);
+            self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+        }
+    }
+}
+
 impl Default for ComputeDispatchState {
     fn default() -> Self {
         Self {
@@ -194,6 +209,15 @@ impl ComputeArena {
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn state_mut(&self, slot: usize) -> &mut ComputeDispatchState {
         self.states.prepare(slot)
+    }
+
+    /// Release retained descriptor references across `0..count` at a quiescent CP point.
+    ///
+    /// # Safety
+    /// Caller must be the CP thread with zero in-flight compute jobs reading `0..count`.
+    #[inline]
+    pub unsafe fn clear_desc_refs_prefix(&self, count: usize) {
+        self.states.clear_prefix(count, |st| st.clear_desc_refs());
     }
 
     /// Acquire a free wave slot, populate it, and return its index.
@@ -607,7 +631,6 @@ pub struct DevicePools {
     pub desc_pools: Mutex<SlotPool<DescriptorPoolState, MAX_DESC_POOLS>>,
     pub desc_sets: ConcurrentSlab<DescriptorSetSlot, 6, 2048>,
     pub next_dsl_id: AtomicU64,
-    pub retained_push_layouts: Mutex<HashMap<u64, Arc<DescriptorSetLayoutState>>>,
     pub desc_update_templates: ConcurrentSlab<DescriptorUpdateTemplateState, 6, 64>,
     pub samplers: ConcurrentSlab<SamplerState, 8, 512>,
     pub pipelines: Mutex<SlotPool<PipelineState, MAX_PIPELINES>>,
@@ -645,7 +668,7 @@ pub struct DevicePools {
     /// Lock order (strictly acyclic):
     /// `hardened_host_read_lock` -> `{desc_pools, desc_sets, buffers, image_views, buffer_views,
     /// samplers, desc_update_templates}` -> `slot.inner` -> `{images, pipeline_layouts,
-    /// retained_push_layouts, accel_structs}`.
+    /// accel_structs}`.
     #[cfg(feature = "hardened")]
     pub hardened_host_read_lock: std::sync::RwLock<()>,
 }
@@ -1192,7 +1215,6 @@ impl DevicePools {
             desc_pools: Mutex::new(SlotPool::new_boxed()),
             desc_sets: ConcurrentSlab::new_boxed(),
             next_dsl_id: AtomicU64::new(1),
-            retained_push_layouts: Mutex::new(HashMap::new()),
             desc_update_templates: ConcurrentSlab::new_boxed(),
             samplers: ConcurrentSlab::new_boxed(),
             pipelines: Mutex::new(SlotPool::new_boxed()),

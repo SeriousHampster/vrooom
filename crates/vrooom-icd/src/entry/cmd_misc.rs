@@ -67,13 +67,21 @@ impl VrooomDriver {
                     return;
                 };
                 as_jobs_copy.extend(sec.as_jobs.iter().cloned());
+                let Some(mut push_layouts_copy) =
+                    try_vec_with_capacity(sec.kept_push_layouts.len())
+                else {
+                    cb.tokens.oom_or_overflow = true;
+                    return;
+                };
+                push_layouts_copy.extend(sec.kept_push_layouts.iter().cloned());
                 let needed = 1usize.saturating_add(sec.kept_secondaries.len());
                 if cb.kept_secondaries.try_reserve(needed).is_err() {
                     cb.tokens.oom_or_overflow = true;
                     return;
                 }
                 let ptr_u64 = Arc::as_ptr(&snap) as u64;
-                cb.kept_secondaries.push((snap, as_jobs_copy));
+                cb.kept_secondaries
+                    .push((snap, as_jobs_copy, push_layouts_copy));
                 if !sec.kept_secondaries.is_empty() {
                     cb.kept_secondaries
                         .extend(sec.kept_secondaries.iter().cloned());

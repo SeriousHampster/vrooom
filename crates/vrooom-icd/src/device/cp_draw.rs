@@ -949,6 +949,15 @@ impl CpTokenSink<'_> {
                 // Acquire a GraphicsDrawState slot (drain if ring wrapped).
                 if self.state.next_gfx_state_slot >= GRAPHICS_STATE_RING_CAP {
                     self.flush_and_wait_idle();
+                    if self.state.gfx_has_desc_refs {
+                        unsafe {
+                            self.shared
+                                .graphics_arena
+                                .clear_desc_refs_prefix(self.state.gfx_desc_ref_hwm);
+                        }
+                        self.state.gfx_has_desc_refs = false;
+                        self.state.gfx_desc_ref_hwm = 0;
+                    }
                     self.state.next_gfx_state_slot = 0;
                     self.state.last_gfx_state_slot = None;
                 }
@@ -1038,7 +1047,7 @@ impl CpTokenSink<'_> {
                 let dp: *const DescriptorTable = unsafe {
                     let dst_state = self.shared.graphics_arena.state_mut(state_slot);
                     dst_state.pipeline = Some(Arc::clone(&pipe));
-                    self.populate_descriptor_table(
+                    let has_refs = self.populate_descriptor_table(
                         &self.state.bound_graphics_sets,
                         &self.state.bound_graphics_dyn_offsets,
                         self.state.push_desc_mask_gfx,
@@ -1051,6 +1060,11 @@ impl CpTokenSink<'_> {
                         &mut dst_state.ext_dyn_buffers,
                         &mut dst_state.inline_ubo_refs,
                     );
+                    if has_refs {
+                        self.state.gfx_has_desc_refs = true;
+                        self.state.gfx_desc_ref_hwm =
+                            self.state.gfx_desc_ref_hwm.max(state_slot + 1);
+                    }
                     let view_idx = self.state.current_view_index;
                     let view_ord = self.state.current_view_ord;
                     dst_state.view_index = view_idx;

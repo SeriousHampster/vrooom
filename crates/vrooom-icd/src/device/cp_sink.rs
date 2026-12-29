@@ -34,11 +34,36 @@ pub struct VrooomCommandBuffer {
     pub last_submit_seq: AtomicU64,
     pub tokens: TokenChunk,
     pub as_jobs: Vec<Arc<AsCmdJob>>,
+    /// Keeps push-descriptor `DescriptorSetLayoutState` alive for the lifetime of this CB
+    /// (and propagated into `kept_secondaries`), preventing eviction while CBs are pending.
+    pub kept_push_layouts: Vec<Arc<DescriptorSetLayoutState>>,
     /// Frozen immutable token snapshot populated on `vkEndCommandBuffer` for secondary CBs.
     pub secondary_snapshot: Option<Arc<TokenChunk>>,
-    /// Retains secondary CB token snapshots and AS jobs recorded via `vkCmdExecuteCommands`
-    /// so destroying/resetting a secondary CB before submitting the primary CB can never UAF.
-    pub kept_secondaries: Vec<(Arc<TokenChunk>, Vec<Arc<AsCmdJob>>)>,
+    /// Retains secondary CB token snapshots, AS jobs, and push layouts recorded via
+    /// `vkCmdExecuteCommands` so destroying/resetting a secondary CB before submitting
+    /// the primary CB can never UAF.
+    pub kept_secondaries: Vec<(
+        Arc<TokenChunk>,
+        Vec<Arc<AsCmdJob>>,
+        Vec<Arc<DescriptorSetLayoutState>>,
+    )>,
+}
+
+impl VrooomCommandBuffer {
+    /// Pin a push-descriptor layout on this command buffer (deduped by `dsl.id`) and return its
+    /// stable raw pointer for embedding in `CmdPushDescriptorSetHeader::layout_ptr`.
+    pub fn retain_push_layout(&mut self, dsl: &Arc<DescriptorSetLayoutState>) -> Option<u64> {
+        if let Some(existing) = self.kept_push_layouts.iter().find(|l| l.id == dsl.id) {
+            return Some(Arc::as_ptr(existing) as u64);
+        }
+        if self.kept_push_layouts.try_reserve(1).is_err() {
+            return None;
+        }
+        let cloned = Arc::clone(dsl);
+        let ptr = Arc::as_ptr(&cloned) as u64;
+        self.kept_push_layouts.push(cloned);
+        Some(ptr)
+    }
 }
 
 pub const SUBMIT_INLINE_CMDS: usize = 16;
@@ -366,6 +391,13 @@ pub(super) struct CpState {
     pub(super) epoch: u64,
     pub(super) next_state_slot: usize,
     pub(super) next_gfx_state_slot: usize,
+    /// Tracks whether any populated graphics/compute `StateRing` slot holds an `ext_desc_refs`,
+    /// `ext_dyn_buffers`, or `inline_ubo_refs` snapshot, plus the high-water slot prefix to clear
+    /// at quiescence so idle-GPU descriptor updates see `Arc::strong_count == 1`.
+    pub(super) gfx_has_desc_refs: bool,
+    pub(super) gfx_desc_ref_hwm: usize,
+    pub(super) comp_has_desc_refs: bool,
+    pub(super) comp_desc_ref_hwm: usize,
     /// Per-64×64-super-tile currently staging `BinBlock` index (`NONE_IDX` if closed).
     pub(super) cp_open_blocks: Box<[u32; MAX_SUPER_TILES]>,
     /// Compact dirty list of super-tile indices with an open staging block (deduped via `cp_dirty_bits`).
@@ -413,8 +445,6 @@ pub(super) struct CpState {
     pub(super) push_desc_layout_comp: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_mask_gfx: u8,
     pub(super) push_desc_mask_comp: u8,
-    pub(super) push_inline_gfx: Box<[[u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]>,
-    pub(super) push_inline_comp: Box<[[u8; MAX_INLINE_UBO_SLAB_BYTES]; MAX_DESCRIPTOR_SETS]>,
     pub(super) push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub(super) push_constants_size: u32,
     pub(super) push_constants_compute: [u8; MAX_PUSH_CONSTANT_BYTES],
@@ -543,11 +573,28 @@ impl CpState {
             || self.active_xfb_queries.iter().any(Option::is_some)
     }
 
-    /// Clear primary-command-buffer-scoped push descriptor and transform-feedback bindings
-    /// at every primary CB boundary (Vulkan §14.2.7 / §21.1) so raw pointers never leak
-    /// across command buffers or submissions.
+    /// Clear primary-command-buffer-scoped descriptor set, push descriptor, dynamic state, and
+    /// transform-feedback bindings at every primary CB boundary (Vulkan §6.2 / §14.2.7 / §21.1)
+    /// so freed descriptor handles or raw pointers never leak across command buffers or submits.
     #[inline]
     pub(super) fn reset_primary_cb_transient_bindings(&mut self) {
+        if self.bound_graphics_sets.iter().any(|h| !h.is_null())
+            || self.bound_graphics_dyn_mask != 0
+        {
+            self.bound_graphics_sets = [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+            self.bound_graphics_dyn_offsets =
+                [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS];
+            self.bound_graphics_dyn_mask = 0;
+            self.cached_gfx_set_versions = [0; MAX_DESCRIPTOR_SETS];
+            self.gfx_state_dirty = true;
+        }
+        if self.bound_compute_sets.iter().any(|h| !h.is_null()) || self.bound_compute_dyn_mask != 0
+        {
+            self.bound_compute_sets = [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+            self.bound_compute_dyn_offsets =
+                [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS];
+            self.bound_compute_dyn_mask = 0;
+        }
         if self.push_desc_mask_gfx != 0 {
             self.push_desc_mask_gfx = 0;
             self.push_desc_layout_gfx = [0; MAX_DESCRIPTOR_SETS];

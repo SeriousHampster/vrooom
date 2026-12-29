@@ -700,23 +700,56 @@ pub struct CmdSetColorBlendPayload<T> {
 pub struct CmdPushDescriptorSetHeader {
     pub bind_point: u32,
     pub set: u32,
-    pub layout: u64,
+    /// Pointer to `DescriptorSetLayoutState` pinned by `VrooomCommandBuffer::kept_push_layouts`
+    /// (and propagated into `kept_secondaries`), or `0` if none.
+    pub layout_ptr: u64,
+    pub layout_id: u64,
+    /// `CpShared::mem_free_epoch` observed at record time (used under `--features hardened`
+    /// to revalidate recorded device pointers if memory was freed before CP execution).
+    pub record_mem_free_epoch: u64,
     pub entry_count: u32,
     pub _pad: u32,
 }
 
+pub const PUSH_WRITE_BUFFER: u8 = 0;
+pub const PUSH_WRITE_IMAGE: u8 = 1;
+pub const PUSH_WRITE_SAMPLER: u8 = 2;
+pub const PUSH_WRITE_INLINE_UBO: u8 = 3;
+pub const PUSH_WRITE_ACCEL_STRUCT: u8 = 4;
+pub const PUSH_WRITE_COMBINED_IMAGE_SAMPLER: u8 = 5;
+
+pub const PUSH_FLAG_HAS_IMAGE: u8 = 1 << 0;
+pub const PUSH_FLAG_HAS_SAMPLER: u8 = 1 << 1;
+
+/// 16-byte aligned record header preceding each record-time resolved push-descriptor write
+/// inside a `CmdOpcode::PushDescriptorSet` payload stream. Followed by `byte_len` bytes of
+/// payload padded to an 8-byte boundary.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct PushDescriptorWriteEntry {
+pub struct PushWriteRecordHeader {
+    pub kind: u8,
+    pub flags: u8,
+    pub _pad: u16,
     pub dst_binding: u32,
     pub dst_array_elem: u32,
-    pub desc_type: u32,
-    /// `0 = buffer`, `1 = image/sampler`, `2 = texel_buffer`, `3 = inline_ubo`
-    pub kind: u32,
-    pub handle_a: u64,
-    pub handle_b: u64,
-    pub offset: u64,
-    pub range: u64,
+    pub byte_len: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PushBufferPayload {
+    pub ptr: u64,
+    pub size: u64,
+    pub avail: u64,
+    pub whole: u8,
+    pub _pad: [u8; 7],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PushAccelPayload {
+    pub ptr: u64,
+    pub size: u64,
 }
 
 #[repr(C)]

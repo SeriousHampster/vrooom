@@ -77,6 +77,15 @@ impl CpTokenSink<'_> {
 
         if self.state.next_gfx_state_slot >= GRAPHICS_STATE_RING_CAP {
             self.flush_and_wait_idle();
+            if self.state.gfx_has_desc_refs {
+                unsafe {
+                    self.shared
+                        .graphics_arena
+                        .clear_desc_refs_prefix(self.state.gfx_desc_ref_hwm);
+                }
+                self.state.gfx_has_desc_refs = false;
+                self.state.gfx_desc_ref_hwm = 0;
+            }
             self.state.next_gfx_state_slot = 0;
             self.invalidate_gfx_state_slot();
             layer_slots.fill(usize::MAX);
@@ -116,7 +125,7 @@ impl CpTokenSink<'_> {
         unsafe {
             let dst_state = self.shared.graphics_arena.state_mut(slot);
             dst_state.pipeline = Some(Arc::clone(pipe));
-            self.populate_descriptor_table(
+            let has_refs = self.populate_descriptor_table(
                 &self.state.bound_graphics_sets,
                 &self.state.bound_graphics_dyn_offsets,
                 self.state.push_desc_mask_gfx,
@@ -129,6 +138,10 @@ impl CpTokenSink<'_> {
                 &mut dst_state.ext_dyn_buffers,
                 &mut dst_state.inline_ubo_refs,
             );
+            if has_refs {
+                self.state.gfx_has_desc_refs = true;
+                self.state.gfx_desc_ref_hwm = self.state.gfx_desc_ref_hwm.max(slot + 1);
+            }
             dst_state.push_constants = self.state.push_constants;
             dst_state.push_constants_size = self.state.push_constants_size;
             let rt_cnt = self.state.active_color_count.min(MAX_COLOR_ATTACHMENTS);
@@ -2097,7 +2110,7 @@ impl CpTokenSink<'_> {
         unsafe {
             let dst_state = self.shared.arena.state_mut(state_slot);
             dst_state.shader = Some(Arc::clone(&shader));
-            self.populate_descriptor_table(
+            let has_refs = self.populate_descriptor_table(
                 &self.state.bound_compute_sets,
                 &self.state.bound_compute_dyn_offsets,
                 self.state.push_desc_mask_comp,
@@ -2110,66 +2123,88 @@ impl CpTokenSink<'_> {
                 &mut dst_state.ext_dyn_buffers,
                 &mut dst_state.inline_ubo_refs,
             );
+            if has_refs {
+                self.state.comp_has_desc_refs = true;
+                self.state.comp_desc_ref_hwm = self.state.comp_desc_ref_hwm.max(state_slot + 1);
+            }
             let comp_bm = dst_state.populated_buf_masks;
             let comp_im = dst_state.populated_img_masks;
             shader.resolve_sampler_sites(&mut dst_state.descriptors, &self.shared.sampler_cache);
-            // Invalidate tracked color_packed/depth_packed/hiz if this compute dispatch binds an
-            // image/buffer overlapping any tracked attachment (note: depth/stencil images cannot be
-            // written via storage images in Vulkan, so sampled D32_S8 reads never invalidate Hi-Z!).
+            // Invalidate tracked color_packed/depth_packed/hiz if this compute dispatch may write
+            // memory and binds an image/buffer (inline 0..16 or extended >= 16) overlapping any
+            // tracked attachment (depth/stencil images cannot be written via storage images).
             let c_owner = self.shared.graphics_arena.color_packed.owner_ptr();
             let d_owner = self.shared.graphics_arena.depth_packed.owner_ptr();
             let h_owner = self.shared.graphics_arena.hiz.owner_ptr();
             let sd_any = self.shared.graphics_arena.subpass_dirty.any_tracked();
             let st_any = self.shared.graphics_arena.stencil_dirty.any_tracked();
-            if (c_owner | d_owner | h_owner) != 0 || sd_any || st_any {
+            if shader.has_mem_writes && ((c_owner | d_owner | h_owner) != 0 || sd_any || st_any) {
+                let check_img = |img: &DescriptorImageBinding| {
+                    let ip = img.ptr as usize;
+                    if ip != 0 && img.write_texel_fn.is_some() {
+                        if ip == c_owner {
+                            self.shared.graphics_arena.color_packed.invalidate_all();
+                        }
+                        if sd_any {
+                            self.shared
+                                .graphics_arena
+                                .subpass_dirty
+                                .invalidate_ptr(img.ptr);
+                        }
+                    }
+                };
+                let check_buf = |buf: &DescriptorBufferBinding| {
+                    let bp = buf.ptr as usize;
+                    let bend = bp.saturating_add(buf.size as usize);
+                    if bp != 0 {
+                        if c_owner >= bp && c_owner < bend {
+                            self.shared.graphics_arena.color_packed.invalidate_all();
+                        }
+                        if d_owner >= bp && d_owner < bend {
+                            self.shared.graphics_arena.depth_packed.invalidate_all();
+                        }
+                        if h_owner >= bp && h_owner < bend {
+                            self.shared.graphics_arena.hiz.invalidate_all();
+                        }
+                        if sd_any {
+                            self.shared
+                                .graphics_arena
+                                .subpass_dirty
+                                .invalidate_range(bp, bend);
+                        }
+                        if st_any {
+                            self.shared
+                                .graphics_arena
+                                .stencil_dirty
+                                .invalidate_range(bp, bend);
+                        }
+                    }
+                };
                 for s in 0..MAX_DESCRIPTOR_SETS {
                     let mut im = comp_im[s];
                     while im != 0 {
                         let b = im.trailing_zeros() as usize;
                         im &= im - 1;
-                        let img = &dst_state.descriptors.images[s][b];
-                        let ip = img.ptr as usize;
-                        if ip != 0 && img.write_texel_fn.is_some() {
-                            if ip == c_owner {
-                                self.shared.graphics_arena.color_packed.invalidate_all();
-                            }
-                            if sd_any {
-                                self.shared
-                                    .graphics_arena
-                                    .subpass_dirty
-                                    .invalidate_ptr(img.ptr);
-                            }
-                        }
+                        check_img(&dst_state.descriptors.images[s][b]);
                     }
                     let mut bm = comp_bm[s];
                     while bm != 0 {
                         let b = bm.trailing_zeros() as usize;
                         bm &= bm - 1;
-                        let buf = &dst_state.descriptors.buffers[s][b];
-                        let bp = buf.ptr as usize;
-                        let bend = bp.saturating_add(buf.size as usize);
-                        if bp != 0 {
-                            if c_owner >= bp && c_owner < bend {
-                                self.shared.graphics_arena.color_packed.invalidate_all();
-                            }
-                            if d_owner >= bp && d_owner < bend {
-                                self.shared.graphics_arena.depth_packed.invalidate_all();
-                            }
-                            if h_owner >= bp && h_owner < bend {
-                                self.shared.graphics_arena.hiz.invalidate_all();
-                            }
-                            if sd_any {
-                                self.shared
-                                    .graphics_arena
-                                    .subpass_dirty
-                                    .invalidate_range(bp, bend);
-                            }
-                            if st_any {
-                                self.shared
-                                    .graphics_arena
-                                    .stencil_dirty
-                                    .invalidate_range(bp, bend);
-                            }
+                        check_buf(&dst_state.descriptors.buffers[s][b]);
+                    }
+                    if let Some(ref ext) = dst_state.ext_desc_refs[s] {
+                        for img in ext.images.iter().skip(MAX_BINDINGS_PER_SET) {
+                            check_img(img);
+                        }
+                        let bufs: &[DescriptorBufferBinding] =
+                            if !dst_state.ext_dyn_buffers[s].is_empty() {
+                                &dst_state.ext_dyn_buffers[s]
+                            } else {
+                                &ext.buffers
+                            };
+                        for buf in bufs.iter().skip(MAX_BINDINGS_PER_SET) {
+                            check_buf(buf);
                         }
                     }
                 }

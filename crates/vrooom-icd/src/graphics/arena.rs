@@ -479,6 +479,15 @@ impl GraphicsArena {
         self.states.prepare(slot)
     }
 
+    /// Release retained descriptor references across `0..count` at a quiescent CP point.
+    ///
+    /// # Safety
+    /// Caller must be the CP thread with zero in-flight tile workers reading `0..count`.
+    #[inline]
+    pub unsafe fn clear_desc_refs_prefix(&self, count: usize) {
+        self.states.clear_prefix(count, |st| st.clear_desc_refs());
+    }
+
     #[inline]
     pub unsafe fn state_ref(&self, slot: usize) -> &GraphicsDrawState {
         self.states.read(slot)

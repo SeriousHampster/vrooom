@@ -285,7 +285,6 @@ pub(crate) fn scrub_freed_memory_range(
             }
             if mutated {
                 slot.update_version.fetch_add(1, Ordering::Release);
-                ds.update_version.fetch_add(1, Ordering::Release);
             }
         });
     }

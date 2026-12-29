@@ -14,6 +14,7 @@
 
 //! Shader modules, samplers, descriptor set layouts/pools/sets/updates, and update templates.
 
+use crate::device::SlotCopySnapshot;
 use crate::*;
 
 /// Descriptor-set slot tables are capped at 1M slots per set in layout creation
@@ -595,13 +596,6 @@ impl VrooomDriver {
         for (i, &b) in dyn_list.iter().take(state.dynamic_count).enumerate() {
             state.dynamic_bindings[i] = b;
         }
-        if (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) != 0 {
-            let mut retained = dev.pools.retained_push_layouts.lock().unpoisoned();
-            if retained.len() >= 2048 {
-                retained.clear();
-            }
-            retained.insert(dsl_id, Arc::new(state.clone()));
-        }
 
         let mut guard = dev.pools.desc_set_layouts.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(state) else {
@@ -831,6 +825,7 @@ impl VrooomDriver {
         let Some((slot, gen)) = guard.insert(DescriptorPoolState {
             max_sets: info.maxSets,
             allocated_sets: Vec::new(),
+            allocated_index: HashMap::new(),
         }) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -920,7 +915,7 @@ impl VrooomDriver {
                     let mut pools = dev.pools.desc_pools.lock().unpoisoned();
                     pools
                         .get_mut(h.slot(), h.generation())
-                        .map(|pool| core::mem::take(&mut pool.allocated_sets))
+                        .map(DescriptorPoolState::take_all_sets)
                         .unwrap_or_default()
                 };
                 if !sets_to_free.is_empty() {
@@ -952,7 +947,7 @@ impl VrooomDriver {
                 if let Some(pool) = pools.get_mut(h.slot(), h.generation()) {
                     if !pool.allocated_sets.is_empty() {
                         let mut sets = dev.pools.desc_sets.lock().unpoisoned();
-                        for sh in pool.allocated_sets.drain(..) {
+                        for sh in pool.take_all_sets() {
                             dev.pools
                                 .remove_object_name(sys::VK_OBJECT_TYPE_DESCRIPTOR_SET, sh.0);
                             sets.remove_recycle(
@@ -1009,6 +1004,12 @@ impl VrooomDriver {
         } else {
             None
         };
+        if let Some(ref pool) = pool_opt {
+            if pool.allocated_sets.len().saturating_add(count) > pool.max_sets as usize {
+                stats::STATS.desc_sets_fail.fetch_add(1, Ordering::Relaxed);
+                return sys::VK_ERROR_OUT_OF_POOL_MEMORY;
+            }
+        }
         let prev_pool_len = pool_opt.as_ref().map_or(0, |p| p.allocated_sets.len());
         let mut fallback_handles: Vec<GenHandle> = Vec::new();
         if pool_opt.is_none() && count > 1 && fallback_handles.try_reserve(count).is_err() {
@@ -1155,7 +1156,7 @@ impl VrooomDriver {
                                     while pool_g.allocated_sets.len() > prev_pool_len
                                         && chunk_len < chunk.len()
                                     {
-                                        if let Some(prev) = pool_g.allocated_sets.pop() {
+                                        if let Some(prev) = pool_g.pop_set() {
                                             if sets_g.detach(prev.slot(), prev.generation()) {
                                                 chunk[chunk_len] = prev.slot();
                                                 chunk_len += 1;
@@ -1194,12 +1195,14 @@ impl VrooomDriver {
                 #[cfg(not(feature = "hardened"))]
                 {
                     if let Some(ref mut pool) = pool_opt {
-                        for prev in pool.allocated_sets.drain(prev_pool_len..) {
-                            sets.remove_recycle(
-                                prev.slot(),
-                                prev.generation(),
-                                DescriptorSetSlot::reset_for_reuse,
-                            );
+                        while pool.allocated_sets.len() > prev_pool_len {
+                            if let Some(prev) = pool.pop_set() {
+                                sets.remove_recycle(
+                                    prev.slot(),
+                                    prev.generation(),
+                                    DescriptorSetSlot::reset_for_reuse,
+                                );
+                            }
                         }
                     } else {
                         for prev in fallback_handles {
@@ -1218,7 +1221,7 @@ impl VrooomDriver {
             };
             let sh = GenHandle::pack(HandleKind::DescriptorSet, slot, gen);
             if let Some(ref mut pool) = pool_opt {
-                pool.allocated_sets.push(sh);
+                pool.push_set(sh);
             } else if count > 1 {
                 fallback_handles.push(sh);
             }
@@ -1266,10 +1269,7 @@ impl VrooomDriver {
                                 n_detached += 1;
                             }
                             if let Some(ref mut pool) = pool_opt {
-                                if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h)
-                                {
-                                    pool.allocated_sets.swap_remove(pos);
-                                }
+                                pool.remove_set(h);
                             }
                         }
                     }
@@ -1306,9 +1306,7 @@ impl VrooomDriver {
                         DescriptorSetSlot::reset_for_reuse,
                     );
                     if let Some(ref mut pool) = pool_opt {
-                        if let Some(pos) = pool.allocated_sets.iter().position(|&x| x == h) {
-                            pool.allocated_sets.swap_remove(pos);
-                        }
+                        pool.remove_set(h);
                     }
                 }
             }
@@ -1592,10 +1590,7 @@ impl VrooomDriver {
                                     }
                                 }
                                 if !wrote_samp {
-                                    ds.write_sampler_ref(
-                                        binding_idx,
-                                        &DescriptorSamplerBinding::default(),
-                                    );
+                                    ds.clear_sampler(binding_idx);
                                 }
                             }
                         }
@@ -1846,9 +1841,60 @@ impl VrooomDriver {
                 .desc_sets
                 .get_ref_lockfree(dst_h.slot(), dst_h.generation())
             {
+                // Self-copy without cloning the entire set (avoids 180+ MB CoW clones on
+                // bindless sets when copying a handful of slots within the same set).
                 let mut dst_mut = dst_slot.inner.write().unpoisoned();
-                let src_copy = dst_mut.clone();
-                apply_desc_copy(&src_copy, &mut dst_mut, c);
+                let d0 = dst_mut.map_binding(c.dstBinding, 0);
+                let s0 = dst_mut.map_binding(c.srcBinding, 0);
+                let dst_is_inline =
+                    d0 < MAX_BINDINGS_PER_SET && (dst_mut.inline_declared_mask & (1u16 << d0)) != 0;
+                let src_is_inline =
+                    s0 < MAX_BINDINGS_PER_SET && (dst_mut.inline_declared_mask & (1u16 << s0)) != 0;
+                if dst_is_inline || src_is_inline {
+                    if dst_is_inline
+                        && src_is_inline
+                        && (dst_mut.inline_mask & (1u16 << d0)) != 0
+                        && (dst_mut.inline_mask & (1u16 << s0)) != 0
+                    {
+                        dst_mut.copy_inline_ubo_within(
+                            s0,
+                            c.srcArrayElement as usize,
+                            d0,
+                            c.dstArrayElement as usize,
+                            c.descriptorCount as usize,
+                        );
+                    }
+                } else {
+                    let cap = dst_mut.slot_capacity();
+                    let n = (c.descriptorCount as usize).min(cap);
+                    let mut pairs: Vec<(usize, SlotCopySnapshot)> = Vec::new();
+                    if pairs.try_reserve(n).is_ok() {
+                        for d in 0..n {
+                            let s_idx = dst_mut.map_binding(
+                                c.srcBinding,
+                                c.srcArrayElement.saturating_add(d as u32),
+                            );
+                            let d_idx = dst_mut.map_binding(
+                                c.dstBinding,
+                                c.dstArrayElement.saturating_add(d as u32),
+                            );
+                            if s_idx >= cap || d_idx >= cap {
+                                break;
+                            }
+                            if (s_idx < MAX_BINDINGS_PER_SET
+                                && (dst_mut.inline_declared_mask & (1u16 << s_idx)) != 0)
+                                || (d_idx < MAX_BINDINGS_PER_SET
+                                    && (dst_mut.inline_declared_mask & (1u16 << d_idx)) != 0)
+                            {
+                                continue;
+                            }
+                            pairs.push((d_idx, dst_mut.read_slot_snapshot(s_idx)));
+                        }
+                        for (d_idx, snap) in &pairs {
+                            dst_mut.write_slot_snapshot(*d_idx, snap);
+                        }
+                    }
+                }
                 drop(dst_mut);
                 dst_slot.bump_version();
             }
@@ -1876,28 +1922,14 @@ impl VrooomDriver {
             }
         }
         let pipeline_layout = GenHandle::from_raw_handle(ci.pipelineLayout);
-        let push_dsl_id = if pipeline_layout.matches_kind(HandleKind::PipelineLayout)
+        let push_dsl = if pipeline_layout.matches_kind(HandleKind::PipelineLayout)
             && (ci.set as usize) < MAX_DESCRIPTOR_SETS
         {
-            let dsl_opt = {
-                let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                pls.get(pipeline_layout.slot(), pipeline_layout.generation())
-                    .and_then(|pl| pl.set_layouts[ci.set as usize].clone())
-            };
-            if let Some(dsl_arc) = dsl_opt {
-                let id = dsl_arc.id;
-                dev.pools
-                    .retained_push_layouts
-                    .lock()
-                    .unpoisoned()
-                    .entry(id)
-                    .or_insert(dsl_arc);
-                id
-            } else {
-                0
-            }
+            let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+            pls.get(pipeline_layout.slot(), pipeline_layout.generation())
+                .and_then(|pl| pl.set_layouts[ci.set as usize].clone())
         } else {
-            0
+            None
         };
         let mut guard = dev.pools.desc_update_templates.lock().unpoisoned();
         let Some((slot, gen)) = guard.insert(DescriptorUpdateTemplateState {
@@ -1906,7 +1938,7 @@ impl VrooomDriver {
             pipeline_bind_point: ci.pipelineBindPoint,
             pipeline_layout,
             set: ci.set,
-            push_dsl_id,
+            push_dsl,
         }) else {
             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
         };
@@ -2245,10 +2277,7 @@ impl VrooomDriver {
                                     }
                                 }
                                 if !wrote_samp {
-                                    ds.write_sampler_ref(
-                                        binding_idx,
-                                        &DescriptorSamplerBinding::default(),
-                                    );
+                                    ds.clear_sampler(binding_idx);
                                 }
                             }
                         }
@@ -3373,5 +3402,151 @@ mod descriptor_layout_support_tests {
         assert_eq!(fit_tail_set.inline_offsets[4], 1008);
         assert_eq!(fit_tail_set.inline_sizes[4], 16);
         assert_eq!(fit_tail_set.inline_mask, 0x1f);
+    }
+
+    #[test]
+    fn phase0_pool_max_sets_enforced_and_ext_inline_mirror_and_self_copy() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+        let raw_dev = unsafe { &*(dev.device as *const VrooomDevice) };
+        // 1. Pool `maxSets` enforcement + O(1) free/reallocate.
+        let (layout, _) = dev.layout(&[(sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1)], false);
+        let pool_ci = sys::VkDescriptorPoolCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            flags: sys::VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            maxSets: 2,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut pool = null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_pool(dev.device, &pool_ci, null(), &mut pool)
+            },
+            sys::VK_SUCCESS
+        );
+        let layouts3 = [layout, layout, layout];
+        let mut out3 = [null_mut(); 3];
+        let ai3 = sys::VkDescriptorSetAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            descriptorPool: pool,
+            descriptorSetCount: 3,
+            pSetLayouts: layouts3.as_ptr(),
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_descriptor_sets(dev.device, &ai3, out3.as_mut_ptr()) },
+            sys::VK_ERROR_OUT_OF_POOL_MEMORY
+        );
+        let ai2 = sys::VkDescriptorSetAllocateInfo {
+            descriptorSetCount: 2,
+            ..ai3
+        };
+        let mut out2 = [null_mut(); 2];
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_descriptor_sets(dev.device, &ai2, out2.as_mut_ptr()) },
+            sys::VK_SUCCESS
+        );
+        let ai1 = sys::VkDescriptorSetAllocateInfo {
+            descriptorSetCount: 1,
+            ..ai3
+        };
+        let mut extra = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_descriptor_sets(dev.device, &ai1, &mut extra) },
+            sys::VK_ERROR_OUT_OF_POOL_MEMORY
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::free_descriptor_sets(dev.device, pool, 1, &out2[0]) },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_descriptor_sets(dev.device, &ai1, &mut extra) },
+            sys::VK_SUCCESS
+        );
+
+        // 2. Extended (>16) set containing an inline UBO at binding 0 must mirror the inline
+        //    buffer binding into `ext.buffers[0]`, and self-copying 1 slot must mutate `ext`
+        //    in-place without cloning the entire set.
+        let (ext_layout, _) = dev.layout(
+            &[(INLINE, 16), (sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 20)],
+            false,
+        );
+        let (_, ext_set) = dev.allocate_set(ext_layout, None);
+        dev.write_inline(ext_set, [0xAA, 0xBB, 0xCC, 0xDD]);
+        let (inline_ptr, ext_arc_ptr) = {
+            let h = GenHandle::from_raw_handle(ext_set);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            let ext = guard.ext.as_ref().expect("extended set");
+            assert!(
+                !ext.buffers.is_empty() && ext.buffers[0].ptr == guard.buffers[0].ptr,
+                "inline UBO in extended set must mirror into ext.buffers[0]"
+            );
+            assert_eq!(ext.buffers[0].size, 16);
+            (guard.buffers[0].ptr, Arc::as_ptr(ext))
+        };
+        assert!(!inline_ptr.is_null());
+
+        // Self-copy within `ext_set`: copy inline bytes 0..4 -> 4..8 and slot 1 -> slot 2.
+        let copies = [
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: ext_set,
+                srcBinding: 0,
+                srcArrayElement: 0,
+                dstSet: ext_set,
+                dstBinding: 0,
+                dstArrayElement: 4,
+                descriptorCount: 4,
+                ..unsafe { core::mem::zeroed() }
+            },
+            sys::VkCopyDescriptorSet {
+                sType: sys::VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+                srcSet: ext_set,
+                srcBinding: 1,
+                srcArrayElement: 0,
+                dstSet: ext_set,
+                dstBinding: 1,
+                dstArrayElement: 1,
+                descriptorCount: 1,
+                ..unsafe { core::mem::zeroed() }
+            },
+        ];
+        unsafe {
+            VrooomDriver::update_descriptor_sets(
+                dev.device,
+                0,
+                null(),
+                copies.len() as u32,
+                copies.as_ptr(),
+            );
+        }
+        {
+            let h = GenHandle::from_raw_handle(ext_set);
+            let slot = unsafe {
+                raw_dev
+                    .pools
+                    .desc_sets
+                    .get_ref_lockfree(h.slot(), h.generation())
+                    .unwrap()
+            };
+            let guard = slot.inner.read().unpoisoned();
+            let ubo = guard.inline_ubo.as_ref().unwrap();
+            assert_eq!(
+                &ubo[0..8],
+                &[0xAA, 0xBB, 0xCC, 0xDD, 0xAA, 0xBB, 0xCC, 0xDD]
+            );
+            assert_eq!(
+                Arc::as_ptr(guard.ext.as_ref().unwrap()),
+                ext_arc_ptr,
+                "self-copy on idle extended set must not deep-clone Arc<DescriptorSetExtStorage>"
+            );
+        }
     }
 }

@@ -1057,7 +1057,7 @@ impl CpTokenSink<'_> {
                         &mut dst_state.populated_img_masks,
                         &mut dst_state.populated_samp_masks,
                         &mut dst_state.ext_desc_refs,
-                        &mut dst_state.ext_dyn_buffers,
+                        &mut dst_state.ext_dyn_page0,
                         &mut dst_state.inline_ubo_refs,
                     );
                     if has_refs {

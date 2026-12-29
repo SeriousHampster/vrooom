@@ -602,31 +602,66 @@ pub struct SamplerState(pub DescriptorSamplerBinding);
 
 pub const MAX_INLINE_UBO_SLAB_BYTES: usize = 1024;
 
+/// Per-binding descriptor resource-plane bitmask stored alongside binding remap entries so
+/// split per-type dense slot spaces (`buf`, `img`, `samp`) never collide during
+/// `vkCopyDescriptorSet`.
+pub const DESC_KIND_BUF: u8 = 1 << 0;
+pub const DESC_KIND_IMG: u8 = 1 << 1;
+pub const DESC_KIND_SAMP: u8 = 1 << 2;
+pub const DESC_KIND_INLINE: u8 = 1 << 3;
+pub const DESC_KIND_ALL: u8 = DESC_KIND_BUF | DESC_KIND_IMG | DESC_KIND_SAMP;
+
+#[inline(always)]
+pub const fn descriptor_type_kind_mask(ty: sys::VkDescriptorType) -> u8 {
+    match ty {
+        sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => DESC_KIND_BUF | DESC_KIND_INLINE,
+        sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+        | sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => DESC_KIND_BUF,
+        sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+        | sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => DESC_KIND_IMG,
+        sys::VK_DESCRIPTOR_TYPE_SAMPLER => DESC_KIND_SAMP,
+        sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => DESC_KIND_IMG | DESC_KIND_SAMP,
+        _ => DESC_KIND_ALL,
+    }
+}
+
 #[derive(Clone)]
 pub struct DescriptorSetLayoutState {
     pub id: u64,
     #[allow(dead_code)]
     pub binding_count: u32,
-    /// Dense slot indices (in Vulkan dynamic-offset binding order) that consume dynamic offsets.
+    /// Dense buffer-slot indices (in Vulkan dynamic-offset binding order) that consume dynamic
+    /// offsets. Pass 1b always places these at slots `< 48 < DESC_PAGE_SIZE` (Page 0).
     pub dynamic_bindings: [u32; MAX_DYNAMIC_BUFFERS_PER_SET],
     pub dynamic_count: usize,
     /// Immutable samplers baked into layout bindings (`VK_DESCRIPTOR_TYPE_SAMPLER` / `COMBINED_IMAGE_SAMPLER`).
     pub immutable_samplers: [Option<DescriptorSamplerBinding>; MAX_BINDINGS_PER_SET],
-    /// Optional remapping from arbitrary/overlapping Vulkan binding numbers `(vk_binding, dense_base, count)`
-    /// sorted ascending by `vk_binding`. Empty (`sparse_count == 0`) for standard dense 0..16 layouts.
-    pub sparse_bindings: [(u32, u8, u8); MAX_BINDINGS_PER_SET],
+    /// Optional remapping from arbitrary/overlapping Vulkan binding numbers
+    /// `(vk_binding, dense_base, count, kind_mask)` sorted ascending by `vk_binding`.
+    /// Empty (`sparse_count == 0`) for standard dense 0..16 layouts.
+    pub sparse_bindings: [(u32, u8, u8, u8); MAX_BINDINGS_PER_SET],
     pub sparse_count: u8,
-    /// Extended binding remap `(vk_binding, dense_base, count)` sorted ascending by `vk_binding`
-    /// for layouts with `> MAX_BINDINGS_PER_SET` slots/bindings or variable descriptor counts.
-    pub ext_bindings: Option<Arc<Vec<(u32, u32, u32)>>>,
-    /// Immutable samplers for extended layouts `(dense_slot, sampler)`.
+    /// Extended binding remap `(vk_binding, dense_base, count, kind_mask)` sorted ascending by
+    /// `vk_binding` for layouts with `> MAX_BINDINGS_PER_SET` slots/bindings or variable counts.
+    pub ext_bindings: Option<Arc<Vec<(u32, u32, u32, u8)>>>,
+    /// Immutable samplers for extended layouts `(dense_samp_slot, sampler)`.
     pub ext_immutable_samplers: Option<Arc<Vec<(u32, DescriptorSamplerBinding)>>>,
-    /// Total descriptor slots in the layout (using declared max count for any variable binding).
-    pub total_slots: u32,
+    /// Independent per-type descriptor slot capacities (using declared max count for variable
+    /// bindings).
+    pub total_buf_slots: u32,
+    pub total_img_slots: u32,
+    pub total_samp_slots: u32,
     /// `VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT` metadata (always the highest binding).
     pub has_variable_count: bool,
     pub variable_binding: u32,
     pub variable_base_slot: u32,
+    pub variable_kind: u8,
     pub variable_is_inline: bool,
     /// Inline uniform block byte offset and byte size within a set's `MAX_INLINE_UBO_SLAB_BYTES` slab.
     pub inline_offsets: [u16; MAX_BINDINGS_PER_SET],
@@ -646,14 +681,17 @@ impl Default for DescriptorSetLayoutState {
             dynamic_bindings: [0; MAX_DYNAMIC_BUFFERS_PER_SET],
             dynamic_count: 0,
             immutable_samplers: [None; MAX_BINDINGS_PER_SET],
-            sparse_bindings: [(0, 0, 0); MAX_BINDINGS_PER_SET],
+            sparse_bindings: [(0, 0, 0, 0); MAX_BINDINGS_PER_SET],
             sparse_count: 0,
             ext_bindings: None,
             ext_immutable_samplers: None,
-            total_slots: 0,
+            total_buf_slots: 0,
+            total_img_slots: 0,
+            total_samp_slots: 0,
             has_variable_count: false,
             variable_binding: 0,
             variable_base_slot: 0,
+            variable_kind: 0,
             variable_is_inline: false,
             inline_offsets: [0; MAX_BINDINGS_PER_SET],
             inline_sizes: [0; MAX_BINDINGS_PER_SET],
@@ -734,13 +772,15 @@ pub struct DescriptorSetState {
     /// Copied from layout on allocation so writes/copies/binds survive layout destruction.
     pub dynamic_bindings: [u32; MAX_DYNAMIC_BUFFERS_PER_SET],
     pub dynamic_count: u8,
-    pub sparse_bindings: [(u32, u8, u8); MAX_BINDINGS_PER_SET],
+    pub sparse_bindings: [(u32, u8, u8, u8); MAX_BINDINGS_PER_SET],
     pub sparse_count: u8,
-    pub ext_bindings: Option<Arc<Vec<(u32, u32, u32)>>>,
-    /// Heap-backed extended descriptor storage for sets with `> MAX_BINDINGS_PER_SET` slots.
-    /// `None` for standard `<= 16`-slot sets (zero heap alloc / zero Arc overhead).
+    pub ext_bindings: Option<Arc<Vec<(u32, u32, u32, u8)>>>,
+    /// Heap-backed 2-level paged extended descriptor storage for sets exceeding 16 slots in any
+    /// resource plane. `None` for standard `<= 16`-slot sets (zero heap alloc / zero Arc overhead).
     pub ext: Option<Arc<DescriptorSetExtStorage>>,
-    pub total_slots: u32,
+    pub total_buf_slots: u32,
+    pub total_img_slots: u32,
+    pub total_samp_slots: u32,
     pub inline_offsets: [u16; MAX_BINDINGS_PER_SET],
     pub inline_sizes: [u16; MAX_BINDINGS_PER_SET],
     pub inline_mask: u16,
@@ -902,7 +942,9 @@ impl Clone for DescriptorSetState {
             sparse_count: self.sparse_count,
             ext_bindings: self.ext_bindings.clone(),
             ext: self.ext.clone(),
-            total_slots: self.total_slots,
+            total_buf_slots: self.total_buf_slots,
+            total_img_slots: self.total_img_slots,
+            total_samp_slots: self.total_samp_slots,
             inline_offsets: self.inline_offsets,
             inline_sizes: self.inline_sizes,
             inline_mask: self.inline_mask,
@@ -927,43 +969,60 @@ impl DescriptorSetState {
         self.sparse_count = 0;
         self.ext_bindings = None;
         self.ext = None;
-        self.total_slots = 0;
+        self.total_buf_slots = 0;
+        self.total_img_slots = 0;
+        self.total_samp_slots = 0;
         self.inline_mask = 0;
         self.inline_declared_mask = 0;
         self.inline_ubo = None;
     }
 
     #[inline]
-    pub fn slot_capacity(&self) -> usize {
-        if self.ext.is_some() {
-            self.total_slots as usize
+    pub fn slot_capacity_for_kind(&self, kind: u8) -> usize {
+        if self.ext.is_none() {
+            return MAX_BINDINGS_PER_SET;
+        }
+        let mut cap = usize::MAX;
+        if (kind & DESC_KIND_BUF) != 0 {
+            cap = cap.min(self.total_buf_slots as usize);
+        }
+        if (kind & DESC_KIND_IMG) != 0 {
+            cap = cap.min(self.total_img_slots as usize);
+        }
+        if (kind & DESC_KIND_SAMP) != 0 {
+            cap = cap.min(self.total_samp_slots as usize);
+        }
+        if cap == usize::MAX {
+            0
         } else {
-            MAX_BINDINGS_PER_SET
+            cap
         }
     }
 
-    /// Map `(vk_binding, elem)` (where `elem = dstArrayElement + d`) to a dense slot index,
-    /// handling extended bindings, sparse binding numbers, and consecutive-binding overflow per
-    /// Vulkan §14.2.5.
+    /// Map `(vk_binding, elem)` to `(dense_slot, kind_mask)`, handling extended bindings,
+    /// sparse binding numbers, and consecutive-binding overflow per Vulkan §14.2.5.
     #[inline]
-    pub fn map_binding(&self, vk_binding: u32, elem: u32) -> usize {
+    pub fn map_binding_with_kind(&self, vk_binding: u32, elem: u32) -> (usize, u8) {
         if let Some(ref ext_b) = self.ext_bindings {
             let start = ext_b.partition_point(|e| e.0 < vk_binding);
             let mut i = start;
             let mut rem = elem as usize;
             while i < ext_b.len() {
-                let (_, base, cnt) = ext_b[i];
+                let (_, base, cnt, kind) = ext_b[i];
                 let cnt = cnt as usize;
                 if rem < cnt {
-                    return (base as usize).saturating_add(rem);
+                    return ((base as usize).saturating_add(rem), kind);
                 }
                 rem -= cnt;
                 i += 1;
             }
-            return usize::MAX;
+            return (usize::MAX, 0);
         }
         if self.sparse_count == 0 {
-            return (vk_binding as usize).saturating_add(elem as usize);
+            return (
+                (vk_binding as usize).saturating_add(elem as usize),
+                DESC_KIND_ALL,
+            );
         }
         let n = self.sparse_count as usize;
         let mut start = None;
@@ -974,19 +1033,95 @@ impl DescriptorSetState {
             }
         }
         let Some(mut i) = start else {
-            return MAX_BINDINGS_PER_SET;
+            return (MAX_BINDINGS_PER_SET, 0);
         };
         let mut rem = elem as usize;
         while i < n {
-            let (_, base, cnt) = self.sparse_bindings[i];
+            let (_, base, cnt, kind) = self.sparse_bindings[i];
             let cnt = cnt as usize;
             if rem < cnt {
-                return (base as usize).saturating_add(rem);
+                return ((base as usize).saturating_add(rem), kind);
             }
             rem -= cnt;
             i += 1;
         }
-        MAX_BINDINGS_PER_SET
+        (MAX_BINDINGS_PER_SET, 0)
+    }
+
+    #[inline]
+    pub fn map_binding(&self, vk_binding: u32, elem: u32) -> usize {
+        self.map_binding_with_kind(vk_binding, elem).0
+    }
+
+    /// Walk contiguous binding runs starting at `(vk_binding, first_elem)` for `count` elements,
+    /// invoking `f(elem_offset, dst_slot_base, run_len, kind_mask)` once per binding rather than
+    /// binary-searching per descriptor element.
+    #[inline]
+    pub fn for_each_binding_span<F>(&self, vk_binding: u32, first_elem: u32, count: usize, mut f: F)
+    where
+        F: FnMut(usize, usize, usize, u8),
+    {
+        if count == 0 {
+            return;
+        }
+        if let Some(ref ext_b) = self.ext_bindings {
+            let mut i = ext_b.partition_point(|e| e.0 < vk_binding);
+            let mut skip = first_elem as usize;
+            let mut elem_off = 0usize;
+            let mut remaining = count;
+            while i < ext_b.len() && remaining > 0 {
+                let (_, base, cnt, kind) = ext_b[i];
+                let cnt = cnt as usize;
+                if skip >= cnt {
+                    skip -= cnt;
+                    i += 1;
+                    continue;
+                }
+                let avail = cnt - skip;
+                let take = remaining.min(avail);
+                let dst_base = (base as usize).saturating_add(skip);
+                f(elem_off, dst_base, take, kind);
+                elem_off += take;
+                remaining -= take;
+                skip = 0;
+                i += 1;
+            }
+            return;
+        }
+        if self.sparse_count == 0 {
+            let base = (vk_binding as usize).saturating_add(first_elem as usize);
+            let avail = MAX_BINDINGS_PER_SET.saturating_sub(base);
+            let take = count.min(avail);
+            if take > 0 {
+                f(0, base, take, DESC_KIND_ALL);
+            }
+            return;
+        }
+        let n = self.sparse_count as usize;
+        let mut i = 0usize;
+        while i < n && self.sparse_bindings[i].0 < vk_binding {
+            i += 1;
+        }
+        let mut skip = first_elem as usize;
+        let mut elem_off = 0usize;
+        let mut remaining = count;
+        while i < n && remaining > 0 {
+            let (_, base, cnt, kind) = self.sparse_bindings[i];
+            let cnt = cnt as usize;
+            if skip >= cnt {
+                skip -= cnt;
+                i += 1;
+                continue;
+            }
+            let avail = cnt - skip;
+            let take = remaining.min(avail);
+            let dst_base = (base as usize).saturating_add(skip);
+            f(elem_off, dst_base, take, kind);
+            elem_off += take;
+            remaining -= take;
+            skip = 0;
+            i += 1;
+        }
     }
 
     #[inline]
@@ -1008,29 +1143,109 @@ impl DescriptorSetState {
             }
         }
         if let Some(ref mut ext_arc) = self.ext {
-            if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.buffers.len() {
-                    if binding.ptr.is_null() {
-                        return;
+            if slot < self.total_buf_slots as usize {
+                let p = slot >> DESC_PAGE_SHIFT;
+                let o = slot & DESC_PAGE_MASK;
+                if binding.ptr.is_null()
+                    && ext_arc
+                        .buffers
+                        .pages
+                        .get(p)
+                        .and_then(|opt| opt.as_ref())
+                        .is_none()
+                {
+                    if slot < DESC_PAGE_SIZE && ext_arc.page0_dyn_meta.is_some() {
+                        Arc::make_mut(ext_arc).set_page0_dyn_meta(slot, 0, false);
                     }
-                    let new_len = slot + 1;
-                    let add = new_len - ext.buffers.len();
-                    if ext.buffers.try_reserve(add).is_err()
-                        || ext.buffer_avail_sizes.try_reserve(add).is_err()
-                        || ext.buffer_whole_size.try_reserve(add).is_err()
-                    {
-                        return;
-                    }
-                    ext.buffers
-                        .resize(new_len, DescriptorBufferBinding::default());
-                    ext.buffer_avail_sizes.resize(new_len, 0);
-                    ext.buffer_whole_size.resize(new_len, false);
+                    return;
                 }
-                ext.buffers[slot] = binding;
-                ext.buffer_avail_sizes[slot] = avail;
-                ext.buffer_whole_size[slot] = whole;
+                let ext = Arc::make_mut(ext_arc);
+                if !ext.buffers.ensure_capacity_for(slot) {
+                    return;
+                }
+                if let Some(page) = ext.buffers.page_mut(p) {
+                    page.slots[o] = binding;
+                    note_buffer_va(page, &binding);
+                }
+                if slot < DESC_PAGE_SIZE {
+                    ext.set_page0_dyn_meta(slot, avail, whole);
+                }
             }
+        }
+    }
+
+    /// Batched buffer write over a contiguous destination slot range `[dst_base, dst_base + count)`:
+    /// performs at most ONE `Arc::make_mut(&mut self.ext)` and ONE `page_mut` per 256-slot page.
+    #[inline]
+    pub fn write_buffer_run<F>(&mut self, dst_base: usize, count: usize, mut resolve: F)
+    where
+        F: FnMut(usize) -> (DescriptorBufferBinding, u64, bool),
+    {
+        if count == 0 {
+            return;
+        }
+        let inline_end = dst_base.saturating_add(count).min(MAX_BINDINGS_PER_SET);
+        let Some(ref mut ext_arc) = self.ext else {
+            for slot in dst_base..inline_end {
+                let (binding, avail, whole) = resolve(slot - dst_base);
+                self.buffers[slot] = binding;
+                self.buffer_avail_sizes[slot] = avail;
+                self.buffer_whole_size[slot] = whole;
+                if !binding.ptr.is_null() {
+                    self.buffers_mask |= 1u16 << slot;
+                } else {
+                    self.buffers_mask &= !(1u16 << slot);
+                }
+            }
+            return;
+        };
+        let cap = self.total_buf_slots as usize;
+        if dst_base >= cap {
+            return;
+        }
+        let end = dst_base.saturating_add(count).min(cap);
+        let ext = Arc::make_mut(ext_arc);
+        let mut cursor = dst_base;
+        while cursor < end {
+            let p = cursor >> DESC_PAGE_SHIFT;
+            let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(end);
+            let mut page_allocated = ext
+                .buffers
+                .pages
+                .get(p)
+                .and_then(|opt| opt.as_ref())
+                .is_some();
+            for slot in cursor..page_end {
+                let (binding, avail, whole) = resolve(slot - dst_base);
+                if slot < MAX_BINDINGS_PER_SET {
+                    self.buffers[slot] = binding;
+                    self.buffer_avail_sizes[slot] = avail;
+                    self.buffer_whole_size[slot] = whole;
+                    if !binding.ptr.is_null() {
+                        self.buffers_mask |= 1u16 << slot;
+                    } else {
+                        self.buffers_mask &= !(1u16 << slot);
+                    }
+                }
+                if !binding.ptr.is_null() || page_allocated {
+                    if !page_allocated {
+                        if !ext.buffers.ensure_capacity_for(page_end - 1) {
+                            return;
+                        }
+                        page_allocated = true;
+                    } else if slot >= ext.buffers.len as usize {
+                        ext.buffers.len = (slot + 1) as u32;
+                    }
+                    if let Some(page) = ext.buffers.page_mut(p) {
+                        page.slots[slot & DESC_PAGE_MASK] = binding;
+                        note_buffer_va(page, &binding);
+                    }
+                }
+                if slot < DESC_PAGE_SIZE {
+                    ext.set_page0_dyn_meta(slot, avail, whole);
+                }
+            }
+            cursor = page_end;
         }
     }
 
@@ -1039,8 +1254,7 @@ impl DescriptorSetState {
         self.write_image_ref(slot, &binding);
     }
 
-    /// Write an image descriptor by reference (avoiding passing ~360B `DescriptorImageBinding`
-    /// by value on the stack).
+    /// Write an image descriptor by reference into inline mirror + 2-level paged storage.
     #[inline]
     pub fn write_image_ref(&mut self, slot: usize, binding: &DescriptorImageBinding) {
         if slot < MAX_BINDINGS_PER_SET {
@@ -1052,37 +1266,103 @@ impl DescriptorSetState {
             }
         }
         if let Some(ref mut ext_arc) = self.ext {
-            if slot < self.total_slots as usize {
-                let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.images.len() {
-                    if binding.ptr.is_null() {
-                        return;
-                    }
-                    let add = (slot + 1) - ext.images.len();
-                    if ext.images.try_reserve(add).is_err() {
-                        return;
-                    }
-                    ext.images
-                        .resize(slot + 1, DescriptorImageBinding::default());
+            if slot < self.total_img_slots as usize {
+                let p = slot >> DESC_PAGE_SHIFT;
+                let o = slot & DESC_PAGE_MASK;
+                if binding.ptr.is_null()
+                    && ext_arc
+                        .images
+                        .pages
+                        .get(p)
+                        .and_then(|opt| opt.as_ref())
+                        .is_none()
+                {
+                    return;
                 }
-                ext.images[slot] = *binding;
+                let ext = Arc::make_mut(ext_arc);
+                if !ext.images.ensure_capacity_for(slot) {
+                    return;
+                }
+                if let Some(page) = ext.images.page_mut(p) {
+                    page.slots[o] = *binding;
+                    note_image_va(page, binding);
+                }
             }
         }
     }
 
+    /// Batched image write over a contiguous destination slot range `[dst_base, dst_base + count)`:
+    /// performs at most ONE `Arc::make_mut(&mut self.ext)` and ONE `page_mut` per 256-slot page.
     #[inline]
-    pub fn write_sampler(&mut self, slot: usize, binding: DescriptorSamplerBinding) {
-        self.write_sampler_ref(slot, &binding);
+    pub fn write_image_run<F>(&mut self, dst_base: usize, count: usize, mut resolve: F)
+    where
+        F: FnMut(usize) -> DescriptorImageBinding,
+    {
+        if count == 0 {
+            return;
+        }
+        let inline_end = dst_base.saturating_add(count).min(MAX_BINDINGS_PER_SET);
+        let Some(ref mut ext_arc) = self.ext else {
+            for slot in dst_base..inline_end {
+                let binding = resolve(slot - dst_base);
+                self.images[slot] = binding;
+                if !binding.ptr.is_null() {
+                    self.images_mask |= 1u16 << slot;
+                } else {
+                    self.images_mask &= !(1u16 << slot);
+                }
+            }
+            return;
+        };
+        let cap = self.total_img_slots as usize;
+        if dst_base >= cap {
+            return;
+        }
+        let end = dst_base.saturating_add(count).min(cap);
+        let ext = Arc::make_mut(ext_arc);
+        let mut cursor = dst_base;
+        while cursor < end {
+            let p = cursor >> DESC_PAGE_SHIFT;
+            let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(end);
+            let mut page_allocated = ext
+                .images
+                .pages
+                .get(p)
+                .and_then(|opt| opt.as_ref())
+                .is_some();
+            for slot in cursor..page_end {
+                let binding = resolve(slot - dst_base);
+                if slot < MAX_BINDINGS_PER_SET {
+                    self.images[slot] = binding;
+                    if !binding.ptr.is_null() {
+                        self.images_mask |= 1u16 << slot;
+                    } else {
+                        self.images_mask &= !(1u16 << slot);
+                    }
+                }
+                if !binding.ptr.is_null() || page_allocated {
+                    if !page_allocated {
+                        if !ext.images.ensure_capacity_for(page_end - 1) {
+                            return;
+                        }
+                        page_allocated = true;
+                    } else if slot >= ext.images.len as usize {
+                        ext.images.len = (slot + 1) as u32;
+                    }
+                    if let Some(page) = ext.images.page_mut(p) {
+                        page.slots[slot & DESC_PAGE_MASK] = binding;
+                        note_image_va(page, &binding);
+                    }
+                }
+            }
+            cursor = page_end;
+        }
     }
 
     #[inline]
     pub fn write_sampler_ref(&mut self, slot: usize, binding: &DescriptorSamplerBinding) {
         let is_imm = if let Some(ref ext_arc) = self.ext {
-            ext_arc
-                .has_immutable_sampler
-                .get(slot)
-                .copied()
-                .unwrap_or(false)
+            ext_arc.has_immutable_sampler(slot)
         } else if slot < MAX_BINDINGS_PER_SET {
             self.has_immutable_sampler[slot]
         } else {
@@ -1096,31 +1376,104 @@ impl DescriptorSetState {
             self.samplers_mask |= 1u16 << slot;
         }
         if let Some(ref mut ext_arc) = self.ext {
-            if slot < self.total_slots as usize {
+            if slot < self.total_samp_slots as usize {
                 let ext = Arc::make_mut(ext_arc);
-                if slot >= ext.samplers.len() {
-                    let add = (slot + 1) - ext.samplers.len();
-                    if ext.samplers.try_reserve(add).is_err() {
-                        return;
-                    }
-                    ext.samplers
-                        .resize(slot + 1, DescriptorSamplerBinding::default());
+                if !ext.samplers.ensure_capacity_for(slot) {
+                    return;
                 }
-                ext.samplers[slot] = *binding;
+                let p = slot >> DESC_PAGE_SHIFT;
+                let o = slot & DESC_PAGE_MASK;
+                if let Some(page) = ext.samplers.page_mut(p) {
+                    page.slots[o] = *binding;
+                }
             }
         }
     }
 
+    /// Batched sampler write over a contiguous destination slot range `[dst_base, dst_base + count)`:
+    /// honors immutable samplers and performs at most ONE `Arc::make_mut(&mut self.ext)` per run.
+    #[inline]
+    pub fn write_sampler_run<F>(&mut self, dst_base: usize, count: usize, mut resolve: F)
+    where
+        F: FnMut(usize) -> Option<DescriptorSamplerBinding>,
+    {
+        if count == 0 {
+            return;
+        }
+        let inline_end = dst_base.saturating_add(count).min(MAX_BINDINGS_PER_SET);
+        let Some(ref mut ext_arc) = self.ext else {
+            for slot in dst_base..inline_end {
+                if self.has_immutable_sampler[slot] {
+                    continue;
+                }
+                if let Some(samp) = resolve(slot - dst_base) {
+                    self.samplers[slot] = samp;
+                    self.samplers_mask |= 1u16 << slot;
+                } else {
+                    self.samplers[slot] = DescriptorSamplerBinding::default();
+                    self.samplers_mask &= !(1u16 << slot);
+                }
+            }
+            return;
+        };
+        let cap = self.total_samp_slots as usize;
+        if dst_base >= cap {
+            return;
+        }
+        let end = dst_base.saturating_add(count).min(cap);
+        let ext = Arc::make_mut(ext_arc);
+        let mut cursor = dst_base;
+        while cursor < end {
+            let p = cursor >> DESC_PAGE_SHIFT;
+            let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(end);
+            let mut page_allocated = ext
+                .samplers
+                .pages
+                .get(p)
+                .and_then(|opt| opt.as_ref())
+                .is_some();
+            for slot in cursor..page_end {
+                if ext.has_immutable_sampler(slot) {
+                    continue;
+                }
+                if let Some(samp) = resolve(slot - dst_base) {
+                    if slot < MAX_BINDINGS_PER_SET {
+                        self.samplers[slot] = samp;
+                        self.samplers_mask |= 1u16 << slot;
+                    }
+                    if !page_allocated {
+                        if !ext.samplers.ensure_capacity_for(page_end - 1) {
+                            return;
+                        }
+                        page_allocated = true;
+                    } else if slot >= ext.samplers.len as usize {
+                        ext.samplers.len = (slot + 1) as u32;
+                    }
+                    if let Some(page) = ext.samplers.page_mut(p) {
+                        page.slots[slot & DESC_PAGE_MASK] = samp;
+                    }
+                } else {
+                    if slot < MAX_BINDINGS_PER_SET {
+                        self.samplers[slot] = DescriptorSamplerBinding::default();
+                        self.samplers_mask &= !(1u16 << slot);
+                    }
+                    if page_allocated {
+                        if let Some(page) = ext.samplers.page_mut_if_allocated(p) {
+                            page.slots[slot & DESC_PAGE_MASK] = DescriptorSamplerBinding::default();
+                        }
+                    }
+                }
+            }
+            cursor = page_end;
+        }
+    }
+
     /// Clear a sampler descriptor slot when writing `VK_NULL_HANDLE`, preserving immutable
-    /// samplers and avoiding allocating/resizing `ext.samplers` for null writes.
+    /// samplers and avoiding allocating pages for null writes.
     #[inline]
     pub fn clear_sampler(&mut self, slot: usize) {
         let is_imm = if let Some(ref ext_arc) = self.ext {
-            ext_arc
-                .has_immutable_sampler
-                .get(slot)
-                .copied()
-                .unwrap_or(false)
+            ext_arc.has_immutable_sampler(slot)
         } else if slot < MAX_BINDINGS_PER_SET {
             self.has_immutable_sampler[slot]
         } else {
@@ -1134,8 +1487,18 @@ impl DescriptorSetState {
             self.samplers_mask &= !(1u16 << slot);
         }
         if let Some(ref mut ext_arc) = self.ext {
-            if slot < ext_arc.samplers.len() {
-                Arc::make_mut(ext_arc).samplers[slot] = DescriptorSamplerBinding::default();
+            let p = slot >> DESC_PAGE_SHIFT;
+            if ext_arc
+                .samplers
+                .pages
+                .get(p)
+                .and_then(|opt| opt.as_ref())
+                .is_some()
+            {
+                let ext = Arc::make_mut(ext_arc);
+                if let Some(page) = ext.samplers.page_mut_if_allocated(p) {
+                    page.slots[slot & DESC_PAGE_MASK] = DescriptorSamplerBinding::default();
+                }
             }
         }
     }
@@ -1143,24 +1506,16 @@ impl DescriptorSetState {
     #[inline]
     pub fn write_immutable_sampler(&mut self, slot: usize, binding: DescriptorSamplerBinding) {
         if let Some(ref mut ext_arc) = self.ext {
-            if slot < self.total_slots as usize {
+            if slot < self.total_samp_slots as usize {
                 let ext = Arc::make_mut(ext_arc);
-                let add_samplers = (slot + 1).saturating_sub(ext.samplers.len());
-                let add_flags = (slot + 1).saturating_sub(ext.has_immutable_sampler.len());
-                if (add_samplers > 0 && ext.samplers.try_reserve(add_samplers).is_err())
-                    || (add_flags > 0 && ext.has_immutable_sampler.try_reserve(add_flags).is_err())
-                {
+                if !ext.samplers.ensure_capacity_for(slot) || !ext.set_immutable_sampler(slot) {
                     return;
                 }
-                if add_samplers > 0 {
-                    ext.samplers
-                        .resize(slot + 1, DescriptorSamplerBinding::default());
+                let p = slot >> DESC_PAGE_SHIFT;
+                let o = slot & DESC_PAGE_MASK;
+                if let Some(page) = ext.samplers.page_mut(p) {
+                    page.slots[o] = binding;
                 }
-                if add_flags > 0 {
-                    ext.has_immutable_sampler.resize(slot + 1, false);
-                }
-                ext.samplers[slot] = binding;
-                ext.has_immutable_sampler[slot] = true;
             }
         }
         if slot < MAX_BINDINGS_PER_SET {
@@ -1171,55 +1526,60 @@ impl DescriptorSetState {
     }
 
     #[inline]
-    pub fn copy_slot_from(&mut self, d_idx: usize, src: &DescriptorSetState, s_idx: usize) {
+    pub fn copy_slot_from_kind(
+        &mut self,
+        d_idx: usize,
+        src: &DescriptorSetState,
+        s_idx: usize,
+        kind_mask: u8,
+    ) {
         // Common fast path: standard `<= 16`-slot descriptor sets (no extended storage).
-        // Avoids writing ~340 bytes of default DescriptorImageBinding/DescriptorSamplerBinding
-        // when those slots are empty (every reader checks buffers_mask/images_mask/samplers_mask).
         if self.ext.is_none() && src.ext.is_none() {
             if d_idx >= MAX_BINDINGS_PER_SET || s_idx >= MAX_BINDINGS_PER_SET {
                 return;
             }
             let s_bit = 1u16 << s_idx;
             let d_bit = 1u16 << d_idx;
-            if (src.buffers_mask & s_bit) != 0 {
-                self.buffers[d_idx] = src.buffers[s_idx];
-                self.buffer_avail_sizes[d_idx] = src.buffer_avail_sizes[s_idx];
-                self.buffer_whole_size[d_idx] = src.buffer_whole_size[s_idx];
-                self.buffers_mask |= d_bit;
-            } else {
-                self.buffers_mask &= !d_bit;
-            }
-            if (src.images_mask & s_bit) != 0 {
-                self.images[d_idx] = src.images[s_idx];
-                self.images_mask |= d_bit;
-            } else {
-                self.images_mask &= !d_bit;
-            }
-            if (src.samplers_mask & s_bit) != 0 {
-                if !self.has_immutable_sampler[d_idx] {
-                    self.samplers[d_idx] = src.samplers[s_idx];
-                    self.samplers_mask |= d_bit;
+            if (kind_mask & DESC_KIND_BUF) != 0 {
+                if (src.buffers_mask & s_bit) != 0 {
+                    self.buffers[d_idx] = src.buffers[s_idx];
+                    self.buffer_avail_sizes[d_idx] = src.buffer_avail_sizes[s_idx];
+                    self.buffer_whole_size[d_idx] = src.buffer_whole_size[s_idx];
+                    self.buffers_mask |= d_bit;
+                } else {
+                    self.buffers_mask &= !d_bit;
                 }
-            } else if !self.has_immutable_sampler[d_idx] {
-                self.samplers_mask &= !d_bit;
+            }
+            if (kind_mask & DESC_KIND_IMG) != 0 {
+                if (src.images_mask & s_bit) != 0 {
+                    self.images[d_idx] = src.images[s_idx];
+                    self.images_mask |= d_bit;
+                } else {
+                    self.images_mask &= !d_bit;
+                }
+            }
+            if (kind_mask & DESC_KIND_SAMP) != 0 {
+                if (src.samplers_mask & s_bit) != 0 {
+                    if !self.has_immutable_sampler[d_idx] {
+                        self.samplers[d_idx] = src.samplers[s_idx];
+                        self.samplers_mask |= d_bit;
+                    }
+                } else if !self.has_immutable_sampler[d_idx] {
+                    self.samplers_mask &= !d_bit;
+                }
             }
             return;
         }
 
-        let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.buffers.len() {
-                let b = src_ext.buffers[s_idx];
-                (
-                    b,
-                    src_ext.buffer_avail_sizes[s_idx],
-                    src_ext.buffer_whole_size[s_idx],
-                    !b.ptr.is_null(),
-                )
-            } else {
-                (DescriptorBufferBinding::default(), 0, false, false)
-            }
-        } else if s_idx < MAX_BINDINGS_PER_SET {
-            if (src.buffers_mask & (1u16 << s_idx)) != 0 {
+        if (kind_mask & DESC_KIND_BUF) != 0 {
+            let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = src.ext {
+                if let Some(&b) = src_ext.buffers.get(s_idx) {
+                    let (av, wh) = src_ext.page0_dyn_meta(s_idx);
+                    (b, av, wh, !b.ptr.is_null())
+                } else {
+                    (DescriptorBufferBinding::default(), 0, false, false)
+                }
+            } else if s_idx < MAX_BINDINGS_PER_SET && (src.buffers_mask & (1u16 << s_idx)) != 0 {
                 (
                     src.buffers[s_idx],
                     src.buffer_avail_sizes[s_idx],
@@ -1228,89 +1588,71 @@ impl DescriptorSetState {
                 )
             } else {
                 (DescriptorBufferBinding::default(), 0, false, false)
-            }
-        } else {
-            (DescriptorBufferBinding::default(), 0, false, false)
-        };
-        if has_buf
-            || d_idx < MAX_BINDINGS_PER_SET
-            || self.ext.as_ref().is_some_and(|e| d_idx < e.buffers.len())
-        {
-            self.write_buffer(d_idx, buf, avail, whole);
-            if d_idx < MAX_BINDINGS_PER_SET {
-                if has_buf {
-                    self.buffers_mask |= 1u16 << d_idx;
-                } else {
-                    self.buffers_mask &= !(1u16 << d_idx);
-                }
+            };
+            if has_buf
+                || d_idx < MAX_BINDINGS_PER_SET
+                || self
+                    .ext
+                    .as_ref()
+                    .is_some_and(|e| e.buffers.get(d_idx).is_some())
+            {
+                self.write_buffer(d_idx, buf, avail, whole);
             }
         }
 
-        let (img, has_img) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.images.len() {
-                let im = src_ext.images[s_idx];
-                (im, !im.ptr.is_null())
-            } else {
-                (DescriptorImageBinding::default(), false)
-            }
-        } else if s_idx < MAX_BINDINGS_PER_SET {
-            if (src.images_mask & (1u16 << s_idx)) != 0 {
+        if (kind_mask & DESC_KIND_IMG) != 0 {
+            let (img, has_img) = if let Some(ref src_ext) = src.ext {
+                if let Some(&im) = src_ext.images.get(s_idx) {
+                    (im, !im.ptr.is_null())
+                } else {
+                    (DescriptorImageBinding::default(), false)
+                }
+            } else if s_idx < MAX_BINDINGS_PER_SET && (src.images_mask & (1u16 << s_idx)) != 0 {
                 (src.images[s_idx], true)
             } else {
                 (DescriptorImageBinding::default(), false)
-            }
-        } else {
-            (DescriptorImageBinding::default(), false)
-        };
-        if has_img
-            || d_idx < MAX_BINDINGS_PER_SET
-            || self.ext.as_ref().is_some_and(|e| d_idx < e.images.len())
-        {
-            self.write_image(d_idx, img);
-            if d_idx < MAX_BINDINGS_PER_SET {
-                if has_img {
-                    self.images_mask |= 1u16 << d_idx;
-                } else {
-                    self.images_mask &= !(1u16 << d_idx);
-                }
+            };
+            if has_img
+                || d_idx < MAX_BINDINGS_PER_SET
+                || self
+                    .ext
+                    .as_ref()
+                    .is_some_and(|e| e.images.get(d_idx).is_some())
+            {
+                self.write_image_ref(d_idx, &img);
             }
         }
 
-        let (samp, has_samp) = if let Some(ref src_ext) = src.ext {
-            if s_idx < src_ext.samplers.len() {
-                (src_ext.samplers[s_idx], true)
-            } else {
-                (DescriptorSamplerBinding::default(), false)
-            }
-        } else if s_idx < MAX_BINDINGS_PER_SET {
-            if (src.samplers_mask & (1u16 << s_idx)) != 0 {
+        if (kind_mask & DESC_KIND_SAMP) != 0 {
+            let (samp, has_samp) = if let Some(ref src_ext) = src.ext {
+                if let Some(&sm) = src_ext.samplers.get(s_idx) {
+                    (sm, true)
+                } else {
+                    (DescriptorSamplerBinding::default(), false)
+                }
+            } else if s_idx < MAX_BINDINGS_PER_SET && (src.samplers_mask & (1u16 << s_idx)) != 0 {
                 (src.samplers[s_idx], true)
             } else {
                 (DescriptorSamplerBinding::default(), false)
+            };
+            if has_samp {
+                self.write_sampler_ref(d_idx, &samp);
+            } else {
+                self.clear_sampler(d_idx);
             }
-        } else {
-            (DescriptorSamplerBinding::default(), false)
-        };
-        if has_samp {
-            self.write_sampler(d_idx, samp);
-        } else {
-            self.clear_sampler(d_idx);
         }
     }
 
     /// Snapshot one descriptor slot for in-place self-copies (`vkCopyDescriptorSet` with
-    /// `srcSet == dstSet`) without cloning the entire set or its extended bindless arrays.
+    /// `srcSet == dstSet`) without cloning the entire set or its paged bindless arrays.
     #[inline]
-    pub fn read_slot_snapshot(&self, s_idx: usize) -> SlotCopySnapshot {
-        let (buf, avail, whole, has_buf) = if let Some(ref src_ext) = self.ext {
-            if s_idx < src_ext.buffers.len() {
-                let b = src_ext.buffers[s_idx];
-                (
-                    b,
-                    src_ext.buffer_avail_sizes[s_idx],
-                    src_ext.buffer_whole_size[s_idx],
-                    !b.ptr.is_null(),
-                )
+    pub fn read_slot_snapshot_kind(&self, s_idx: usize, kind_mask: u8) -> SlotCopySnapshot {
+        let (buf, avail, whole, has_buf) = if (kind_mask & DESC_KIND_BUF) == 0 {
+            (DescriptorBufferBinding::default(), 0, false, false)
+        } else if let Some(ref src_ext) = self.ext {
+            if let Some(&b) = src_ext.buffers.get(s_idx) {
+                let (av, wh) = src_ext.page0_dyn_meta(s_idx);
+                (b, av, wh, !b.ptr.is_null())
             } else {
                 (DescriptorBufferBinding::default(), 0, false, false)
             }
@@ -1325,9 +1667,10 @@ impl DescriptorSetState {
             (DescriptorBufferBinding::default(), 0, false, false)
         };
 
-        let (img, has_img) = if let Some(ref src_ext) = self.ext {
-            if s_idx < src_ext.images.len() {
-                let im = src_ext.images[s_idx];
+        let (img, has_img) = if (kind_mask & DESC_KIND_IMG) == 0 {
+            (DescriptorImageBinding::default(), false)
+        } else if let Some(ref src_ext) = self.ext {
+            if let Some(&im) = src_ext.images.get(s_idx) {
                 (im, !im.ptr.is_null())
             } else {
                 (DescriptorImageBinding::default(), false)
@@ -1338,9 +1681,11 @@ impl DescriptorSetState {
             (DescriptorImageBinding::default(), false)
         };
 
-        let (samp, has_samp) = if let Some(ref src_ext) = self.ext {
-            if s_idx < src_ext.samplers.len() {
-                (src_ext.samplers[s_idx], true)
+        let (samp, has_samp) = if (kind_mask & DESC_KIND_SAMP) == 0 {
+            (DescriptorSamplerBinding::default(), false)
+        } else if let Some(ref src_ext) = self.ext {
+            if let Some(&sm) = src_ext.samplers.get(s_idx) {
+                (sm, true)
             } else {
                 (DescriptorSamplerBinding::default(), false)
             }
@@ -1362,25 +1707,40 @@ impl DescriptorSetState {
         }
     }
 
-    /// Apply a snapshot produced by [`Self::read_slot_snapshot`] into destination slot `d_idx`.
+    /// Apply a snapshot produced by [`Self::read_slot_snapshot_kind`] into destination slot `d_idx`.
     #[inline]
-    pub fn write_slot_snapshot(&mut self, d_idx: usize, snap: &SlotCopySnapshot) {
-        if snap.has_buf
-            || d_idx < MAX_BINDINGS_PER_SET
-            || self.ext.as_ref().is_some_and(|e| d_idx < e.buffers.len())
+    pub fn write_slot_snapshot_kind(
+        &mut self,
+        d_idx: usize,
+        snap: &SlotCopySnapshot,
+        kind_mask: u8,
+    ) {
+        if (kind_mask & DESC_KIND_BUF) != 0
+            && (snap.has_buf
+                || d_idx < MAX_BINDINGS_PER_SET
+                || self
+                    .ext
+                    .as_ref()
+                    .is_some_and(|e| e.buffers.get(d_idx).is_some()))
         {
             self.write_buffer(d_idx, snap.buf, snap.avail, snap.whole);
         }
-        if snap.has_img
-            || d_idx < MAX_BINDINGS_PER_SET
-            || self.ext.as_ref().is_some_and(|e| d_idx < e.images.len())
+        if (kind_mask & DESC_KIND_IMG) != 0
+            && (snap.has_img
+                || d_idx < MAX_BINDINGS_PER_SET
+                || self
+                    .ext
+                    .as_ref()
+                    .is_some_and(|e| e.images.get(d_idx).is_some()))
         {
             self.write_image_ref(d_idx, &snap.img);
         }
-        if snap.has_samp {
-            self.write_sampler_ref(d_idx, &snap.samp);
-        } else {
-            self.clear_sampler(d_idx);
+        if (kind_mask & DESC_KIND_SAMP) != 0 {
+            if snap.has_samp {
+                self.write_sampler_ref(d_idx, &snap.samp);
+            } else {
+                self.clear_sampler(d_idx);
+            }
         }
     }
 }
@@ -1442,11 +1802,13 @@ impl Default for DescriptorSetState {
             samplers_mask: 0,
             dynamic_bindings: [0; MAX_DYNAMIC_BUFFERS_PER_SET],
             dynamic_count: 0,
-            sparse_bindings: [(0, 0, 0); MAX_BINDINGS_PER_SET],
+            sparse_bindings: [(0, 0, 0, 0); MAX_BINDINGS_PER_SET],
             sparse_count: 0,
             ext_bindings: None,
             ext: None,
-            total_slots: 0,
+            total_buf_slots: 0,
+            total_img_slots: 0,
+            total_samp_slots: 0,
             inline_offsets: [0; MAX_BINDINGS_PER_SET],
             inline_sizes: [0; MAX_BINDINGS_PER_SET],
             inline_mask: 0,

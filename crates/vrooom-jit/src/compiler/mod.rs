@@ -103,10 +103,11 @@ use vrooom_spirv::{
 };
 
 use crate::runtime::{
-    ComputeWaveContext, ComputeWaveFn, DescriptorBufferBinding, DescriptorImageBinding,
-    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, FragmentWaveContext,
-    FragmentWaveFn, GeometryWaveContext, GeometryWaveFn, GsInVertex, SubgroupScratch,
-    TexWaveRequest, VertexWaveContext, VertexWaveFn, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET,
+    empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
+    DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
+    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DESC_PAGE_MASK,
+    DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET,
     MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{

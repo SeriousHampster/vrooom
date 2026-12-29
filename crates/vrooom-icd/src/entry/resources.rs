@@ -252,28 +252,56 @@ pub(crate) fn scrub_freed_memory_range(
                 }
             }
             let ext_hits = ds.ext.as_ref().is_some_and(|e| {
-                e.buffers.iter().any(|b| in_mem(b.ptr))
-                    || e.images.iter().any(|im| {
-                        in_mem(im.ptr) || in_mem(im.plane_ptr(0)) || in_mem(im.plane_ptr(1))
-                    })
+                e.buffers.pages.iter().flatten().any(|page| {
+                    page.overlaps_va(mem_ptr, mem_end) && page.slots.iter().any(|b| in_mem(b.ptr))
+                }) || e.images.pages.iter().flatten().any(|page| {
+                    page.overlaps_va(mem_ptr, mem_end)
+                        && page.slots.iter().any(|im| {
+                            in_mem(im.ptr) || in_mem(im.plane_ptr(0)) || in_mem(im.plane_ptr(1))
+                        })
+                })
             });
             if ext_hits {
                 if let Some(ref mut ext_arc) = ds.ext {
                     let ext = Arc::make_mut(ext_arc);
-                    for b in &mut ext.buffers {
-                        if in_mem(b.ptr) {
-                            b.ptr = core::ptr::null_mut();
-                            b.size = 0;
+                    for p in 0..ext.buffers.pages.len() {
+                        let page_hit = ext.buffers.pages[p].as_ref().is_some_and(|page| {
+                            page.overlaps_va(mem_ptr, mem_end)
+                                && page.slots.iter().any(|b| in_mem(b.ptr))
+                        });
+                        if page_hit {
+                            if let Some(page) = ext.buffers.page_mut_if_allocated(p) {
+                                for b in &mut page.slots {
+                                    if in_mem(b.ptr) {
+                                        b.ptr = core::ptr::null_mut();
+                                        b.size = 0;
+                                    }
+                                }
+                            }
                         }
                     }
-                    for im in &mut ext.images {
-                        if in_mem(im.ptr) {
-                            im.ptr = core::ptr::null_mut();
-                            im.size = 0;
-                        }
-                        for p in 0..2 {
-                            if in_mem(im.plane_ptr(p)) {
-                                im.scrub_ycbcr_plane(p);
+                    for p in 0..ext.images.pages.len() {
+                        let page_hit = ext.images.pages[p].as_ref().is_some_and(|page| {
+                            page.overlaps_va(mem_ptr, mem_end)
+                                && page.slots.iter().any(|im| {
+                                    in_mem(im.ptr)
+                                        || in_mem(im.plane_ptr(0))
+                                        || in_mem(im.plane_ptr(1))
+                                })
+                        });
+                        if page_hit {
+                            if let Some(page) = ext.images.page_mut_if_allocated(p) {
+                                for im in &mut page.slots {
+                                    if in_mem(im.ptr) {
+                                        im.ptr = core::ptr::null_mut();
+                                        im.size = 0;
+                                    }
+                                    for pl in 0..2 {
+                                        if in_mem(im.plane_ptr(pl)) {
+                                            im.scrub_ycbcr_plane(pl);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

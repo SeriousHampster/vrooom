@@ -37,13 +37,15 @@ pub mod texture;
 pub mod ycbcr;
 
 pub use abi::{
-    fallback_specialized_sample, DescriptorBufferBinding, DescriptorImageBinding,
-    DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable, ImageAuxData, ImageMipsAux,
-    ImageMsaaAux, ImageYcbcrAux, SpecializedSampleFn, TexWaveRequest, TexelReadFn, TexelWriteFn,
-    WaveSampleFn, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
-    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS,
-    MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
+    empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, fallback_specialized_sample,
+    DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, ImageAuxData, ImageMipsAux, ImageMsaaAux, ImageYcbcrAux, SpecializedSampleFn,
+    TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn, DESC_PAGE_MASK, DESC_PAGE_SHIFT,
+    DESC_PAGE_SIZE, EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, IMG_CHROMA_UNCACHED_RO,
+    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET,
+    MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES,
+    MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
 };
 pub use shared_cache::{SharedCachePool, SHARED_CHUNK_BYTES};
 pub use texture::{

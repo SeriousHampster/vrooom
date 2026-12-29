@@ -25,6 +25,14 @@ pub const MAX_WAVE_LANES: usize = 64;
 pub const MAX_MIP_LEVELS: usize = 16;
 pub const MAX_SAMPLE_SITES: usize = 32;
 
+/// Page shift / size / mask for 2-level paged extended descriptor tables (`256` slots/page).
+/// - Buffers: `256 × 16 B = 4 KiB` per page
+/// - Images: `256 × 128 B = 32 KiB` per page
+/// - Samplers: `256 × 64 B = 16 KiB` per page
+pub const DESC_PAGE_SHIFT: usize = 8;
+pub const DESC_PAGE_SIZE: usize = 1 << DESC_PAGE_SHIFT;
+pub const DESC_PAGE_MASK: usize = DESC_PAGE_SIZE - 1;
+
 /// Sentinel `DescriptorImageBinding.view_type` for `VkBufferView` texel buffers
 /// (`VkImageViewType` uses 0..=6).
 pub const VIEW_TYPE_BUFFER: u8 = 7;
@@ -35,6 +43,15 @@ pub const VIEW_TYPE_BUFFER: u8 = 7;
 pub struct DescriptorBufferBinding {
     pub ptr: *mut u8,
     pub size: u64,
+}
+
+impl DescriptorBufferBinding {
+    pub const fn const_default() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            size: 0,
+        }
+    }
 }
 
 unsafe impl Send for DescriptorBufferBinding {}
@@ -161,6 +178,36 @@ pub struct DescriptorImageBinding {
 }
 
 impl DescriptorImageBinding {
+    /// All-zero null image descriptor (`ptr == null`), suitable for static `EMPTY_IMG_PAGE`.
+    pub const fn const_null() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            size: 0,
+            layer_stride: 0,
+            width: 0,
+            height: 0,
+            depth: 0,
+            format: 0,
+            mip0_stride: 0,
+            base_layer: 0,
+            layer_count: 0,
+            base_mip: 0,
+            mip_count: 0,
+            view_type: 0,
+            samples: 0,
+            bpp: 0,
+            block_w: 0,
+            block_h: 0,
+            layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
+            chroma_flags: 0,
+            plane0_pixel_stride: 0,
+            fmt_codec_id: 0,
+            aux: ImageAuxData { raw: [0; 8] },
+        }
+    }
+
     /// Byte offset of relative mip `rel_mip` (`0..mip_count`) within an array layer.
     /// Relative mip `0` is always at offset `0` (any view `base_mip` or explicit DRM offset is
     /// pre-folded into `ptr`/`size`).
@@ -443,8 +490,8 @@ pub struct DescriptorSamplerBinding {
     pub border_swizzle: [u8; 4],
 }
 
-impl Default for DescriptorSamplerBinding {
-    fn default() -> Self {
+impl DescriptorSamplerBinding {
+    pub const fn const_default() -> Self {
         Self {
             mip_lod_bias: 0.0,
             min_lod: 0.0,
@@ -474,6 +521,12 @@ impl Default for DescriptorSamplerBinding {
             ycbcr_components: [0; 4],
             border_swizzle: [0; 4],
         }
+    }
+}
+
+impl Default for DescriptorSamplerBinding {
+    fn default() -> Self {
+        Self::const_default()
     }
 }
 
@@ -548,16 +601,65 @@ pub unsafe extern "C" fn fallback_specialized_sample(
     crate::texture::vrooom_sample_2d_quad(desc, img_sb, samp_sb, u4, v4, extra4, flags, out_rgba4);
 }
 
-/// Out-of-line extended descriptor arrays for descriptor sets with `> MAX_BINDINGS_PER_SET`
-/// slots (`VK_EXT_descriptor_indexing`, runtime / variable descriptor arrays).
-/// When `*_ptr` is null, the inline `[...; MAX_BINDINGS_PER_SET]` array on `DescriptorTable`
-/// is used directly with zero extra indirection.
+/// `Sync`-safe transparent pointer wrapper for static empty page directories.
+#[repr(transparent)]
+pub struct SyncPtr<T>(pub *const T);
+unsafe impl<T> Sync for SyncPtr<T> {}
+
+/// Shared immutable 256-slot empty buffer page (4 KiB, all-zero `.bss`) for branchless
+/// 2-level paged descriptor lookup on unwritten pages.
+pub static EMPTY_BUF_PAGE: [DescriptorBufferBinding; DESC_PAGE_SIZE] =
+    [DescriptorBufferBinding::const_default(); DESC_PAGE_SIZE];
+/// Shared immutable 256-slot empty image page (32 KiB, all-zero `.bss`) for branchless
+/// 2-level paged descriptor lookup on unwritten pages.
+pub static EMPTY_IMG_PAGE: [DescriptorImageBinding; DESC_PAGE_SIZE] =
+    [DescriptorImageBinding::const_null(); DESC_PAGE_SIZE];
+/// Shared immutable 256-slot default sampler page (16 KiB) for branchless 2-level paged
+/// descriptor lookup on unwritten pages.
+pub static EMPTY_SAMP_PAGE: [DescriptorSamplerBinding; DESC_PAGE_SIZE] =
+    [DescriptorSamplerBinding::const_default(); DESC_PAGE_SIZE];
+
+/// Single-entry dummy directories pointing to [`EMPTY_BUF_PAGE`] / [`EMPTY_IMG_PAGE`] /
+/// [`EMPTY_SAMP_PAGE`] so Cranelift JIT can execute branchless `select(has_ext, dir, empty_dir)`
+/// without null-pointer dereference traps.
+pub static EMPTY_BUF_DIR: [SyncPtr<DescriptorBufferBinding>; 1] =
+    [SyncPtr(EMPTY_BUF_PAGE.as_ptr())];
+pub static EMPTY_IMG_DIR: [SyncPtr<DescriptorImageBinding>; 1] = [SyncPtr(EMPTY_IMG_PAGE.as_ptr())];
+pub static EMPTY_SAMP_DIR: [SyncPtr<DescriptorSamplerBinding>; 1] =
+    [SyncPtr(EMPTY_SAMP_PAGE.as_ptr())];
+
+#[inline(always)]
+pub fn empty_buf_dir_ptr() -> *const *const DescriptorBufferBinding {
+    EMPTY_BUF_DIR.as_ptr() as *const *const DescriptorBufferBinding
+}
+
+#[inline(always)]
+pub fn empty_img_dir_ptr() -> *const *const DescriptorImageBinding {
+    EMPTY_IMG_DIR.as_ptr() as *const *const DescriptorImageBinding
+}
+
+#[inline(always)]
+pub fn empty_samp_dir_ptr() -> *const *const DescriptorSamplerBinding {
+    EMPTY_SAMP_DIR.as_ptr() as *const *const DescriptorSamplerBinding
+}
+
+/// Out-of-line 2-level paged extended descriptor tables for descriptor sets exceeding
+/// `MAX_BINDINGS_PER_SET` slots (`VK_EXT_descriptor_indexing`, runtime / variable arrays).
+///
+/// When `*_dir` is null, the inline `[...; MAX_BINDINGS_PER_SET]` array on [`DescriptorTable`]
+/// is used directly with zero extra indirection. When non-null, every entry in
+/// `0..ceil(*_len / DESC_PAGE_SIZE)` is guaranteed non-null (unallocated pages point to
+/// `EMPTY_*_PAGE`), enabling 100% branchless, LICM-hoistable JIT lookup.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct DescriptorSetExt {
-    pub buffers_ptr: *const DescriptorBufferBinding,
-    pub images_ptr: *const DescriptorImageBinding,
-    pub samplers_ptr: *const DescriptorSamplerBinding,
+    pub buffers_dir: *const *const DescriptorBufferBinding,
+    /// Optional O(1) dynamic-offset override for Page 0 (`slots 0..256`).
+    /// When non-null, buffer lookups with `page == 0` read from `buffers_page0` instead of
+    /// `buffers_dir[0]`, avoiding cloning multi-megabyte buffer arrays on dynamic-offset binds.
+    pub buffers_page0: *const DescriptorBufferBinding,
+    pub images_dir: *const *const DescriptorImageBinding,
+    pub samplers_dir: *const *const DescriptorSamplerBinding,
     pub buffers_len: u32,
     pub images_len: u32,
     pub samplers_len: u32,
@@ -567,9 +669,10 @@ pub struct DescriptorSetExt {
 impl Default for DescriptorSetExt {
     fn default() -> Self {
         Self {
-            buffers_ptr: core::ptr::null(),
-            images_ptr: core::ptr::null(),
-            samplers_ptr: core::ptr::null(),
+            buffers_dir: core::ptr::null(),
+            buffers_page0: core::ptr::null(),
+            images_dir: core::ptr::null(),
+            samplers_dir: core::ptr::null(),
             buffers_len: 0,
             images_len: 0,
             samplers_len: 0,
@@ -593,8 +696,73 @@ pub struct DescriptorTable {
     pub site_fns: [usize; MAX_SAMPLE_SITES],
     /// Direct wave-batched single-arg function pointers (`WaveSampleFn`) resolved once per draw.
     pub site_wave_fns: [usize; MAX_SAMPLE_SITES],
-    /// Optional out-of-line extended descriptor tables for sets exceeding 16 bindings.
+    /// Optional out-of-line 2-level paged extended descriptor tables for large sets.
     pub set_ext: [DescriptorSetExt; MAX_DESCRIPTOR_SETS],
+}
+
+impl DescriptorTable {
+    /// Resolve buffer binding `(set, binding)` honoring 2-level paged `set_ext` and Page-0
+    /// dynamic-offset overrides.
+    #[inline(always)]
+    pub fn lookup_buffer(&self, set: usize, binding: usize) -> Option<&DescriptorBufferBinding> {
+        if set >= MAX_DESCRIPTOR_SETS {
+            return None;
+        }
+        let ext = &self.set_ext[set];
+        if ext.buffers_dir.is_null() {
+            self.buffers[set].get(binding)
+        } else if binding < ext.buffers_len as usize {
+            let page_idx = binding >> DESC_PAGE_SHIFT;
+            let slot = binding & DESC_PAGE_MASK;
+            let page_ptr = if page_idx == 0 && !ext.buffers_page0.is_null() {
+                ext.buffers_page0
+            } else {
+                // SAFETY: `page_idx < ceil(buffers_len / DESC_PAGE_SIZE)` and every dir entry is valid.
+                unsafe { *ext.buffers_dir.add(page_idx) }
+            };
+            Some(unsafe { &*page_ptr.add(slot) })
+        } else {
+            None
+        }
+    }
+
+    /// Resolve image binding `(set, binding)` honoring 2-level paged `set_ext`.
+    #[inline(always)]
+    pub fn lookup_image(&self, set: usize, binding: usize) -> Option<&DescriptorImageBinding> {
+        if set >= MAX_DESCRIPTOR_SETS {
+            return None;
+        }
+        let ext = &self.set_ext[set];
+        if ext.images_dir.is_null() {
+            self.images[set].get(binding)
+        } else if binding < ext.images_len as usize {
+            let page_idx = binding >> DESC_PAGE_SHIFT;
+            let slot = binding & DESC_PAGE_MASK;
+            let page_ptr = unsafe { *ext.images_dir.add(page_idx) };
+            Some(unsafe { &*page_ptr.add(slot) })
+        } else {
+            None
+        }
+    }
+
+    /// Resolve sampler binding `(set, binding)` honoring 2-level paged `set_ext`.
+    #[inline(always)]
+    pub fn lookup_sampler(&self, set: usize, binding: usize) -> Option<&DescriptorSamplerBinding> {
+        if set >= MAX_DESCRIPTOR_SETS {
+            return None;
+        }
+        let ext = &self.set_ext[set];
+        if ext.samplers_dir.is_null() {
+            self.samplers[set].get(binding)
+        } else if binding < ext.samplers_len as usize {
+            let page_idx = binding >> DESC_PAGE_SHIFT;
+            let slot = binding & DESC_PAGE_MASK;
+            let page_ptr = unsafe { *ext.samplers_dir.add(page_idx) };
+            Some(unsafe { &*page_ptr.add(slot) })
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for DescriptorTable {

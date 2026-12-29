@@ -317,9 +317,11 @@ pub(super) struct VsScratch {
     /// Retained extended descriptor storages referenced by `vs_descriptors`/`gs_descriptors`
     /// so multi-layer state-ring wraps cannot free them mid-draw.
     pub(super) vs_ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-    /// Independent per-set dynamic-offset buffer copies for `vs_descriptors`/`gs_descriptors`
-    /// so multi-layer state-ring wraps cannot overwrite `set_ext[s].buffers_ptr` mid-draw.
-    pub(super) vs_ext_dyn_buffers: [Vec<vrooom_jit::DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+    /// Independent per-set Page-0 dynamic-offset overlays (`4 KiB`) for `vs_descriptors` /
+    /// `gs_descriptors` so multi-layer state-ring wraps cannot overwrite `set_ext[s].buffers_page0`
+    /// mid-draw.
+    pub(super) vs_ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; MAX_DESCRIPTOR_SETS],
     /// Retained inline UBO slabs referenced by `vs_descriptors`/`gs_descriptors`.
     pub(super) vs_inline_ubo_refs:
         [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
@@ -349,7 +351,7 @@ impl VsScratch {
             vs_descriptors: Box::new(DescriptorTable::default()),
             gs_descriptors: Box::new(DescriptorTable::default()),
             vs_ext_desc_refs: Default::default(),
-            vs_ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            vs_ext_dyn_page0: core::array::from_fn(|_| None),
             vs_inline_ubo_refs: Default::default(),
             gs_run_verts: Vec::new(),
             gs_out_verts: Vec::new(),
@@ -361,9 +363,7 @@ impl VsScratch {
     #[inline]
     pub(super) fn clear_desc_refs(&mut self) {
         self.vs_ext_desc_refs = Default::default();
-        for v in &mut self.vs_ext_dyn_buffers {
-            v.clear();
-        }
+        self.vs_ext_dyn_page0 = core::array::from_fn(|_| None);
         self.vs_inline_ubo_refs = Default::default();
     }
 
@@ -376,12 +376,14 @@ impl VsScratch {
         self.vs_ext_desc_refs = dst_state.ext_desc_refs.clone();
         self.vs_inline_ubo_refs = dst_state.inline_ubo_refs.clone();
         for s in 0..MAX_DESCRIPTOR_SETS {
-            self.vs_ext_dyn_buffers[s].clear();
-            if !dst_state.ext_dyn_buffers[s].is_empty() {
-                self.vs_ext_dyn_buffers[s].extend_from_slice(&dst_state.ext_dyn_buffers[s]);
-                self.vs_descriptors.set_ext[s].buffers_ptr = self.vs_ext_dyn_buffers[s].as_ptr();
-                self.vs_descriptors.set_ext[s].buffers_len =
-                    self.vs_ext_dyn_buffers[s].len() as u32;
+            if !dst_state.descriptors.set_ext[s].buffers_page0.is_null() {
+                if let Some(ref src_p0) = dst_state.ext_dyn_page0[s] {
+                    let dst_p0 = self.vs_ext_dyn_page0[s].get_or_insert_with(|| {
+                        Box::new([DescriptorBufferBinding::default(); DESC_PAGE_SIZE])
+                    });
+                    dst_p0.copy_from_slice(&src_p0[..]);
+                    self.vs_descriptors.set_ext[s].buffers_page0 = dst_p0.as_ptr();
+                }
             }
         }
     }
@@ -439,6 +441,12 @@ pub(super) struct CpState {
     pub(super) cached_desc_buf_epoch: u64,
     pub(super) cached_mem_free_epoch: u64,
     pub(super) cached_gfx_set_versions: [u64; MAX_DESCRIPTOR_SETS],
+    /// Dirty tracking & idle-slot reuse for `ComputeDispatchState` across consecutive dispatches.
+    pub(super) comp_state_dirty: bool,
+    pub(super) last_comp_state_slot: Option<usize>,
+    pub(super) cached_comp_desc_epoch: u64,
+    pub(super) cached_comp_buf_epoch: u64,
+    pub(super) cached_comp_set_versions: [u64; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_gfx: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_comp: [DescriptorSetState; MAX_DESCRIPTOR_SETS],
     pub(super) push_desc_layout_gfx: [u64; MAX_DESCRIPTOR_SETS],
@@ -594,6 +602,8 @@ impl CpState {
             self.bound_compute_dyn_offsets =
                 [[0; MAX_DYNAMIC_BUFFERS_PER_SET]; MAX_DESCRIPTOR_SETS];
             self.bound_compute_dyn_mask = 0;
+            self.cached_comp_set_versions = [0; MAX_DESCRIPTOR_SETS];
+            self.comp_state_dirty = true;
         }
         if self.push_desc_mask_gfx != 0 {
             self.push_desc_mask_gfx = 0;
@@ -609,6 +619,7 @@ impl CpState {
             for ds in &mut self.push_desc_comp {
                 *ds = DescriptorSetState::default();
             }
+            self.comp_state_dirty = true;
         }
         // EDS3 dynamic state is command-buffer scoped: a fresh primary CB
         // that never sets it falls back to the static pipeline state.
@@ -680,6 +691,8 @@ impl CpState {
         self.active_fb = None;
         self.gfx_state_dirty = true;
         self.last_gfx_state_slot = None;
+        self.comp_state_dirty = true;
+        self.last_comp_state_slot = None;
         self.vs_scratch.clear_desc_refs();
     }
 }
@@ -862,6 +875,7 @@ impl CpTokenSink<'_> {
                     };
                     self.state.bound_compute_pipeline = pipe;
                     self.state.bound_compute_pipe_handle = h;
+                    self.state.comp_state_dirty = true;
                 }
             } else if p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32 {
                 if self.state.bound_graphics_pipe_handle != h {
@@ -979,8 +993,12 @@ impl CpTokenSink<'_> {
                 }
             }
         }
-        if is_gfx && changed {
-            self.state.gfx_state_dirty = true;
+        if changed {
+            if is_gfx {
+                self.state.gfx_state_dirty = true;
+            } else {
+                self.state.comp_state_dirty = true;
+            }
         }
         if let Some(t0) = prof_t0 {
             crate::stats::PROF
@@ -1017,6 +1035,7 @@ impl CpTokenSink<'_> {
             if end > self.state.push_constants_compute_size {
                 self.state.push_constants_compute_size = end;
             }
+            self.state.comp_state_dirty = true;
         }
     }
 

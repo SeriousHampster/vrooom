@@ -1685,43 +1685,70 @@ impl<'a> WaveLowerer<'a> {
         Ok(())
     }
 
-    /// Resolve `*const DescriptorImageBinding` for a static `(set, binding)` (< 8, < 16),
-    /// honoring `DescriptorTable::set_ext[set].images_ptr` for bindless sets (> 16 bindings).
+    /// Resolve `*const DescriptorImageBinding` for a static `(set, binding)`, honoring
+    /// 2-level paged `DescriptorTable::set_ext[set].images_dir` for extended/bindless sets.
     /// All loads are `readonly + can_move` so Cranelift LICM hoists them out of wave loops.
     pub(super) fn emit_static_img_ptr(&mut self, set: u32, binding: u32) -> (Value, Value) {
         let ro = MemFlagsData::trusted().with_readonly().with_can_move();
         let iset = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
         let ibind = binding as usize;
-        let inline_off = (offset_of!(DescriptorTable, images)
-            + (iset * MAX_BINDINGS_PER_SET + ibind)
-                * core::mem::size_of::<DescriptorImageBinding>()) as i64;
-        let inline_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
+        let page_idx = ibind >> DESC_PAGE_SHIFT;
+        let slot_in_page = ibind & DESC_PAGE_MASK;
         let ext_base =
             offset_of!(DescriptorTable, set_ext) + iset * core::mem::size_of::<DescriptorSetExt>();
-        let ext_ptr = self.fb.ins().load(
+        let ext_dir = self.fb.ins().load(
             self.ptr_ty,
             ro,
             self.desc_table_ptr,
-            (ext_base + offset_of!(DescriptorSetExt, images_ptr)) as i32,
+            (ext_base + offset_of!(DescriptorSetExt, images_dir)) as i32,
         );
-        let is_inline = self.fb.ins().icmp_imm_u(IntCC::Equal, ext_ptr, 0);
+        let is_inline = self.fb.ins().icmp_imm_u(IntCC::Equal, ext_dir, 0);
+        let has_ext = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
         let ext_len = self.fb.ins().load(
             types::I32,
             ro,
             self.desc_table_ptr,
             (ext_base + offset_of!(DescriptorSetExt, images_len)) as i32,
         );
-        let ext_ok = self
+        let ext_in_bounds =
+            self.fb
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThan, ext_len, ibind as i64);
+        let ext_ok = self.fb.ins().band(has_ext, ext_in_bounds);
+        let valid = if ibind < MAX_BINDINGS_PER_SET {
+            self.fb.ins().bor(is_inline, ext_ok)
+        } else {
+            ext_ok
+        };
+        let empty_dir = self
             .fb
             .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThan, ext_len, ibind as i64);
-        let valid = self.fb.ins().bor(is_inline, ext_ok);
-        let ext_elem = self.fb.ins().iadd_imm_u(
-            ext_ptr,
-            (ibind * core::mem::size_of::<DescriptorImageBinding>()) as i64,
+            .iconst(self.ptr_ty, empty_img_dir_ptr() as usize as i64);
+        let safe_dir = self.fb.ins().select(ext_ok, ext_dir, empty_dir);
+        let page_off_const = self.fb.ins().iconst(
+            self.ptr_ty,
+            (page_idx * core::mem::size_of::<*const DescriptorImageBinding>()) as i64,
         );
-        let safe_ext = self.fb.ins().select(ext_ok, ext_elem, inline_ptr);
-        let img_ptr = self.fb.ins().select(is_inline, inline_ptr, safe_ext);
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let safe_page_off = self.fb.ins().select(ext_ok, page_off_const, zero_ptr);
+        let dir_entry = self.fb.ins().iadd(safe_dir, safe_page_off);
+        let page_ptr = self.fb.ins().load(self.ptr_ty, ro, dir_entry, 0);
+        let ext_elem = self.fb.ins().iadd_imm_u(
+            page_ptr,
+            (slot_in_page * core::mem::size_of::<DescriptorImageBinding>()) as i64,
+        );
+        let fallback_ptr = if ibind < MAX_BINDINGS_PER_SET {
+            let inline_off = (offset_of!(DescriptorTable, images)
+                + (iset * MAX_BINDINGS_PER_SET + ibind)
+                    * core::mem::size_of::<DescriptorImageBinding>())
+                as i64;
+            self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off)
+        } else {
+            self.fb
+                .ins()
+                .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64)
+        };
+        let img_ptr = self.fb.ins().select(ext_ok, ext_elem, fallback_ptr);
         // An allocated table slot can hold a null descriptor. Its size, levels
         // and sample count are all zero, regardless of the ABI defaults.
         let data = self.fb.ins().load(
@@ -1734,42 +1761,69 @@ impl<'a> WaveLowerer<'a> {
         (img_ptr, self.fb.ins().band(valid, bound))
     }
 
-    /// Resolve `*const DescriptorSamplerBinding` for a static `(set, binding)` (< 8, < 16),
-    /// honoring `DescriptorTable::set_ext[set].samplers_ptr` for bindless sets (> 16 bindings).
+    /// Resolve `*const DescriptorSamplerBinding` for a static `(set, binding)`, honoring
+    /// 2-level paged `DescriptorTable::set_ext[set].samplers_dir` for extended/bindless sets.
     pub(super) fn emit_static_samp_ptr(&mut self, set: u32, binding: u32) -> (Value, Value) {
         let ro = MemFlagsData::trusted().with_readonly().with_can_move();
         let sset = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
         let sbind = binding as usize;
-        let inline_off = (offset_of!(DescriptorTable, samplers)
-            + (sset * MAX_BINDINGS_PER_SET + sbind)
-                * core::mem::size_of::<DescriptorSamplerBinding>()) as i64;
-        let inline_ptr = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
+        let page_idx = sbind >> DESC_PAGE_SHIFT;
+        let slot_in_page = sbind & DESC_PAGE_MASK;
         let ext_base =
             offset_of!(DescriptorTable, set_ext) + sset * core::mem::size_of::<DescriptorSetExt>();
-        let ext_ptr = self.fb.ins().load(
+        let ext_dir = self.fb.ins().load(
             self.ptr_ty,
             ro,
             self.desc_table_ptr,
-            (ext_base + offset_of!(DescriptorSetExt, samplers_ptr)) as i32,
+            (ext_base + offset_of!(DescriptorSetExt, samplers_dir)) as i32,
         );
-        let is_inline = self.fb.ins().icmp_imm_u(IntCC::Equal, ext_ptr, 0);
+        let is_inline = self.fb.ins().icmp_imm_u(IntCC::Equal, ext_dir, 0);
+        let has_ext = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
         let ext_len = self.fb.ins().load(
             types::I32,
             ro,
             self.desc_table_ptr,
             (ext_base + offset_of!(DescriptorSetExt, samplers_len)) as i32,
         );
-        let ext_ok = self
+        let ext_in_bounds =
+            self.fb
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedGreaterThan, ext_len, sbind as i64);
+        let ext_ok = self.fb.ins().band(has_ext, ext_in_bounds);
+        let valid = if sbind < MAX_BINDINGS_PER_SET {
+            self.fb.ins().bor(is_inline, ext_ok)
+        } else {
+            ext_ok
+        };
+        let empty_dir = self
             .fb
             .ins()
-            .icmp_imm_u(IntCC::UnsignedGreaterThan, ext_len, sbind as i64);
-        let valid = self.fb.ins().bor(is_inline, ext_ok);
-        let ext_elem = self.fb.ins().iadd_imm_u(
-            ext_ptr,
-            (sbind * core::mem::size_of::<DescriptorSamplerBinding>()) as i64,
+            .iconst(self.ptr_ty, empty_samp_dir_ptr() as usize as i64);
+        let safe_dir = self.fb.ins().select(ext_ok, ext_dir, empty_dir);
+        let page_off_const = self.fb.ins().iconst(
+            self.ptr_ty,
+            (page_idx * core::mem::size_of::<*const DescriptorSamplerBinding>()) as i64,
         );
-        let safe_ext = self.fb.ins().select(ext_ok, ext_elem, inline_ptr);
-        let samp_ptr = self.fb.ins().select(is_inline, inline_ptr, safe_ext);
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let safe_page_off = self.fb.ins().select(ext_ok, page_off_const, zero_ptr);
+        let dir_entry = self.fb.ins().iadd(safe_dir, safe_page_off);
+        let page_ptr = self.fb.ins().load(self.ptr_ty, ro, dir_entry, 0);
+        let ext_elem = self.fb.ins().iadd_imm_u(
+            page_ptr,
+            (slot_in_page * core::mem::size_of::<DescriptorSamplerBinding>()) as i64,
+        );
+        let fallback_ptr = if sbind < MAX_BINDINGS_PER_SET {
+            let inline_off = (offset_of!(DescriptorTable, samplers)
+                + (sset * MAX_BINDINGS_PER_SET + sbind)
+                    * core::mem::size_of::<DescriptorSamplerBinding>())
+                as i64;
+            self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off)
+        } else {
+            self.fb
+                .ins()
+                .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64)
+        };
+        let samp_ptr = self.fb.ins().select(ext_ok, ext_elem, fallback_ptr);
         (samp_ptr, valid)
     }
 

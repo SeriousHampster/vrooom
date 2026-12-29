@@ -1307,17 +1307,298 @@ pub struct GraphicsPipelineState {
 
 /// Heap-backed extended descriptor arrays for descriptor sets with `> MAX_BINDINGS_PER_SET`
 /// slots (`VK_EXT_descriptor_indexing`, variable/runtime descriptor arrays, update-after-bind).
-/// Held via `Arc` on `DescriptorSetState` (CoW via `Arc::make_mut` on update) and snapshotted
-/// into `GraphicsDrawState`/`ComputeDispatchState` so `UPDATE_UNUSED_WHILE_PENDING` is 100%
-/// data-race-free.
-#[derive(Clone, Default)]
+/// One 256-slot page inside a 2-level paged extended descriptor table.
+#[derive(Clone)]
+pub struct DescPage<T: Copy> {
+    pub slots: [T; DESC_PAGE_SIZE],
+    /// Conservative half-open virtual-address envelope `[va_min, va_max)` covering every
+    /// non-null pointer written on this page (`va_min == u64::MAX && va_max == 0` when empty),
+    /// enabling O(1) page skipping in hardened `scrub_freed_memory_range` and compute dirty
+    /// attachment invalidation.
+    pub va_min: u64,
+    pub va_max: u64,
+    /// True if any image slot on this page has a writable texel codec (fast skip for compute
+    /// storage-image dirty invalidation on read-only sampled texture heaps).
+    pub has_writable: bool,
+}
+
+impl<T: Copy> DescPage<T> {
+    #[inline]
+    pub fn new(fill: T) -> Self {
+        Self {
+            slots: [fill; DESC_PAGE_SIZE],
+            va_min: u64::MAX,
+            va_max: 0,
+            has_writable: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn note_va(&mut self, lo: u64, hi: u64) {
+        if lo < hi {
+            if lo < self.va_min {
+                self.va_min = lo;
+            }
+            if hi > self.va_max {
+                self.va_max = hi;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn overlaps_va(&self, lo: u64, hi: u64) -> bool {
+        self.va_min < hi && self.va_max > lo
+    }
+}
+
+/// Sparse 2-level paged copy-on-write descriptor array (`256` slots/page).
+///
+/// Unwritten pages stay `None` and point to the static `EMPTY_*_PAGE` in `dir_ptrs`,
+/// so a 500,000-slot bindless set with 100 live textures uses ~32 KiB instead of 180 MB,
+/// and CoW updates while a draw is in flight clone ONLY the modified 4–32 KiB page.
+pub struct PagedDescTable<T: Copy> {
+    pub pages: Vec<Option<Arc<DescPage<T>>>>,
+    /// Flat page-pointer directory mirrored 1:1 with `pages` (`None` -> `empty_page`).
+    /// Passed directly to `DescriptorSetExt::{buffers,images,samplers}_dir`.
+    pub dir_ptrs: Vec<*const T>,
+    /// Logical high-water slot count (`<= pages.len() * DESC_PAGE_SIZE`).
+    pub len: u32,
+    empty_page: *const T,
+    default_val: T,
+}
+
+unsafe impl<T: Copy + Send> Send for PagedDescTable<T> {}
+unsafe impl<T: Copy + Sync> Sync for PagedDescTable<T> {}
+
+impl<T: Copy> Clone for PagedDescTable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            pages: self.pages.clone(),
+            dir_ptrs: self.dir_ptrs.clone(),
+            len: self.len,
+            empty_page: self.empty_page,
+            default_val: self.default_val,
+        }
+    }
+}
+
+impl<T: Copy> PagedDescTable<T> {
+    #[inline]
+    pub fn new(empty_page: *const T, default_val: T) -> Self {
+        Self {
+            pages: Vec::new(),
+            dir_ptrs: Vec::new(),
+            len: 0,
+            empty_page,
+            default_val,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    pub fn dir_ptr(&self) -> *const *const T {
+        if self.len == 0 {
+            core::ptr::null()
+        } else {
+            self.dir_ptrs.as_ptr()
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, slot: usize) -> Option<&T> {
+        if slot >= self.len as usize {
+            return None;
+        }
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        self.pages
+            .get(p)
+            .and_then(|opt| opt.as_ref())
+            .map(|page| &page.slots[o])
+    }
+
+    #[inline(always)]
+    pub fn page0_slice(&self) -> &[T; DESC_PAGE_SIZE] {
+        if let Some(Some(ref p0)) = self.pages.first() {
+            &p0.slots
+        } else {
+            // SAFETY: `self.empty_page` points to a `'static [T; DESC_PAGE_SIZE]`.
+            unsafe { &*(self.empty_page as *const [T; DESC_PAGE_SIZE]) }
+        }
+    }
+
+    /// Ensure `pages`, `dir_ptrs`, and `len` cover `max_slot_inclusive`.
+    #[inline]
+    pub fn ensure_capacity_for(&mut self, max_slot_inclusive: usize) -> bool {
+        let need_pages = (max_slot_inclusive >> DESC_PAGE_SHIFT) + 1;
+        if need_pages > self.pages.len() {
+            let add = need_pages - self.pages.len();
+            if self.pages.try_reserve(add).is_err() || self.dir_ptrs.try_reserve(add).is_err() {
+                return false;
+            }
+            self.pages.resize(need_pages, None);
+            self.dir_ptrs.resize(need_pages, self.empty_page);
+        }
+        let new_len = (max_slot_inclusive + 1).min(u32::MAX as usize) as u32;
+        if new_len > self.len {
+            self.len = new_len;
+        }
+        true
+    }
+
+    /// Allocate/CoW-clone page `page_idx` and refresh `dir_ptrs[page_idx]`.
+    #[inline]
+    pub fn page_mut(&mut self, page_idx: usize) -> Option<&mut DescPage<T>> {
+        if page_idx >= self.pages.len() {
+            let need_pages = page_idx + 1;
+            let add = need_pages - self.pages.len();
+            if self.pages.try_reserve(add).is_err() || self.dir_ptrs.try_reserve(add).is_err() {
+                return None;
+            }
+            self.pages.resize(need_pages, None);
+            self.dir_ptrs.resize(need_pages, self.empty_page);
+        }
+        let fill = self.default_val;
+        let page_arc = self.pages[page_idx].get_or_insert_with(|| Arc::new(DescPage::new(fill)));
+        let page_mut = Arc::make_mut(page_arc);
+        self.dir_ptrs[page_idx] = page_mut.slots.as_ptr();
+        Some(page_mut)
+    }
+
+    /// CoW-clone page `page_idx` ONLY if it is already allocated, refreshing `dir_ptrs[page_idx]`.
+    #[inline]
+    pub fn page_mut_if_allocated(&mut self, page_idx: usize) -> Option<&mut DescPage<T>> {
+        let page_arc = self.pages.get_mut(page_idx)?.as_mut()?;
+        let page_mut = Arc::make_mut(page_arc);
+        self.dir_ptrs[page_idx] = page_mut.slots.as_ptr();
+        Some(page_mut)
+    }
+}
+
+/// Record non-null buffer virtual-address bounds into `page`.
+#[inline(always)]
+pub fn note_buffer_va(page: &mut DescPage<DescriptorBufferBinding>, b: &DescriptorBufferBinding) {
+    if !b.ptr.is_null() {
+        let lo = b.ptr as u64;
+        page.note_va(lo, lo.saturating_add(b.size.max(1)));
+    }
+}
+
+/// Record non-null image primary & extra-plane virtual-address bounds + writability into `page`.
+#[inline(always)]
+pub fn note_image_va(page: &mut DescPage<DescriptorImageBinding>, im: &DescriptorImageBinding) {
+    if !im.ptr.is_null() {
+        let lo = im.ptr as u64;
+        page.note_va(lo, lo.saturating_add(im.size.max(1)));
+        if !page.has_writable && has_write_texel(im) {
+            page.has_writable = true;
+        }
+    }
+    if im.layout_kind == IMG_LAYOUT_YCBCR_MULTIPLANE {
+        for p in 0..2 {
+            let pp = im.plane_ptr(p);
+            if !pp.is_null() {
+                let lo = pp as u64;
+                page.note_va(lo, lo.saturating_add(im.plane_size(p).max(1)));
+            }
+        }
+    }
+}
+
+/// Out-of-line 2-level paged copy-on-write storage for extended descriptor sets.
+/// Held via `Arc` on `DescriptorSetState` and snapshotted into `GraphicsDrawState` /
+/// `ComputeDispatchState` so `UPDATE_UNUSED_WHILE_PENDING` is 100% data-race-free.
+#[derive(Clone)]
 pub struct DescriptorSetExtStorage {
-    pub buffers: Vec<vrooom_jit::DescriptorBufferBinding>,
-    pub buffer_avail_sizes: Vec<u64>,
-    pub buffer_whole_size: Vec<bool>,
-    pub images: Vec<vrooom_jit::DescriptorImageBinding>,
-    pub samplers: Vec<vrooom_jit::DescriptorSamplerBinding>,
-    pub has_immutable_sampler: Vec<bool>,
+    pub buffers: PagedDescTable<DescriptorBufferBinding>,
+    pub images: PagedDescTable<DescriptorImageBinding>,
+    pub samplers: PagedDescTable<DescriptorSamplerBinding>,
+    /// `(avail_size, whole_size)` metadata for Page-0 buffer slots (`0..DESC_PAGE_SIZE`),
+    /// where all `*_DYNAMIC` buffers live via Pass 1b layout placement. Lazily allocated.
+    pub page0_dyn_meta: Option<Box<[(u64, bool); DESC_PAGE_SIZE]>>,
+    /// Sparse per-page 256-bit immutable-sampler bitmaps (`None` when the set has zero
+    /// immutable samplers).
+    pub immutable_sampler_pages: Option<Arc<Vec<Option<[u64; 4]>>>>,
+}
+
+impl Default for DescriptorSetExtStorage {
+    fn default() -> Self {
+        Self {
+            buffers: PagedDescTable::new(
+                EMPTY_BUF_PAGE.as_ptr(),
+                DescriptorBufferBinding::default(),
+            ),
+            images: PagedDescTable::new(EMPTY_IMG_PAGE.as_ptr(), DescriptorImageBinding::default()),
+            samplers: PagedDescTable::new(
+                EMPTY_SAMP_PAGE.as_ptr(),
+                DescriptorSamplerBinding::default(),
+            ),
+            page0_dyn_meta: None,
+            immutable_sampler_pages: None,
+        }
+    }
+}
+
+impl DescriptorSetExtStorage {
+    #[inline(always)]
+    pub fn has_immutable_sampler(&self, slot: usize) -> bool {
+        let Some(ref pages) = self.immutable_sampler_pages else {
+            return false;
+        };
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        pages
+            .get(p)
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|bits| (bits[o >> 6] & (1u64 << (o & 63))) != 0)
+    }
+
+    #[inline]
+    pub fn set_immutable_sampler(&mut self, slot: usize) -> bool {
+        let p = slot >> DESC_PAGE_SHIFT;
+        let o = slot & DESC_PAGE_MASK;
+        let pages_arc = self
+            .immutable_sampler_pages
+            .get_or_insert_with(|| Arc::new(Vec::new()));
+        let pages = Arc::make_mut(pages_arc);
+        if p >= pages.len() {
+            let add = (p + 1) - pages.len();
+            if pages.try_reserve(add).is_err() {
+                return false;
+            }
+            pages.resize(p + 1, None);
+        }
+        let bits = pages[p].get_or_insert([0u64; 4]);
+        bits[o >> 6] |= 1u64 << (o & 63);
+        true
+    }
+
+    #[inline(always)]
+    pub fn page0_dyn_meta(&self, slot: usize) -> (u64, bool) {
+        if slot < DESC_PAGE_SIZE {
+            if let Some(ref meta) = self.page0_dyn_meta {
+                return meta[slot];
+            }
+        }
+        (0, false)
+    }
+
+    #[inline]
+    pub fn set_page0_dyn_meta(&mut self, slot: usize, avail: u64, whole: bool) {
+        if slot < DESC_PAGE_SIZE {
+            if avail == 0 && !whole && self.page0_dyn_meta.is_none() {
+                return;
+            }
+            let meta = self
+                .page0_dyn_meta
+                .get_or_insert_with(|| Box::new([(0u64, false); DESC_PAGE_SIZE]));
+            meta[slot] = (avail, whole);
+        }
+    }
 }
 
 pub struct GraphicsDrawState {
@@ -1391,8 +1672,10 @@ pub struct GraphicsDrawState {
     pub populated_img_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
-    pub ext_dyn_buffers:
-        [Vec<vrooom_jit::DescriptorBufferBinding>; vrooom_jit::MAX_DESCRIPTOR_SETS],
+    /// O(1) Page-0 dynamic-offset overlay (`256 × 16 B = 4 KiB`) per extended set with active
+    /// dynamic buffer offsets (all `*_DYNAMIC` buffers live on Page 0).
+    pub ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; crate::device::MAX_INLINE_UBO_SLAB_BYTES]>>;
         vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
@@ -1401,15 +1684,14 @@ unsafe impl Send for GraphicsDrawState {}
 unsafe impl Sync for GraphicsDrawState {}
 
 impl GraphicsDrawState {
-    /// Release retained descriptor `Arc`s and dynamic-offset scratch buffers at a quiescent
+    /// Release retained descriptor `Arc`s and dynamic-offset Page-0 overlays at a quiescent
     /// CP point so idle-GPU `vkUpdateDescriptorSets` sees `Arc::strong_count == 1`.
     #[inline]
     pub fn clear_desc_refs(&mut self) {
         self.ext_desc_refs = core::array::from_fn(|_| None);
+        self.ext_dyn_page0 = core::array::from_fn(|_| None);
         self.inline_ubo_refs = core::array::from_fn(|_| None);
         for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
-            self.ext_dyn_buffers[s].clear();
-            self.ext_dyn_buffers[s].shrink_to(256);
             self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
         }
     }
@@ -1473,7 +1755,7 @@ impl Default for GraphicsDrawState {
             populated_img_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; vrooom_jit::MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
-            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
         }
     }

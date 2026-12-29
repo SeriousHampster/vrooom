@@ -27,8 +27,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::abi::{
     DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, IMG_CHROMA_UNCACHED_RO,
     IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS, VIEW_TYPE_BUFFER,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_DESCRIPTOR_SETS, MAX_MIP_LEVELS,
+    VIEW_TYPE_BUFFER,
 };
 
 use super::formats::*;
@@ -360,40 +360,16 @@ pub(super) fn lookup_img_samp(
     let sset = (samp_sb >> 24) as usize;
     let sbind = (samp_sb & 0x00FF_FFFF) as usize;
 
-    let img_ext = &dt.set_ext[iset];
-    let img: &'static DescriptorImageBinding = if img_ext.images_ptr.is_null() {
-        if ibind < MAX_BINDINGS_PER_SET {
-            &dt.images[iset][ibind]
-        } else {
-            return None;
-        }
-    } else if ibind < img_ext.images_len as usize {
-        unsafe { &*img_ext.images_ptr.add(ibind) }
-    } else {
-        return None;
-    };
+    let img: &'static DescriptorImageBinding = dt.lookup_image(iset, ibind)?;
 
     // A null view has no format or dimensions. Skip component substitution,
     // address modes and depth comparison, even with a valid sampler.
     if img.ptr.is_null() {
         return None;
     }
-    let samp: &'static DescriptorSamplerBinding = if sset >= MAX_DESCRIPTOR_SETS {
-        &DEFAULT_SAMPLER_BINDING
-    } else {
-        let samp_ext = &dt.set_ext[sset];
-        if samp_ext.samplers_ptr.is_null() {
-            if sbind < MAX_BINDINGS_PER_SET {
-                &dt.samplers[sset][sbind]
-            } else {
-                &DEFAULT_SAMPLER_BINDING
-            }
-        } else if sbind < samp_ext.samplers_len as usize {
-            unsafe { &*samp_ext.samplers_ptr.add(sbind) }
-        } else {
-            &DEFAULT_SAMPLER_BINDING
-        }
-    };
+    let samp: &'static DescriptorSamplerBinding = dt
+        .lookup_sampler(sset, sbind)
+        .unwrap_or(&DEFAULT_SAMPLER_BINDING);
 
     Some((img, samp))
 }

@@ -92,9 +92,9 @@ use vrooom_jit::{
     CompiledComputeShader, CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader,
     ComputeWaveContext, DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding,
     DescriptorSetExt, DescriptorTable, GeometryWaveContext, GsInVertex, GsOutVertex, JitArenaPool,
-    SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource,
-    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET,
-    MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
+    SamplerHelperCache, SubgroupScratch, VertexWaveContext, XfbLayout, XfbSource, DESC_PAGE_MASK,
+    DESC_PAGE_SHIFT, DESC_PAGE_SIZE, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    MAX_DYNAMIC_BUFFERS_PER_SET, MAX_PUSH_CONSTANT_BYTES, SG_PHASE_BIT,
 };
 use vrooom_rast::{
     clip_and_expand_line_vulkan_with_interp, clip_outcode_opts, clip_polygon_outline_vulkan,
@@ -125,25 +125,25 @@ use crate::depth_stencil::{
 use crate::graphics::{
     blit_image, clear_color_attachment, clear_color_image, clear_depth_stencil_image,
     copy_buffer_to_image, copy_image, copy_image_to_buffer, gather_vertex_inputs_soa_descs,
-    gather_vertex_inputs_soa_descs_multi_inst, plan_subpass_color_cache, ActiveAttachment,
-    AlignedF32, AlignedI32, AlignedU32, BufferViewState, ColorCachePlan, DescriptorSetExtStorage,
-    FramebufferState, GeomBatchParams, GraphicsArena, GraphicsPipelineLibraryPart,
-    GraphicsPipelineState, ImageState, ImageViewState, MsaaPackedTable, RenderPassState,
-    ResolvedVertexBuffer, ScreenCacheFlushOpts, TrackedCleanColor, TransferTask, VertexAttrDesc,
-    VertexBindingDesc, DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT,
-    DYN_BLEND_CONSTANTS, DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT,
-    DYN_COLOR_WRITE_ENABLE_EXT, DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS,
-    DYN_DEPTH_BIAS_ENABLE, DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE,
-    DYN_DEPTH_CLAMP_ENABLE_EXT, DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE,
-    DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE, DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT,
-    DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT, DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT,
-    DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY, DYN_RASTERIZER_DISCARD_ENABLE,
-    DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR, DYN_SCISSOR_WITH_COUNT,
-    DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE, DYN_STENCIL_TEST_ENABLE,
-    DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE, DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT,
-    DYN_VIEWPORT_WITH_COUNT, GEOM_MACRO_CHUNK_TRIS, GRAPHICS_STATE_RING_CAP, MAX_COLOR_ATTACHMENTS,
-    MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS, MAX_IMAGES, MAX_RENDER_PASSES, MAX_SUBPASSES, MAX_VIEWPORTS,
-    NUM_BIN_BUCKETS, TRI_POOL_CAP,
+    gather_vertex_inputs_soa_descs_multi_inst, note_buffer_va, note_image_va,
+    plan_subpass_color_cache, ActiveAttachment, AlignedF32, AlignedI32, AlignedU32,
+    BufferViewState, ColorCachePlan, DescriptorSetExtStorage, FramebufferState, GeomBatchParams,
+    GraphicsArena, GraphicsPipelineLibraryPart, GraphicsPipelineState, ImageState, ImageViewState,
+    MsaaPackedTable, RenderPassState, ResolvedVertexBuffer, ScreenCacheFlushOpts,
+    TrackedCleanColor, TransferTask, VertexAttrDesc, VertexBindingDesc,
+    DYN_ALPHA_TO_COVERAGE_ENABLE_EXT, DYN_ALPHA_TO_ONE_ENABLE_EXT, DYN_BLEND_CONSTANTS,
+    DYN_COLOR_BLEND_ENABLE_EXT, DYN_COLOR_BLEND_EQUATION_EXT, DYN_COLOR_WRITE_ENABLE_EXT,
+    DYN_COLOR_WRITE_MASK_EXT, DYN_CULL_MODE, DYN_DEPTH_BIAS, DYN_DEPTH_BIAS_ENABLE,
+    DYN_DEPTH_BOUNDS, DYN_DEPTH_BOUNDS_TEST_ENABLE, DYN_DEPTH_CLAMP_ENABLE_EXT,
+    DYN_DEPTH_COMPARE_OP, DYN_DEPTH_TEST_ENABLE, DYN_DEPTH_WRITE_ENABLE, DYN_FRONT_FACE,
+    DYN_LINE_STIPPLE, DYN_LINE_STIPPLE_ENABLE_EXT, DYN_LINE_WIDTH, DYN_LOGIC_OP_ENABLE_EXT,
+    DYN_LOGIC_OP_EXT, DYN_POLYGON_MODE_EXT, DYN_PRIMITIVE_RESTART_ENABLE, DYN_PRIMITIVE_TOPOLOGY,
+    DYN_RASTERIZER_DISCARD_ENABLE, DYN_SAMPLE_LOCATIONS_EXT, DYN_SAMPLE_MASK_EXT, DYN_SCISSOR,
+    DYN_SCISSOR_WITH_COUNT, DYN_STENCIL_COMPARE_MASK, DYN_STENCIL_OP, DYN_STENCIL_REFERENCE,
+    DYN_STENCIL_TEST_ENABLE, DYN_STENCIL_WRITE_MASK, DYN_VERTEX_INPUT_BINDING_STRIDE,
+    DYN_VERTEX_INPUT_EXT, DYN_VIEWPORT, DYN_VIEWPORT_WITH_COUNT, GEOM_MACRO_CHUNK_TRIS,
+    GRAPHICS_STATE_RING_CAP, MAX_COLOR_ATTACHMENTS, MAX_FRAMEBUFFERS, MAX_GEOM_SHARDS,
+    MAX_RENDER_PASSES, MAX_SUBPASSES, MAX_VIEWPORTS, NUM_BIN_BUCKETS, TRI_POOL_CAP,
 };
 use crate::rop::{
     combine_resolve_min_max, is_cached_color_32_format, read_color_pixel_fast,
@@ -279,6 +279,11 @@ impl CpState {
             cached_desc_buf_epoch: 0,
             cached_mem_free_epoch: 0,
             cached_gfx_set_versions: [0; MAX_DESCRIPTOR_SETS],
+            comp_state_dirty: true,
+            last_comp_state_slot: None,
+            cached_comp_desc_epoch: 0,
+            cached_comp_buf_epoch: 0,
+            cached_comp_set_versions: [0; MAX_DESCRIPTOR_SETS],
             push_desc_gfx: core::array::from_fn(|_| DescriptorSetState::default()),
             push_desc_comp: core::array::from_fn(|_| DescriptorSetState::default()),
             push_desc_layout_gfx: [0; MAX_DESCRIPTOR_SETS],
@@ -635,6 +640,8 @@ impl CpRunCtx {
         cp_state.next_gfx_state_slot = 0;
         cp_state.gfx_state_dirty = true;
         cp_state.last_gfx_state_slot = None;
+        cp_state.comp_state_dirty = true;
+        cp_state.last_comp_state_slot = None;
         cp_state.vs_scratch.clear_desc_refs();
         // Release retained `Arc<DescriptorSetExtStorage>` / `Arc<[u8; ...]` snapshots
         // from arena state slots now that all GPU work in this submit has drained, so

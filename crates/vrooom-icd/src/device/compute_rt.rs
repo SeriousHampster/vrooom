@@ -68,7 +68,8 @@ pub struct ComputeDispatchState {
     pub populated_img_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub populated_samp_masks: [u16; MAX_DESCRIPTOR_SETS],
     pub ext_desc_refs: [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-    pub ext_dyn_buffers: [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+    pub ext_dyn_page0:
+        [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     pub push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub push_constants_size: u32,
@@ -88,10 +89,9 @@ impl ComputeDispatchState {
     #[inline]
     pub fn clear_desc_refs(&mut self) {
         self.ext_desc_refs = core::array::from_fn(|_| None);
+        self.ext_dyn_page0 = core::array::from_fn(|_| None);
         self.inline_ubo_refs = core::array::from_fn(|_| None);
         for s in 0..MAX_DESCRIPTOR_SETS {
-            self.ext_dyn_buffers[s].clear();
-            self.ext_dyn_buffers[s].shrink_to(256);
             self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
         }
     }
@@ -106,7 +106,7 @@ impl Default for ComputeDispatchState {
             populated_img_masks: [0; MAX_DESCRIPTOR_SETS],
             populated_samp_masks: [0; MAX_DESCRIPTOR_SETS],
             ext_desc_refs: core::array::from_fn(|_| None),
-            ext_dyn_buffers: core::array::from_fn(|_| Vec::new()),
+            ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
@@ -621,7 +621,7 @@ pub struct DevicePools {
     pub memories: Mutex<SlotPool<DeviceMemoryState, MAX_MEMORIES>>,
     pub buffers: ConcurrentSlab<BufferState, 8, 512>,
     pub buffer_views: ConcurrentSlab<BufferViewState, 8, 512>,
-    pub images: Mutex<SlotPool<ImageState, MAX_IMAGES>>,
+    pub images: ConcurrentSlab<ImageState, 8, 512>,
     pub image_views: ConcurrentSlab<ImageViewState, 8, 512>,
     pub render_passes: Mutex<SlotPool<Arc<RenderPassState>, MAX_RENDER_PASSES>>,
     pub framebuffers: Mutex<SlotPool<Arc<FramebufferState>, MAX_FRAMEBUFFERS>>,
@@ -1205,7 +1205,7 @@ impl DevicePools {
             memories: Mutex::new(SlotPool::new_boxed()),
             buffers: ConcurrentSlab::new_boxed(),
             buffer_views: ConcurrentSlab::new_boxed(),
-            images: Mutex::new(SlotPool::new_boxed()),
+            images: ConcurrentSlab::new_boxed(),
             image_views: ConcurrentSlab::new_boxed(),
             render_passes: Mutex::new(SlotPool::new_boxed()),
             framebuffers: Mutex::new(SlotPool::new_boxed()),

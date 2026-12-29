@@ -35,6 +35,8 @@ impl CpTokenSink<'_> {
         let is_gfx = hdr.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
         if is_gfx {
             self.state.gfx_state_dirty = true;
+        } else {
+            self.state.comp_state_dirty = true;
         }
 
         // SAFETY: `layout_ptr` points to a `DescriptorSetLayoutState` pinned by
@@ -71,8 +73,13 @@ impl CpTokenSink<'_> {
                 ds.sparse_bindings = dsl.sparse_bindings;
                 ds.sparse_count = dsl.sparse_count;
                 ds.ext_bindings = dsl.ext_bindings.clone();
-                ds.total_slots = dsl.total_slots;
-                if (dsl.total_slots as usize) > MAX_BINDINGS_PER_SET {
+                ds.total_buf_slots = dsl.total_buf_slots;
+                ds.total_img_slots = dsl.total_img_slots;
+                ds.total_samp_slots = dsl.total_samp_slots;
+                if (dsl.total_buf_slots as usize) > MAX_BINDINGS_PER_SET
+                    || (dsl.total_img_slots as usize) > MAX_BINDINGS_PER_SET
+                    || (dsl.total_samp_slots as usize) > MAX_BINDINGS_PER_SET
+                {
                     ds.ext = Some(Arc::new(DescriptorSetExtStorage::default()));
                 }
                 ds.inline_offsets = dsl.inline_offsets;
@@ -105,7 +112,9 @@ impl CpTokenSink<'_> {
         let acc_pl_sz = core::mem::size_of::<PushAccelPayload>();
         let img_sz = core::mem::size_of::<DescriptorImageBinding>();
         let samp_sz = core::mem::size_of::<DescriptorSamplerBinding>();
-        let cap = ds.slot_capacity();
+        let buf_cap = ds.slot_capacity_for_kind(DESC_KIND_BUF);
+        let img_cap = ds.slot_capacity_for_kind(DESC_KIND_IMG);
+        let samp_cap = ds.slot_capacity_for_kind(DESC_KIND_SAMP);
         let mut cursor = hdr_sz;
 
         for _ in 0..hdr.entry_count {
@@ -137,7 +146,7 @@ impl CpTokenSink<'_> {
             match rec.kind {
                 PUSH_WRITE_BUFFER => {
                     let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
-                    if binding_idx >= cap || data.len() < buf_pl_sz {
+                    if binding_idx >= buf_cap || data.len() < buf_pl_sz {
                         continue;
                     }
                     let bp = unsafe {
@@ -172,7 +181,7 @@ impl CpTokenSink<'_> {
                 }
                 PUSH_WRITE_IMAGE => {
                     let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
-                    if binding_idx >= cap {
+                    if binding_idx >= img_cap {
                         continue;
                     }
                     if (rec.flags & PUSH_FLAG_HAS_IMAGE) != 0 && data.len() >= img_sz {
@@ -216,7 +225,7 @@ impl CpTokenSink<'_> {
                 }
                 PUSH_WRITE_SAMPLER => {
                     let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
-                    if binding_idx >= cap {
+                    if binding_idx >= samp_cap {
                         continue;
                     }
                     if (rec.flags & PUSH_FLAG_HAS_SAMPLER) != 0 && data.len() >= samp_sz {
@@ -232,7 +241,7 @@ impl CpTokenSink<'_> {
                 }
                 PUSH_WRITE_COMBINED_IMAGE_SAMPLER => {
                     let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
-                    if binding_idx >= cap {
+                    if binding_idx >= img_cap.min(samp_cap) {
                         continue;
                     }
                     let mut off = 0usize;
@@ -297,7 +306,7 @@ impl CpTokenSink<'_> {
                 }
                 PUSH_WRITE_ACCEL_STRUCT => {
                     let binding_idx = ds.map_binding(rec.dst_binding, rec.dst_array_elem);
-                    if binding_idx >= cap || data.len() < acc_pl_sz {
+                    if binding_idx >= buf_cap || data.len() < acc_pl_sz {
                         continue;
                     }
                     let ap = unsafe {
@@ -337,7 +346,7 @@ impl CpTokenSink<'_> {
     /// buffer offsets (zero stack copies of the ~41 KiB `DescriptorTable`, and skips zeroing sets
     /// that were already empty via `populated_mask`!).
     ///
-    /// Returns `true` if any set retains an `ext_desc_refs`, `ext_dyn_buffers`, or `inline_ubo_refs`
+    /// Returns `true` if any set retains an `ext_desc_refs`, `ext_dyn_page0`, or `inline_ubo_refs`
     /// snapshot that must be released on submit quiescence.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn populate_descriptor_table(
@@ -351,7 +360,8 @@ impl CpTokenSink<'_> {
         pop_img: &mut [u16; MAX_DESCRIPTOR_SETS],
         pop_samp: &mut [u16; MAX_DESCRIPTOR_SETS],
         ext_refs: &mut [Option<Arc<DescriptorSetExtStorage>>; MAX_DESCRIPTOR_SETS],
-        ext_dyn_buffers: &mut [Vec<DescriptorBufferBinding>; MAX_DESCRIPTOR_SETS],
+        ext_dyn_page0: &mut [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>;
+                 MAX_DESCRIPTOR_SETS],
         inline_refs: &mut [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
     ) -> bool {
         let mut any_retained_refs = false;
@@ -381,7 +391,6 @@ impl CpTokenSink<'_> {
             } else {
                 ds_guard.as_deref()
             };
-            ext_dyn_buffers[set_idx].clear();
             if let Some(ds) = ds_opt {
                 let bm = ds.buffers_mask;
                 let mut m = bm;
@@ -437,35 +446,37 @@ impl CpTokenSink<'_> {
                     let mut any_ext_dyn = false;
                     if !ext_arc.buffers.is_empty() {
                         for k in 0..dyn_cnt {
+                            let b = ds.dynamic_bindings[k] as usize;
                             if dyn_offsets[set_idx][k] != 0
-                                && (ds.dynamic_bindings[k] as usize) < ext_arc.buffers.len()
+                                && b < (ext_arc.buffers.len as usize).min(DESC_PAGE_SIZE)
                             {
                                 any_ext_dyn = true;
                                 break;
                             }
                         }
                     }
-                    let buffers_ptr = if any_ext_dyn {
-                        let buf_scratch = &mut ext_dyn_buffers[set_idx];
-                        buf_scratch.extend_from_slice(&ext_arc.buffers);
+                    let buffers_page0 = if any_ext_dyn {
+                        // O(1) Page-0 overlay (4 KiB): all `*_DYNAMIC` buffers live on Page 0
+                        // (`slot < 48 < 256`), so dynamic offsets never clone multi-MB arrays!
+                        let page0 = ext_dyn_page0[set_idx].get_or_insert_with(|| {
+                            Box::new([DescriptorBufferBinding::default(); DESC_PAGE_SIZE])
+                        });
+                        page0.copy_from_slice(ext_arc.buffers.page0_slice());
                         for k in 0..dyn_cnt {
                             let dyn_off = dyn_offsets[set_idx][k] as u64;
                             if dyn_off == 0 {
                                 continue;
                             }
                             let b = ds.dynamic_bindings[k] as usize;
-                            if b < buf_scratch.len() {
-                                let binding = &mut buf_scratch[b];
+                            if b < DESC_PAGE_SIZE {
+                                let binding = &mut page0[b];
                                 if !binding.ptr.is_null() {
-                                    let avail = ext_arc.buffer_avail_sizes[b];
+                                    let (avail, whole) = ext_arc.page0_dyn_meta(b);
                                     if dyn_off < avail {
                                         binding.ptr = unsafe { binding.ptr.add(dyn_off as usize) };
                                         let rem = avail - dyn_off;
-                                        binding.size = if ext_arc.buffer_whole_size[b] {
-                                            rem
-                                        } else {
-                                            binding.size.min(rem)
-                                        };
+                                        binding.size =
+                                            if whole { rem } else { binding.size.min(rem) };
                                     } else {
                                         binding.ptr = core::ptr::null_mut();
                                         binding.size = 0;
@@ -476,7 +487,7 @@ impl CpTokenSink<'_> {
                                 }
                             }
                         }
-                        buf_scratch.as_ptr()
+                        page0.as_ptr()
                     } else {
                         // Still apply dynamic offsets to inline table slots `0..MAX_BINDINGS_PER_SET`
                         // if `ext_arc.buffers` is empty (e.g. bindless images + inline dynamic UBO).
@@ -508,27 +519,16 @@ impl CpTokenSink<'_> {
                                 }
                             }
                         }
-                        if ext_arc.buffers.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            ext_arc.buffers.as_ptr()
-                        }
+                        core::ptr::null()
                     };
                     out.set_ext[set_idx] = DescriptorSetExt {
-                        buffers_ptr,
-                        images_ptr: if ext_arc.images.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            ext_arc.images.as_ptr()
-                        },
-                        samplers_ptr: if ext_arc.samplers.is_empty() {
-                            core::ptr::null()
-                        } else {
-                            ext_arc.samplers.as_ptr()
-                        },
-                        buffers_len: ext_arc.buffers.len() as u32,
-                        images_len: ext_arc.images.len() as u32,
-                        samplers_len: ext_arc.samplers.len() as u32,
+                        buffers_dir: ext_arc.buffers.dir_ptr(),
+                        buffers_page0,
+                        images_dir: ext_arc.images.dir_ptr(),
+                        samplers_dir: ext_arc.samplers.dir_ptr(),
+                        buffers_len: ext_arc.buffers.len,
+                        images_len: ext_arc.images.len,
+                        samplers_len: ext_arc.samplers.len,
                         _pad: 0,
                     };
                     ext_refs[set_idx] = Some(Arc::clone(ext_arc));
@@ -1469,10 +1469,13 @@ mod dynamic_offsets {
                 inline_ptrs[s][b] = dt.buffers[s][b].ptr;
             }
             let se = &dt.set_ext[s];
-            if !se.buffers_ptr.is_null() && se.buffers_len > 0 {
+            if !se.buffers_dir.is_null() && se.buffers_len > 0 {
                 let mut v = Vec::with_capacity(se.buffers_len as usize);
                 for k in 0..se.buffers_len as usize {
-                    v.push((*se.buffers_ptr.add(k)).ptr);
+                    v.push(
+                        dt.lookup_buffer(s, k)
+                            .map_or(core::ptr::null_mut(), |b| b.ptr),
+                    );
                 }
                 ext_ptrs[s] = v;
             }
@@ -1628,12 +1631,16 @@ mod dynamic_offsets {
             let captured = core::mem::take(&mut *CAPTURED_DISPATCHES.lock().unpoisoned());
             let dispatches = lengths.len() + usize::from(overflow_probe);
             assert_eq!(captured.len(), dispatches);
+            assert!(dev.cp_shared.arena.state_mut(0).shader.is_some());
             for dispatch in 0..dispatches {
-                // The overflow probe dispatch must observe the previous bind unchanged.
+                // The overflow probe dispatch must observe the previous bind unchanged (and may
+                // legitimately reuse the previous idle compute state-ring slot).
                 let n = lengths.get(dispatch).copied().unwrap_or(total);
                 let cap = &captured[dispatch];
                 let state = dev.cp_shared.arena.state_mut(dispatch);
-                assert!(state.shader.is_some());
+                if dispatch < lengths.len() {
+                    assert!(state.shader.is_some());
+                }
                 let mut ordinal = 0;
                 for (i, &entry) in entries.iter().enumerate() {
                     let Entry::Real(u, s) = entry else { continue };

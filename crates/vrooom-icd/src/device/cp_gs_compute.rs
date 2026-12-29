@@ -135,7 +135,7 @@ impl CpTokenSink<'_> {
                 &mut dst_state.populated_img_masks,
                 &mut dst_state.populated_samp_masks,
                 &mut dst_state.ext_desc_refs,
-                &mut dst_state.ext_dyn_buffers,
+                &mut dst_state.ext_dyn_page0,
                 &mut dst_state.inline_ubo_refs,
             );
             if has_refs {
@@ -2055,25 +2055,66 @@ impl CpTokenSink<'_> {
         self.state.gpu_work_dirty = true;
         self.state.async_mem_write_dirty = true;
 
-        // Wrap cleanly around the compute state ring using per-slot completion tracking:
-        // only wait if this specific oldest slot still has active jobs, avoiding a full
-        // multi-core pipeline bubble every STATE_RING_CAP (256) dispatches.
-        let state_slot = self.state.next_state_slot % STATE_RING_CAP;
-        self.state.next_state_slot = state_slot + 1;
-        while unsafe { self.shared.arena.slot_in_flight(state_slot) } {
-            if let Some(j) = self.shared.scheduler.backend_shader.try_pop() {
-                self.shared
-                    .arena
-                    .execute_backend_job(self.shared.arena.cp_cu_id(), j.payload_index);
-                self.shared.scheduler.finish_inline_job();
-            } else {
-                self.shared.scheduler.wake_all();
-                core::hint::spin_loop();
-                if unsafe { self.shared.arena.slot_in_flight(state_slot) } {
-                    thread::yield_now();
+        // Fast path: reuse the previously populated `ComputeDispatchState` slot when it has
+        // already finished (`!slot_in_flight`) and pipeline, descriptors (lock-free
+        // `update_version` check), buffer bindings, and push constants are unchanged.
+        let cur_desc_epoch = self.shared.pools.combined_descriptor_epoch();
+        let cur_buf_epoch = self.shared.pools.buffer_epoch.load(Ordering::Acquire);
+        let mut cur_set_versions = [0u64; MAX_DESCRIPTOR_SETS];
+        let mut sets_unchanged = cur_desc_epoch == self.state.cached_comp_desc_epoch;
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            if (self.state.push_desc_mask_comp & (1u8 << s)) == 0 {
+                let h = self.state.bound_compute_sets[s];
+                if h.matches_kind(HandleKind::DescriptorSet) {
+                    let v = unsafe {
+                        self.shared
+                            .pools
+                            .desc_sets
+                            .get_ref_lockfree(h.slot(), h.generation())
+                            .map_or(u64::MAX, |slot| slot.update_version.load(Ordering::Acquire))
+                    };
+                    cur_set_versions[s] = v;
+                    if v == u64::MAX || v != self.state.cached_comp_set_versions[s] {
+                        sets_unchanged = false;
+                    }
                 }
             }
         }
+        let reused_slot = if !self.state.comp_state_dirty
+            && sets_unchanged
+            && cur_buf_epoch == self.state.cached_comp_buf_epoch
+        {
+            self.state
+                .last_comp_state_slot
+                .filter(|&prev| !unsafe { self.shared.arena.slot_in_flight(prev) })
+        } else {
+            None
+        };
+
+        let (state_slot, need_populate) = if let Some(prev) = reused_slot {
+            (prev, false)
+        } else {
+            // Wrap cleanly around the compute state ring using per-slot completion tracking:
+            // only wait if this specific oldest slot still has active jobs, avoiding a full
+            // multi-core pipeline bubble every STATE_RING_CAP (256) dispatches.
+            let slot = self.state.next_state_slot % STATE_RING_CAP;
+            self.state.next_state_slot = slot + 1;
+            while unsafe { self.shared.arena.slot_in_flight(slot) } {
+                if let Some(j) = self.shared.scheduler.backend_shader.try_pop() {
+                    self.shared
+                        .arena
+                        .execute_backend_job(self.shared.arena.cp_cu_id(), j.payload_index);
+                    self.shared.scheduler.finish_inline_job();
+                } else {
+                    self.shared.scheduler.wake_all();
+                    core::hint::spin_loop();
+                    if unsafe { self.shared.arena.slot_in_flight(slot) } {
+                        thread::yield_now();
+                    }
+                }
+            }
+            (slot, true)
+        };
 
         let wave_width = self.shared.wave_width.lanes() as u32;
         let local_size = shader.local_size;
@@ -2109,29 +2150,39 @@ impl CpTokenSink<'_> {
 
         unsafe {
             let dst_state = self.shared.arena.state_mut(state_slot);
-            dst_state.shader = Some(Arc::clone(&shader));
-            let has_refs = self.populate_descriptor_table(
-                &self.state.bound_compute_sets,
-                &self.state.bound_compute_dyn_offsets,
-                self.state.push_desc_mask_comp,
-                &self.state.push_desc_comp,
-                &mut dst_state.descriptors,
-                &mut dst_state.populated_buf_masks,
-                &mut dst_state.populated_img_masks,
-                &mut dst_state.populated_samp_masks,
-                &mut dst_state.ext_desc_refs,
-                &mut dst_state.ext_dyn_buffers,
-                &mut dst_state.inline_ubo_refs,
-            );
-            if has_refs {
-                self.state.comp_has_desc_refs = true;
-                self.state.comp_desc_ref_hwm = self.state.comp_desc_ref_hwm.max(state_slot + 1);
+            if need_populate {
+                dst_state.shader = Some(Arc::clone(&shader));
+                let has_refs = self.populate_descriptor_table(
+                    &self.state.bound_compute_sets,
+                    &self.state.bound_compute_dyn_offsets,
+                    self.state.push_desc_mask_comp,
+                    &self.state.push_desc_comp,
+                    &mut dst_state.descriptors,
+                    &mut dst_state.populated_buf_masks,
+                    &mut dst_state.populated_img_masks,
+                    &mut dst_state.populated_samp_masks,
+                    &mut dst_state.ext_desc_refs,
+                    &mut dst_state.ext_dyn_page0,
+                    &mut dst_state.inline_ubo_refs,
+                );
+                if has_refs {
+                    self.state.comp_has_desc_refs = true;
+                    self.state.comp_desc_ref_hwm = self.state.comp_desc_ref_hwm.max(state_slot + 1);
+                }
+                shader
+                    .resolve_sampler_sites(&mut dst_state.descriptors, &self.shared.sampler_cache);
+                dst_state.push_constants = self.state.push_constants_compute;
+                dst_state.push_constants_size = self.state.push_constants_compute_size;
+                self.state.comp_state_dirty = false;
+                self.state.last_comp_state_slot = Some(state_slot);
+                self.state.cached_comp_desc_epoch = cur_desc_epoch;
+                self.state.cached_comp_buf_epoch = cur_buf_epoch;
+                self.state.cached_comp_set_versions = cur_set_versions;
             }
             let comp_bm = dst_state.populated_buf_masks;
             let comp_im = dst_state.populated_img_masks;
-            shader.resolve_sampler_sites(&mut dst_state.descriptors, &self.shared.sampler_cache);
             // Invalidate tracked color_packed/depth_packed/hiz if this compute dispatch may write
-            // memory and binds an image/buffer (inline 0..16 or extended >= 16) overlapping any
+            // memory and binds an image/buffer (inline 0..16 or paged extended) overlapping any
             // tracked attachment (depth/stencil images cannot be written via storage images).
             let c_owner = self.shared.graphics_arena.color_packed.owner_ptr();
             let d_owner = self.shared.graphics_arena.depth_packed.owner_ptr();
@@ -2194,23 +2245,75 @@ impl CpTokenSink<'_> {
                         check_buf(&dst_state.descriptors.buffers[s][b]);
                     }
                     if let Some(ref ext) = dst_state.ext_desc_refs[s] {
-                        for img in ext.images.iter().skip(MAX_BINDINGS_PER_SET) {
-                            check_img(img);
-                        }
-                        let bufs: &[DescriptorBufferBinding] =
-                            if !dst_state.ext_dyn_buffers[s].is_empty() {
-                                &dst_state.ext_dyn_buffers[s]
-                            } else {
-                                &ext.buffers
+                        for (p_idx, page_opt) in ext.images.pages.iter().enumerate() {
+                            let Some(page) = page_opt else {
+                                continue;
                             };
-                        for buf in bufs.iter().skip(MAX_BINDINGS_PER_SET) {
-                            check_buf(buf);
+                            if !page.has_writable {
+                                continue;
+                            }
+                            if !sd_any
+                                && !page
+                                    .overlaps_va(c_owner as u64, (c_owner as u64).saturating_add(1))
+                            {
+                                continue;
+                            }
+                            let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
+                            let end = ((ext.images.len as usize)
+                                .saturating_sub(p_idx << DESC_PAGE_SHIFT))
+                            .min(DESC_PAGE_SIZE);
+                            for img in &page.slots[start..end] {
+                                check_img(img);
+                            }
+                        }
+                        let has_p0_override =
+                            !dst_state.descriptors.set_ext[s].buffers_page0.is_null();
+                        if has_p0_override {
+                            if let Some(ref p0) = dst_state.ext_dyn_page0[s] {
+                                let end = (ext.buffers.len as usize).min(DESC_PAGE_SIZE);
+                                for buf in &p0[MAX_BINDINGS_PER_SET..end] {
+                                    check_buf(buf);
+                                }
+                            }
+                        }
+                        for (p_idx, page_opt) in ext.buffers.pages.iter().enumerate() {
+                            if p_idx == 0 && has_p0_override {
+                                continue;
+                            }
+                            let Some(page) = page_opt else {
+                                continue;
+                            };
+                            if !sd_any && !st_any {
+                                let c_hit = c_owner != 0
+                                    && page.overlaps_va(
+                                        c_owner as u64,
+                                        (c_owner as u64).saturating_add(1),
+                                    );
+                                let d_hit = d_owner != 0
+                                    && page.overlaps_va(
+                                        d_owner as u64,
+                                        (d_owner as u64).saturating_add(1),
+                                    );
+                                let h_hit = h_owner != 0
+                                    && page.overlaps_va(
+                                        h_owner as u64,
+                                        (h_owner as u64).saturating_add(1),
+                                    );
+                                if !(c_hit || d_hit || h_hit) {
+                                    continue;
+                                }
+                            }
+                            let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
+                            let end = ((ext.buffers.len as usize)
+                                .saturating_sub(p_idx << DESC_PAGE_SHIFT))
+                            .min(DESC_PAGE_SIZE);
+                            for buf in &page.slots[start..end] {
+                                check_buf(buf);
+                            }
                         }
                     }
                 }
             }
-            dst_state.push_constants = self.state.push_constants_compute;
-            dst_state.push_constants_size = self.state.push_constants_compute_size;
             dst_state.base_workgroups = base_wg;
             dst_state.num_workgroups = [p.group_count_x, p.group_count_y, p.group_count_z];
             dst_state.total_wgs = total_wgs;

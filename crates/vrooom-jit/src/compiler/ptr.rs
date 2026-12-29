@@ -2485,11 +2485,17 @@ impl<'a> WaveLowerer<'a> {
         let ext_base_off = (offset_of!(DescriptorTable, set_ext)
             + set_clamped * core::mem::size_of::<DescriptorSetExt>())
             as i32;
-        let ext_ptr = self.fb.ins().load(
+        let ext_dir = self.fb.ins().load(
             self.ptr_ty,
             flags,
             self.desc_table_ptr,
-            ext_base_off + offset_of!(DescriptorSetExt, buffers_ptr) as i32,
+            ext_base_off + offset_of!(DescriptorSetExt, buffers_dir) as i32,
+        );
+        let ext_p0 = self.fb.ins().load(
+            self.ptr_ty,
+            flags,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, buffers_page0) as i32,
         );
         let ext_len = self.fb.ins().load(
             types::I32,
@@ -2497,9 +2503,9 @@ impl<'a> WaveLowerer<'a> {
             self.desc_table_ptr,
             ext_base_off + offset_of!(DescriptorSetExt, buffers_len) as i32,
         );
-        let ext_ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_ptr, 0);
+        let ext_dir_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
         let ext_len_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_len, 0);
-        let has_ext = self.fb.ins().band(ext_ptr_nz, ext_len_nz);
+        let has_ext = self.fb.ins().band(ext_dir_nz, ext_len_nz);
         let inline_off = (set_clamped
             * MAX_BINDINGS_PER_SET
             * core::mem::size_of::<DescriptorBufferBinding>()) as i64;
@@ -2508,7 +2514,6 @@ impl<'a> WaveLowerer<'a> {
             .fb
             .ins()
             .iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
-        let arr_base = self.fb.ins().select(has_ext, ext_ptr, inline_base);
         let arr_len = self.fb.ins().select(has_ext, ext_len, inline_len);
         let in_bounds = self
             .fb
@@ -2516,10 +2521,37 @@ impl<'a> WaveLowerer<'a> {
             .icmp(IntCC::UnsignedLessThan, b_idx_i32, arr_len);
         let zero_i = self.fb.ins().iconst(types::I32, 0);
         let safe_idx = self.fb.ins().select(in_bounds, b_idx_i32, zero_i);
-        let idx64 = self.fb.ins().uextend(types::I64, safe_idx);
-        let stride = core::mem::size_of::<DescriptorBufferBinding>() as i64;
-        let entry_off = self.fb.ins().imul_imm_u(idx64, stride);
-        let entry_ptr = self.fb.ins().iadd(arr_base, entry_off);
+        let page_idx = self.fb.ins().ushr_imm_u(safe_idx, DESC_PAGE_SHIFT as i64);
+        let slot_in_page = self.fb.ins().band_imm_u(safe_idx, DESC_PAGE_MASK as i64);
+        let empty_dir = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, empty_buf_dir_ptr() as usize as i64);
+        let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
+        let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
+        let page_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, safe_page_idx)
+        } else {
+            safe_page_idx
+        };
+        let ptr_shift = if self.ptr_ty == types::I64 { 3 } else { 2 };
+        let dir_off = self.fb.ins().ishl_imm_u(page_ptr_idx, ptr_shift);
+        let dir_entry = self.fb.ins().iadd(safe_dir, dir_off);
+        let dir_page_ptr = self.fb.ins().load(self.ptr_ty, flags, dir_entry, 0);
+        let is_p0 = self.fb.ins().icmp_imm_u(IntCC::Equal, page_idx, 0);
+        let p0_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_p0, 0);
+        let has_ext_p0 = self.fb.ins().band(has_ext, is_p0);
+        let use_p0 = self.fb.ins().band(has_ext_p0, p0_nz);
+        let ext_page_ptr = self.fb.ins().select(use_p0, ext_p0, dir_page_ptr);
+        let page_base = self.fb.ins().select(has_ext, ext_page_ptr, inline_base);
+        let slot_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, slot_in_page)
+        } else {
+            slot_in_page
+        };
+        const _: () = assert!(core::mem::size_of::<DescriptorBufferBinding>() == 16);
+        let entry_off = self.fb.ins().ishl_imm_u(slot_ptr_idx, 4);
+        let entry_ptr = self.fb.ins().iadd(page_base, entry_off);
         let raw_ptr = self.fb.ins().load(
             self.ptr_ty,
             flags,

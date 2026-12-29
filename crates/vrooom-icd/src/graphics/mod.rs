@@ -64,11 +64,13 @@ use vrooom_cmd::{
     CmdCopyBufferToImagePayload, CmdCopyImagePayload, CmdCopyImageToBufferPayload,
 };
 use vrooom_jit::{
-    astc, bc, etc2, f16_to_f32_bits, resolve_fmt_codec_id, ycbcr, CompiledFragmentShader,
-    CompiledGeometryShader, CompiledVertexShader, DescriptorImageBinding, DescriptorTable,
-    FragmentWaveContext, SharedCachePool, VertexWaveContext, FS_FLAG_SKIP_DEPTH,
-    IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC,
-    IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
+    astc, bc, etc2, f16_to_f32_bits, has_write_texel, resolve_fmt_codec_id, ycbcr,
+    CompiledFragmentShader, CompiledGeometryShader, CompiledVertexShader, DescriptorBufferBinding,
+    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorTable, FragmentWaveContext,
+    SharedCachePool, VertexWaveContext, DESC_PAGE_MASK, DESC_PAGE_SHIFT, DESC_PAGE_SIZE,
+    EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH, IMG_CHROMA_UNCACHED_RO,
+    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
+    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_MIP_LEVELS,
     MAX_PUSH_CONSTANT_BYTES, VIEW_TYPE_BUFFER, Z_QUAD_F32_LUT,
 };
 use vrooom_rast::{
@@ -111,7 +113,6 @@ use crate::rop::{
     TileU32,
 };
 
-pub const MAX_IMAGES: usize = 8192;
 pub const MAX_RENDER_PASSES: usize = 2048;
 pub const MAX_FRAMEBUFFERS: usize = 2048;
 

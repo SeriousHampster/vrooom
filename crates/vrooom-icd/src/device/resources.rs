@@ -671,6 +671,8 @@ pub struct DescriptorSetLayoutState {
     /// whether or not it currently holds bytes (a variable inline block may have count 0).
     pub inline_declared_mask: u16,
     pub has_immutable_samplers: bool,
+    /// True if any binding in this layout is `VK_DESCRIPTOR_TYPE_MUTABLE_EXT`.
+    pub has_mutable_bindings: bool,
 }
 
 impl Default for DescriptorSetLayoutState {
@@ -698,6 +700,7 @@ impl Default for DescriptorSetLayoutState {
             inline_mask: 0,
             inline_declared_mask: 0,
             has_immutable_samplers: false,
+            has_mutable_bindings: false,
         }
     }
 }
@@ -791,6 +794,8 @@ pub struct DescriptorSetState {
     /// `GraphicsDrawState` so concurrent host descriptor updates never race in-flight workers
     /// and allocation works beyond `MAX_DESC_SETS` slots.
     pub inline_ubo: Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>,
+    /// True if this set's layout contains any `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` binding.
+    pub has_mutable_bindings: bool,
 }
 
 impl DescriptorSetState {
@@ -950,6 +955,7 @@ impl Clone for DescriptorSetState {
             inline_mask: self.inline_mask,
             inline_declared_mask: self.inline_declared_mask,
             inline_ubo: self.inline_ubo.clone(),
+            has_mutable_bindings: self.has_mutable_bindings,
         }
     }
 }
@@ -975,6 +981,7 @@ impl DescriptorSetState {
         self.inline_mask = 0;
         self.inline_declared_mask = 0;
         self.inline_ubo = None;
+        self.has_mutable_bindings = false;
     }
 
     #[inline]
@@ -1525,6 +1532,136 @@ impl DescriptorSetState {
         }
     }
 
+    /// Clear stale sibling resource planes over `[dst_base, dst_base + count)` when a
+    /// `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` slot switches active descriptor type. Only touches
+    /// already-populated inline bits or already-allocated extended pages (never allocates).
+    #[inline]
+    pub fn clear_planes_run(&mut self, dst_base: usize, count: usize, clear_mask: u8) {
+        let mask = clear_mask & DESC_KIND_ALL;
+        if mask == 0 || count == 0 {
+            return;
+        }
+        let end = dst_base.saturating_add(count);
+        let inline_end = end.min(MAX_BINDINGS_PER_SET);
+        if (mask & DESC_KIND_BUF) != 0 {
+            for slot in dst_base..inline_end {
+                if (self.buffers_mask & (1u16 << slot)) != 0 {
+                    self.buffers[slot] = DescriptorBufferBinding::default();
+                    self.buffer_avail_sizes[slot] = 0;
+                    self.buffer_whole_size[slot] = false;
+                    self.buffers_mask &= !(1u16 << slot);
+                }
+            }
+            if let Some(ref mut ext_arc) = self.ext {
+                let b_end = end.min(self.total_buf_slots as usize);
+                if dst_base < b_end && ext_arc.buffers.pages.iter().any(Option::is_some) {
+                    let mut cursor = dst_base;
+                    while cursor < b_end {
+                        let p = cursor >> DESC_PAGE_SHIFT;
+                        let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(b_end);
+                        let has_page = ext_arc
+                            .buffers
+                            .pages
+                            .get(p)
+                            .and_then(|o| o.as_ref())
+                            .is_some();
+                        if has_page {
+                            let ext = Arc::make_mut(ext_arc);
+                            if let Some(page) = ext.buffers.page_mut(p) {
+                                for slot in cursor..page_end {
+                                    page.slots[slot & DESC_PAGE_MASK] =
+                                        DescriptorBufferBinding::default();
+                                }
+                            }
+                            if p == 0 {
+                                if let Some(ref mut meta) = ext.page0_dyn_meta {
+                                    for slot in cursor..page_end {
+                                        meta[slot] = (0, false);
+                                    }
+                                }
+                            }
+                        }
+                        cursor = page_end;
+                    }
+                }
+            }
+        }
+        if (mask & DESC_KIND_IMG) != 0 {
+            for slot in dst_base..inline_end {
+                if (self.images_mask & (1u16 << slot)) != 0 {
+                    self.images[slot] = DescriptorImageBinding::default();
+                    self.images_mask &= !(1u16 << slot);
+                }
+            }
+            if let Some(ref mut ext_arc) = self.ext {
+                let i_end = end.min(self.total_img_slots as usize);
+                if dst_base < i_end && ext_arc.images.pages.iter().any(Option::is_some) {
+                    let mut cursor = dst_base;
+                    while cursor < i_end {
+                        let p = cursor >> DESC_PAGE_SHIFT;
+                        let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(i_end);
+                        let has_page = ext_arc
+                            .images
+                            .pages
+                            .get(p)
+                            .and_then(|o| o.as_ref())
+                            .is_some();
+                        if has_page {
+                            let ext = Arc::make_mut(ext_arc);
+                            if let Some(page) = ext.images.page_mut(p) {
+                                for slot in cursor..page_end {
+                                    page.slots[slot & DESC_PAGE_MASK] =
+                                        DescriptorImageBinding::default();
+                                }
+                            }
+                        }
+                        cursor = page_end;
+                    }
+                }
+            }
+        }
+        if (mask & DESC_KIND_SAMP) != 0 {
+            for slot in dst_base..inline_end {
+                if (self.samplers_mask & (1u16 << slot)) != 0 && !self.has_immutable_sampler[slot] {
+                    self.samplers[slot] = DescriptorSamplerBinding::default();
+                    self.samplers_mask &= !(1u16 << slot);
+                }
+            }
+            if let Some(ref mut ext_arc) = self.ext {
+                let s_end = end.min(self.total_samp_slots as usize);
+                if dst_base < s_end && ext_arc.samplers.pages.iter().any(Option::is_some) {
+                    let mut cursor = dst_base;
+                    while cursor < s_end {
+                        let p = cursor >> DESC_PAGE_SHIFT;
+                        let page_end = ((p + 1) << DESC_PAGE_SHIFT).min(s_end);
+                        let has_page = ext_arc
+                            .samplers
+                            .pages
+                            .get(p)
+                            .and_then(|o| o.as_ref())
+                            .is_some();
+                        if has_page {
+                            let ext = Arc::make_mut(ext_arc);
+                            let mut imm_flags = [false; DESC_PAGE_SIZE];
+                            for slot in cursor..page_end {
+                                imm_flags[slot & DESC_PAGE_MASK] = ext.has_immutable_sampler(slot);
+                            }
+                            if let Some(page) = ext.samplers.page_mut(p) {
+                                for slot in cursor..page_end {
+                                    let o = slot & DESC_PAGE_MASK;
+                                    if !imm_flags[o] {
+                                        page.slots[o] = DescriptorSamplerBinding::default();
+                                    }
+                                }
+                            }
+                        }
+                        cursor = page_end;
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     pub fn copy_slot_from_kind(
         &mut self,
@@ -1814,6 +1951,7 @@ impl Default for DescriptorSetState {
             inline_mask: 0,
             inline_declared_mask: 0,
             inline_ubo: None,
+            has_mutable_bindings: false,
         }
     }
 }

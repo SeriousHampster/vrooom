@@ -433,6 +433,14 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
             f.runtimeDescriptorArray = sys::VK_TRUE;
             feat_end!(sys::VkPhysicalDeviceDescriptorIndexingFeatures, runtimeDescriptorArray)
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT>(node);
+            f.mutableDescriptorType = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT,
+                mutableDescriptorType
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceImagelessFramebufferFeatures>(node);
             f.imagelessFramebuffer = sys::VK_TRUE;

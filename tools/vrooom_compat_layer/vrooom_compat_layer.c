@@ -206,6 +206,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_transform_feedback",
     "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
+    "VK_EXT_mutable_descriptor_type",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",

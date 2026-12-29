@@ -101,6 +101,8 @@ use vrooom_spirv::{
     SpirvType, SpirvValidationError, StorageClass,
 };
 
+#[cfg(not(feature = "hardened"))]
+use crate::runtime::EMPTY_BUF_PAGE;
 use crate::runtime::{
     empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
     DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferBinding,
@@ -108,9 +110,8 @@ use crate::runtime::{
     DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
     GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS,
     DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
-    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE,
-    FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES,
-    RUNTIME_SYMBOLS, SG_PHASE_BIT,
+    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH,
+    MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,

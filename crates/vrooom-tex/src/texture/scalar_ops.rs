@@ -156,6 +156,9 @@ pub(super) unsafe fn sample_level_cube_seamless(
 ) -> [f32; 4] {
     let rel_mip = (img.base_mip as u32 + mip).min((MAX_MIP_LEVELS - 1) as u32);
     let size = mip_dim(img.width, rel_mip).min(mip_dim(img.height, rel_mip)) as i32;
+    if size <= 0 {
+        return robust_oob_texel(img, is_integer_image(img));
+    }
     let fu = u * (size as f32);
     let fv = v * (size as f32);
 
@@ -561,6 +564,13 @@ pub(super) fn sample_2d_quad_resolved<const RECORD_HIST: bool>(
                 let eff_mip = (img.base_mip as u32 + rel_mip).min((MAX_MIP_LEVELS - 1) as u32);
                 let mw = mip_dim(img.width, eff_mip) as i32;
                 let mh = mip_dim(img.height, eff_mip) as i32;
+                if mw <= 0 || mh <= 0 {
+                    *out_rgba4.add(lane) = 0.0;
+                    *out_rgba4.add(4 + lane) = 0.0;
+                    *out_rgba4.add(8 + lane) = 0.0;
+                    *out_rgba4.add(12 + lane) = 1.0;
+                    continue;
+                }
                 let stride = img.mip_stride(eff_mip) as usize;
                 let ix = fast_floor_i32(u_in[lane] * (mw as f32));
                 let iy = fast_floor_i32(v_in[lane] * (mh as f32));
@@ -3703,7 +3713,13 @@ pub unsafe fn sanitize_db_image_copy(
         img.samples = 1;
         img.base_mip = 0;
         img.mip_count = 1;
-        let planes = crate::ycbcr::ycbcr_plane_count(fmt);
+        // Preserve valid Android AHB 3-lockPlane encodings of 2-plane NV12/P010 while
+        // preventing forged chroma_flags (0/1) from misrouting plane selection.
+        let fmt_planes = crate::ycbcr::ycbcr_plane_count(fmt);
+        let flag_planes = (img.chroma_flags >> 2) & 0x3;
+        let planes = if flag_planes == 3 { 3 } else { fmt_planes };
+        let (dx, dy) = crate::ycbcr::ycbcr_chroma_div(fmt);
+        img.chroma_flags = (planes << 2) | u8::from(dx > 1) | (u8::from(dy > 1) << 1);
         let y = &mut img.aux.ycbcr;
         for p in 0..2usize {
             let need = (p == 0 && planes >= 2) || (p == 1 && planes >= 3);
@@ -3725,7 +3741,7 @@ pub unsafe fn sanitize_db_image_copy(
         img.block_w = info.block_extent[0].max(1);
         img.block_h = info.block_extent[1].max(1);
         if img.samples > 1 {
-            img.samples = 4;
+            img.samples = if img.samples <= 2 { 2 } else { 4 };
             img.base_mip = 0;
             img.mip_count = 1;
         } else {
@@ -3738,10 +3754,18 @@ pub unsafe fn sanitize_db_image_copy(
     }
     img.layer_count = img.layer_count.max(1);
     img.fmt_codec_id = resolve_fmt_codec_id(fmt, img.aspect_mask as u32);
-    if img.plane0_pixel_stride > img.bpp {
-        img.plane0_pixel_stride = img.bpp;
+    // Allow interleaved single-plane AHB chroma views (pixel_stride up to 4*bpp) while
+    // rejecting extreme forged strides.
+    let max_px_stride = img.bpp.saturating_mul(4);
+    if img.plane0_pixel_stride > max_px_stride {
+        img.plane0_pixel_stride = max_px_stride;
     }
-    if img.view_type != VIEW_TYPE_BUFFER {
+    if img.view_type == VIEW_TYPE_BUFFER {
+        let max_texels = (img.size / (img.bpp.max(1) as u64)).min(i32::MAX as u64) as u32;
+        img.width = img.width.min(max_texels).max(1);
+        img.height = 1;
+        img.depth = 1;
+    } else {
         const MAX_DIM: u32 = 16384;
         img.width = img.width.min(MAX_DIM);
         img.height = img.height.min(MAX_DIM);
@@ -3772,6 +3796,9 @@ pub unsafe fn sanitize_db_sampler_copy(
     }
     if !s.max_lod.is_finite() {
         s.max_lod = 1000.0;
+    }
+    if s.max_lod < s.min_lod {
+        s.max_lod = s.min_lod;
     }
     s
 }

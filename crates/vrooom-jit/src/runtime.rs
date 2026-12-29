@@ -837,8 +837,13 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
     ),
     #[cfg(feature = "hardened")]
     (
-        "vrooom_hardened_validate_buf_desc",
-        vrooom_hardened_validate_buf_desc as *const u8,
+        "vrooom_hardened_load_db_buf",
+        vrooom_hardened_load_db_buf as *const u8,
+    ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_load_db_as",
+        vrooom_hardened_load_db_as as *const u8,
     ),
     (
         "vrooom_sample_2d_quad_db",
@@ -1132,17 +1137,67 @@ pub extern "C" fn vrooom_hardened_check_as(addr: u64) -> u64 {
     }
 }
 
-/// Hardened validator for an app-writable 16 B buffer descriptor `(raw_ptr, raw_size)` loaded
-/// once into SSA registers from a `VK_EXT_descriptor_buffer` (TOCTOU-immune).
-/// Returns the validated clamped byte size, or `0` if `[raw_ptr, raw_ptr + size)` is invalid.
+/// Race-free atomic 64-bit load from app-writable `VK_EXT_descriptor_buffer` memory
+/// (immune to concurrent host-thread writes / TSan).
 #[cfg(feature = "hardened")]
-pub extern "C" fn vrooom_hardened_validate_buf_desc(raw_ptr: u64, raw_size: u64) -> u64 {
-    let clamped = raw_size.min(u32::MAX as u64);
-    if raw_ptr == 0 || clamped == 0 {
+#[inline]
+unsafe fn atomic_load_u64_db(ptr: *const u8) -> u64 {
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    if (ptr as usize).is_multiple_of(8) {
+        (*(ptr as *const AtomicU64)).load(Ordering::Relaxed)
+    } else {
+        let mut bytes = [0u8; 8];
+        let b = ptr as *const AtomicU8;
+        for (i, dst) in bytes.iter_mut().enumerate() {
+            *dst = (*b.add(i)).load(Ordering::Relaxed);
+        }
+        u64::from_ne_bytes(bytes)
+    }
+}
+
+/// Hardened race-free + TOCTOU-safe loader for an app-writable 16 B `VK_EXT_descriptor_buffer`
+/// buffer descriptor `(raw_ptr, raw_size)`. Atomically snapshots both words, validates
+/// `[raw_ptr, raw_ptr + clamped)` against registered device memory, writes `raw_ptr` (or `0`)
+/// to `*out_ptr`, and returns the validated clamped byte size (or `0`).
+#[cfg(feature = "hardened")]
+pub unsafe extern "C" fn vrooom_hardened_load_db_buf(
+    elem_addr: *const u8,
+    out_ptr: *mut u64,
+) -> u64 {
+    if elem_addr.is_null() {
+        if !out_ptr.is_null() {
+            *out_ptr = 0;
+        }
         return 0;
     }
-    if validate_device_addr_range(raw_ptr, clamped) {
+    let raw_ptr =
+        atomic_load_u64_db(elem_addr.add(core::mem::offset_of!(DescriptorBufferBinding, ptr)));
+    let raw_size =
+        atomic_load_u64_db(elem_addr.add(core::mem::offset_of!(DescriptorBufferBinding, size)));
+    let clamped = raw_size.min(u32::MAX as u64);
+    if raw_ptr != 0 && clamped != 0 && validate_device_addr_range(raw_ptr, clamped) {
+        if !out_ptr.is_null() {
+            *out_ptr = raw_ptr;
+        }
         clamped
+    } else {
+        if !out_ptr.is_null() {
+            *out_ptr = 0;
+        }
+        0
+    }
+}
+
+/// Hardened race-free + TOCTOU-safe loader for an app-writable 8 B `VK_EXT_descriptor_buffer`
+/// acceleration structure descriptor. Returns the validated AS VA, or `0` if invalid.
+#[cfg(feature = "hardened")]
+pub unsafe extern "C" fn vrooom_hardened_load_db_as(elem_addr: *const u8) -> u64 {
+    if elem_addr.is_null() {
+        return 0;
+    }
+    let raw_as = atomic_load_u64_db(elem_addr);
+    if raw_as != 0 && validate_as_ptr(raw_as).is_some() {
+        raw_as
     } else {
         0
     }
@@ -1156,6 +1211,68 @@ pub extern "C" fn vrooom_hardened_validate_buf_desc(raw_ptr: u64, raw_size: u64)
 #[inline]
 unsafe fn sanitize_db_img_slot(raw: *const DescriptorImageBinding) -> DescriptorImageBinding {
     crate::texture::sanitize_db_image_copy(raw, validate_device_addr_range).unwrap_or_default()
+}
+
+/// Deduplicated hardened stack-copy of 4 image descriptors so identical raw pointers across
+/// lanes share one sanitized stack slot (preserving `waterfall_quad_nu_ptr` pointer-equality
+/// fast paths).
+#[cfg(feature = "hardened")]
+#[inline]
+unsafe fn sanitize_db_img_quad(
+    ips: [*const DescriptorImageBinding; 4],
+    m4: [i32; 4],
+    storage: &mut [DescriptorImageBinding; 4],
+) -> [*const DescriptorImageBinding; 4] {
+    let mut slot_idx = [0usize; 4];
+    for l in 0..4usize {
+        if m4[l] == 0 {
+            slot_idx[l] = l;
+            continue;
+        }
+        if let Some(p) = (0..l).find(|&prev| m4[prev] != 0 && ips[prev] == ips[l]) {
+            slot_idx[l] = p;
+        } else {
+            storage[l] = sanitize_db_img_slot(ips[l]);
+            slot_idx[l] = l;
+        }
+    }
+    let base = storage.as_ptr();
+    [
+        base.add(slot_idx[0]),
+        base.add(slot_idx[1]),
+        base.add(slot_idx[2]),
+        base.add(slot_idx[3]),
+    ]
+}
+
+/// Deduplicated hardened stack-copy of 4 sampler descriptors.
+#[cfg(feature = "hardened")]
+#[inline]
+unsafe fn sanitize_db_samp_quad(
+    sps: [*const DescriptorSamplerBinding; 4],
+    m4: [i32; 4],
+    storage: &mut [DescriptorSamplerBinding; 4],
+) -> [*const DescriptorSamplerBinding; 4] {
+    let mut slot_idx = [0usize; 4];
+    for l in 0..4usize {
+        if m4[l] == 0 {
+            slot_idx[l] = l;
+            continue;
+        }
+        if let Some(p) = (0..l).find(|&prev| m4[prev] != 0 && sps[prev] == sps[l]) {
+            slot_idx[l] = p;
+        } else {
+            storage[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
+            slot_idx[l] = l;
+        }
+    }
+    let base = storage.as_ptr();
+    [
+        base.add(slot_idx[0]),
+        base.add(slot_idx[1]),
+        base.add(slot_idx[2]),
+        base.add(slot_idx[3]),
+    ]
 }
 
 pub unsafe extern "C" fn vrooom_sample_2d_quad_db(
@@ -1204,24 +1321,8 @@ pub unsafe extern "C" fn vrooom_sample_2d_quad_nu_db(
         let m4 = *(mask4 as *const [i32; 4]);
         let mut imgs = [DescriptorImageBinding::default(); 4];
         let mut samps = [DescriptorSamplerBinding::default(); 4];
-        for l in 0..4usize {
-            if m4[l] != 0 {
-                imgs[l] = sanitize_db_img_slot(ips[l]);
-                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
-            }
-        }
-        let ip_arr = [
-            &imgs[0] as *const _,
-            &imgs[1] as *const _,
-            &imgs[2] as *const _,
-            &imgs[3] as *const _,
-        ];
-        let sp_arr = [
-            &samps[0] as *const _,
-            &samps[1] as *const _,
-            &samps[2] as *const _,
-            &samps[3] as *const _,
-        ];
+        let ip_arr = sanitize_db_img_quad(ips, m4, &mut imgs);
+        let sp_arr = sanitize_db_samp_quad(sps, m4, &mut samps);
         crate::texture::vrooom_sample_2d_quad_nu_ptr(
             ip_arr.as_ptr(),
             sp_arr.as_ptr(),
@@ -1309,24 +1410,8 @@ pub unsafe extern "C" fn vrooom_image_gather_quad_nu_db(
         let m4 = *(mask4 as *const [i32; 4]);
         let mut imgs = [DescriptorImageBinding::default(); 4];
         let mut samps = [DescriptorSamplerBinding::default(); 4];
-        for l in 0..4usize {
-            if m4[l] != 0 {
-                imgs[l] = sanitize_db_img_slot(ips[l]);
-                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
-            }
-        }
-        let ip_arr = [
-            &imgs[0] as *const _,
-            &imgs[1] as *const _,
-            &imgs[2] as *const _,
-            &imgs[3] as *const _,
-        ];
-        let sp_arr = [
-            &samps[0] as *const _,
-            &samps[1] as *const _,
-            &samps[2] as *const _,
-            &samps[3] as *const _,
-        ];
+        let ip_arr = sanitize_db_img_quad(ips, m4, &mut imgs);
+        let sp_arr = sanitize_db_samp_quad(sps, m4, &mut samps);
         crate::texture::vrooom_image_gather_quad_nu_ptr(
             ip_arr.as_ptr(),
             sp_arr.as_ptr(),
@@ -1386,24 +1471,8 @@ pub unsafe extern "C" fn vrooom_image_query_lod_quad_nu_db(
         let m4 = *(mask4 as *const [i32; 4]);
         let mut imgs = [DescriptorImageBinding::default(); 4];
         let mut samps = [DescriptorSamplerBinding::default(); 4];
-        for l in 0..4usize {
-            if m4[l] != 0 {
-                imgs[l] = sanitize_db_img_slot(ips[l]);
-                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
-            }
-        }
-        let ip_arr = [
-            &imgs[0] as *const _,
-            &imgs[1] as *const _,
-            &imgs[2] as *const _,
-            &imgs[3] as *const _,
-        ];
-        let sp_arr = [
-            &samps[0] as *const _,
-            &samps[1] as *const _,
-            &samps[2] as *const _,
-            &samps[3] as *const _,
-        ];
+        let ip_arr = sanitize_db_img_quad(ips, m4, &mut imgs);
+        let sp_arr = sanitize_db_samp_quad(sps, m4, &mut samps);
         crate::texture::vrooom_image_query_lod_quad_nu_ptr(
             ip_arr.as_ptr(),
             sp_arr.as_ptr(),
@@ -1495,17 +1564,7 @@ pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_db(
         let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
         let m4 = *(mask4 as *const [i32; 4]);
         let mut imgs = [DescriptorImageBinding::default(); 4];
-        for l in 0..4usize {
-            if m4[l] != 0 {
-                imgs[l] = sanitize_db_img_slot(ips[l]);
-            }
-        }
-        let ip_arr = [
-            &imgs[0] as *const _,
-            &imgs[1] as *const _,
-            &imgs[2] as *const _,
-            &imgs[3] as *const _,
-        ];
+        let ip_arr = sanitize_db_img_quad(ips, m4, &mut imgs);
         crate::texture::vrooom_image_fetch_quad_nu_ptr(
             ip_arr.as_ptr(),
             mask4,
@@ -1583,17 +1642,7 @@ pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
         let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
         let m4 = *(mask4 as *const [i32; 4]);
         let mut imgs = [DescriptorImageBinding::default(); 4];
-        for l in 0..4usize {
-            if m4[l] != 0 {
-                imgs[l] = sanitize_db_img_slot(ips[l]);
-            }
-        }
-        let ip_arr = [
-            &imgs[0] as *const _,
-            &imgs[1] as *const _,
-            &imgs[2] as *const _,
-            &imgs[3] as *const _,
-        ];
+        let ip_arr = sanitize_db_img_quad(ips, m4, &mut imgs);
         crate::texture::vrooom_image_write_quad_nu_ptr(
             ip_arr.as_ptr(),
             x4,

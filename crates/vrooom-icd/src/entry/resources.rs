@@ -1357,6 +1357,9 @@ impl VrooomDriver {
         #[cfg(feature = "hardened")]
         let _host_w = dev.pools.hardened_host_read_lock.write().unpoisoned();
         let mem_h = GenHandle::from_raw_handle(memory);
+        if !mem_h.matches_kind(HandleKind::DeviceMemory) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let (mem_ptr, mem_size) = {
             let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
@@ -1365,6 +1368,9 @@ impl VrooomDriver {
             (m.ptr, m.size as u64)
         };
         let buf_h = GenHandle::from_raw_handle(buffer);
+        if !buf_h.matches_kind(HandleKind::Buffer) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut bufs = dev.pools.buffers.lock().unpoisoned();
         let Some(buf) = bufs.get_mut(buf_h.slot(), buf_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;
@@ -1380,13 +1386,17 @@ impl VrooomDriver {
         drop(bufs);
         const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
             | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
-        if (b_usage & DB_USAGE_MASK) != 0 && b_addr != 0 && b_sz > 0 {
+        if (b_usage & DB_USAGE_MASK) != 0 {
             let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
-            if let Some(slot) = dbr.iter_mut().find(|e| e.0 == buf_h.0) {
-                slot.1 = b_addr;
-                slot.2 = b_sz;
+            if b_addr != 0 && b_sz > 0 {
+                if let Some(slot) = dbr.iter_mut().find(|e| e.0 == buf_h.0) {
+                    slot.1 = b_addr;
+                    slot.2 = b_sz;
+                } else {
+                    dbr.push((buf_h.0, b_addr, b_sz));
+                }
             } else {
-                dbr.push((buf_h.0, b_addr, b_sz));
+                dbr.retain(|&(bh, _, _)| bh != buf_h.0);
             }
         }
         #[cfg(feature = "hardened")]
@@ -2327,6 +2337,9 @@ impl VrooomDriver {
         #[cfg(feature = "hardened")]
         let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
         let mem_h = GenHandle::from_raw_handle(memory);
+        if !mem_h.matches_kind(HandleKind::DeviceMemory) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let (mem_ptr, mem_size, ahb_planes, ahb_plane_count, ahb_stride_pixels, mem_uncached_ext) = {
             let mems = dev.pools.memories.lock().unpoisoned();
             let Some(m) = mems.get(mem_h.slot(), mem_h.generation()) else {
@@ -2342,6 +2355,9 @@ impl VrooomDriver {
             )
         };
         let img_h = GenHandle::from_raw_handle(image);
+        if !img_h.matches_kind(HandleKind::Image) {
+            return sys::VK_ERROR_INITIALIZATION_FAILED;
+        }
         let mut imgs = dev.pools.images.lock().unpoisoned();
         let Some(img) = imgs.get_mut(img_h.slot(), img_h.generation()) else {
             return sys::VK_ERROR_INITIALIZATION_FAILED;

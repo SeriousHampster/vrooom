@@ -167,9 +167,8 @@ Planned clean-room architectural improvements for `v0.2.0` (maintaining 0 SIMD `
 1. **Further Large-Shader Cranelift Optimization (DXVK / 100K+ Instruction Shaders)**:
    - Emit real scalar jumps for uniform branches and `OpSwitch` when all active lanes agree, and hoist lane-uniform buffer/descriptor loads out of per-strip loops (building on the `v0.1.1-dev` block-local SSA, `LocalStorage::Slot`, branchless guarded load, and `CallConv::Tail` helper outlining foundations).
    - Accelerate portable FP16 loads/stores (e.g., compact LUT / ~10-op branchless rounding) and single-instruction exact `NMin`/`NMax` lowering where IEEE/Vulkan semantics match across x86-64 and AArch64.
-2. **Bindless & High-Frequency Descriptor / Texture Throughput**:
-   - Portable `fearless_simd` multi-texel bindless texture sampling with wave-hoisted sampler/image setup cached on the shader stack.
-   - Sparse descriptor-set storage for large descriptor arrays (storing only populated slots and updating in place without O(capacity) copies or scans).
+2. **Further Bindless & Texture Throughput**:
+   - Wave-hoisted sampler/image setup cached on the shader stack for dynamic descriptor-indexed and descriptor-buffer sampling (building on the `v0.1.1-dev` 128 B/64 B pure-POD ABI, 2-level paged CoW storage, uniformity-aware bindless JIT, and portable `fearless_simd` dynamic quad/wave texture dispatch).
 3. **Raster, ROP & Scheduler Fast Paths**:
    - Solid-fill tile fast path (shade once and copy first finished tile) and masked whole-tile SIMD blending for partially covered tiles.
    - Adaptive idle worker spin-count tuning (reducing idle CPU burn and wakeup latency without regressing peak throughput) and long-run `JitArenaPool` / `SamplerHelperCache` LRU hygiene.

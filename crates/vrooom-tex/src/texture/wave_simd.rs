@@ -3613,8 +3613,8 @@ pub(super) unsafe fn sample_quad_rgba8_soa_dispatch<
             mw: i32,
             mh: i32,
             stride: usize,
-            addr_u: u32,
-            addr_v: u32,
+            addr_u: u8,
+            addr_v: u8,
             u: &[f32; 4],
             v: &[f32; 4],
         ) -> [[f32; 4]; 4] {

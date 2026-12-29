@@ -2915,3 +2915,96 @@ fn phase2_dynamic_quad_and_wave_dispatch_matches_reference() {
         assert_eq!(req_dyn.data[ch][..4], req_fb.data[ch][..4]);
     }
 }
+
+#[test]
+fn sanitize_db_image_clamps_forged_buffer_view_and_preserves_ahb_3plane_and_2x_msaa() {
+    let mut mem = [0xFFu8; 256];
+    let base = mem.as_mut_ptr();
+    let allow_all =
+        |ptr: u64, size: u64| ptr >= base as u64 && ptr.saturating_add(size) <= (base as u64) + 256;
+
+    // 1. Forged VIEW_TYPE_BUFFER with width/height = u32::MAX must clamp cleanly and never
+    //    panic when sampled as R16G16_SFLOAT.
+    let mut forged = DescriptorImageBinding::default();
+    forged.ptr = base;
+    forged.size = 16;
+    forged.view_type = crate::abi::VIEW_TYPE_BUFFER;
+    forged.width = u32::MAX;
+    forged.height = u32::MAX;
+    forged.depth = u32::MAX;
+    forged.format = VK_FORMAT_R16G16_SFLOAT;
+    let san = unsafe { crate::texture::sanitize_db_image_copy(&forged, allow_all) }
+        .expect("valid backing range");
+    assert_eq!(san.width, 4); // 16 bytes / 4 bpp
+    assert_eq!(san.height, 1);
+    assert_eq!(san.depth, 1);
+
+    let mut samp = DescriptorSamplerBinding::default();
+    samp.address_u = 2; // CLAMP_TO_EDGE
+    samp.address_v = 2;
+    let mut out = [0.0f32; 16];
+    unsafe {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &san,
+            &samp,
+            [0.5; 4].as_ptr(),
+            [0.5; 4].as_ptr(),
+            [0.0; 4].as_ptr(),
+            SAMPLE_FLAG_EXPLICIT_LOD,
+            out.as_mut_ptr(),
+        );
+    }
+
+    // 2. 2× MSAA sample count must be preserved (not coerced to 4×).
+    let mut ms2 = DescriptorImageBinding::default();
+    ms2.ptr = base;
+    ms2.size = 64;
+    ms2.width = 2;
+    ms2.height = 2;
+    ms2.depth = 1;
+    ms2.samples = 2;
+    ms2.format = VK_FORMAT_R8G8B8A8_UNORM;
+    let san_ms2 =
+        unsafe { crate::texture::sanitize_db_image_copy(&ms2, allow_all) }.expect("2x MSAA valid");
+    assert_eq!(san_ms2.samples, 2);
+
+    // 3. Android AHB 3-lockPlane NV12 (chroma_flags planes=3) preserves Cr plane pointer,
+    //    and interleaved single-plane chroma view preserves plane0_pixel_stride > bpp.
+    let mut ahb_nv12 = DescriptorImageBinding::default();
+    ahb_nv12.ptr = base;
+    ahb_nv12.size = 64;
+    ahb_nv12.width = 4;
+    ahb_nv12.height = 4;
+    ahb_nv12.depth = 1;
+    ahb_nv12.format = crate::ycbcr::VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    ahb_nv12.chroma_flags = (3 << 2) | 0x3 | crate::abi::IMG_CHROMA_UNCACHED_RO;
+    unsafe {
+        ahb_nv12.aux.ycbcr.plane_ptrs = [base.add(64), base.add(128)];
+        ahb_nv12.aux.ycbcr.plane_sizes = [64, 64];
+        ahb_nv12.aux.ycbcr.plane_strides = [4, 4];
+        ahb_nv12.aux.ycbcr.plane_pixel_strides = [2, 2];
+    }
+    let san_nv12 = unsafe { crate::texture::sanitize_db_image_copy(&ahb_nv12, allow_all) }
+        .expect("3-lockPlane NV12 valid");
+    assert_eq!(
+        san_nv12.chroma_flags & crate::abi::IMG_CHROMA_UNCACHED_RO,
+        0
+    );
+    assert_eq!((san_nv12.chroma_flags >> 2) & 0x3, 3);
+    unsafe {
+        assert_eq!(san_nv12.aux.ycbcr.plane_ptrs[1], base.add(128));
+        assert_eq!(san_nv12.aux.ycbcr.plane_sizes[1], 64);
+    }
+
+    let mut interleaved = DescriptorImageBinding::default();
+    interleaved.ptr = base;
+    interleaved.size = 64;
+    interleaved.width = 4;
+    interleaved.height = 4;
+    interleaved.depth = 1;
+    interleaved.format = VK_FORMAT_R8_UNORM;
+    interleaved.plane0_pixel_stride = 2;
+    let san_il = unsafe { crate::texture::sanitize_db_image_copy(&interleaved, allow_all) }
+        .expect("interleaved R8 valid");
+    assert_eq!(san_il.plane0_pixel_stride, 2);
+}

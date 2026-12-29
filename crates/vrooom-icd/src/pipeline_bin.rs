@@ -31,8 +31,8 @@ pub const GLOBAL_PIPELINE_BINARY_KEY: [u8; 32] = if cfg!(target_arch = "aarch64"
 } else {
     *b"VROOOM-PIPEBIN-X86_64--CL136-V09"
 };
-const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
-const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG8";
+pub(crate) const MAGIC_COMPUTE: &[u8; 8] = b"VROOMBC5";
+pub(crate) const MAGIC_GRAPHICS: &[u8; 8] = b"VROOMBG8";
 
 pub fn hash_256(tag: &[u8], payload: &[u8]) -> [u8; 32] {
     vrooom_jit::sha256_tagged(tag, payload)
@@ -298,19 +298,39 @@ impl<'a> BinReader<'a> {
                 return None;
             }
             let mut bindings = Vec::with_capacity(nb);
+            let mut prev_vk_binding: Option<u32> = None;
             for _ in 0..nb {
                 let vk_binding = self.u32()?;
+                if prev_vk_binding.is_some_and(|prev| vk_binding <= prev) {
+                    return None;
+                }
+                prev_vk_binding = Some(vk_binding);
                 let byte_offset = self.u64()?;
                 let stride = self.u32()?;
                 let count = self.u32()?;
                 let flags = self.u8()?;
+                if (flags & !0x0F) != 0 {
+                    return None;
+                }
                 let imm_sampler_base = self.u32()?;
+                let is_inline_ubo = (flags & 1) != 0;
+                if !byte_offset.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT)
+                    || !(stride as u64).is_multiple_of(8)
+                {
+                    return None;
+                }
+                if is_inline_ubo {
+                    byte_offset.checked_add(count as u64)?;
+                } else {
+                    let span = (count as u64).checked_mul(stride as u64)?;
+                    byte_offset.checked_add(span)?;
+                }
                 bindings.push(vrooom_jit::DbBindingDesc {
                     vk_binding,
                     byte_offset,
                     stride,
                     count,
-                    is_inline_ubo: (flags & 1) != 0,
+                    is_inline_ubo,
                     is_combined: (flags & 2) != 0,
                     is_accel_struct: (flags & 4) != 0,
                     has_imm_samplers: (flags & 8) != 0,
@@ -353,12 +373,61 @@ impl<'a> BinReader<'a> {
                         SAMP_SZ,
                     );
                 }
+                // Sanitize float fields so crafted pipeline binaries can never trigger NaN
+                // clamp panics on sampler LOD or anisotropy bounds.
+                sb.max_anisotropy = if sb.max_anisotropy.is_finite() {
+                    sb.max_anisotropy.clamp(1.0, 16.0)
+                } else {
+                    1.0
+                };
+                if !sb.mip_lod_bias.is_finite() {
+                    sb.mip_lod_bias = 0.0;
+                }
+                if !sb.min_lod.is_finite() {
+                    sb.min_lod = 0.0;
+                }
+                if !sb.max_lod.is_finite() {
+                    sb.max_lod = 1000.0;
+                }
+                if sb.max_lod < sb.min_lod {
+                    sb.max_lod = sb.min_lod;
+                }
                 v.push(sb);
             }
             *slot = Some(std::sync::Arc::from(v));
         }
         Some(out)
     }
+}
+
+/// Cross-check that every non-embedded DB binding declaring `has_imm_samplers` has its
+/// `[imm_sampler_base, imm_sampler_base + count)` slice inside `db_imm[set]`.
+fn validate_db_layout_imm_samplers(
+    db_layout: Option<&vrooom_jit::DbPipelineLayoutDesc>,
+    db_imm: &[Option<std::sync::Arc<[vrooom_jit::DescriptorSamplerBinding]>>;
+         vrooom_jit::MAX_DESCRIPTOR_SETS],
+) -> bool {
+    let Some(dl) = db_layout else {
+        return true;
+    };
+    for (s, set_opt) in dl.sets.iter().enumerate() {
+        let Some(set) = set_opt else {
+            continue;
+        };
+        if set.is_embedded_samplers {
+            continue;
+        }
+        let imm_len = db_imm[s].as_ref().map_or(0usize, |a| a.len());
+        for b in &set.bindings {
+            if b.has_imm_samplers {
+                let end = (b.imm_sampler_base as usize).checked_add(b.count as usize);
+                if end.is_none_or(|e| e > imm_len) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub type ComputeBinaryData = (
@@ -444,6 +513,9 @@ pub fn deserialize_compute_binary(data: &[u8]) -> Option<ComputeBinaryData> {
     let db_layout = r.db_layout()?;
     let db_imm = r.db_imm_samplers()?;
     r.finish()?;
+    if !validate_db_layout_imm_samplers(db_layout.as_deref(), &db_imm) {
+        return None;
+    }
     Some((
         words,
         entry_name,
@@ -777,6 +849,9 @@ pub fn deserialize_graphics_binary(data: &[u8]) -> Option<GraphicsPipelineLibrar
     part.db_layout = r.db_layout()?;
     part.db_immutable_samplers = r.db_imm_samplers()?;
     r.finish()?;
+    if !validate_db_layout_imm_samplers(part.db_layout.as_deref(), &part.db_immutable_samplers) {
+        return None;
+    }
     Some(part)
 }
 

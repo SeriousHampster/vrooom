@@ -458,9 +458,10 @@ pub(super) fn wrap_texel_coord(i: i32, size: i32, mode: u8) -> Option<i32> {
     match mode {
         VK_SAMPLER_ADDRESS_MODE_REPEAT => Some(i.rem_euclid(size)),
         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT => {
-            let period = size * 2;
-            let r = i.rem_euclid(period);
-            Some(if r < size { r } else { period - 1 - r })
+            let s64 = size as i64;
+            let period = s64 * 2;
+            let r = (i as i64).rem_euclid(period);
+            Some((if r < s64 { r } else { period - 1 - r }) as i32)
         }
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE => Some(i.clamp(0, size - 1)),
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER => {

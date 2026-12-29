@@ -44,6 +44,11 @@ mod wsi;
 /// Entrypoints for out-of-workspace fuzzing harnesses (`fuzz/`).
 #[doc(hidden)]
 pub mod fuzz_probes {
+    /// Current `VK_KHR_pipeline_binary` compute & graphics binary header magics (exported so
+    /// `fuzz_binary_deserializers` stays locked in sync across format bumps).
+    pub const PIPELINE_BINARY_MAGIC_COMPUTE: &[u8; 8] = crate::pipeline_bin::MAGIC_COMPUTE;
+    pub const PIPELINE_BINARY_MAGIC_GRAPHICS: &[u8; 8] = crate::pipeline_bin::MAGIC_GRAPHICS;
+
     /// Exercise `VK_KHR_pipeline_binary` compute and graphics deserializers on arbitrary bytes.
     pub fn probe_pipeline_binary(data: &[u8]) {
         let _ = crate::pipeline_bin::deserialize_compute_binary(data);
@@ -269,7 +274,7 @@ pub const VROOOM_PIPELINE_CACHE_UUID: [u8; 16] = [
     VROOOM_DRIVER_VERSION_PATCH as u8,
     b'B',
     b'0',
-    b'8',
+    b'9',
 ];
 /// Google PCI-SIG vendor ID (distinct from SwiftShader's 0xC0DE deviceID and Mesa's 0x10005,
 /// preventing Chromium from matching ancient Mesa `< 19.3.5` GPU driver bug workarounds against

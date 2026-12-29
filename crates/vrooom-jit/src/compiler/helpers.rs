@@ -65,7 +65,9 @@ pub(super) struct MathHelperIds {
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncId,
     #[cfg(feature = "hardened")]
-    pub(super) hardened_validate_buf_desc: FuncId,
+    pub(super) hardened_load_db_buf: FuncId,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_as: FuncId,
     pub(super) sample_2d_db: FuncId,
     pub(super) sample_2d_nu_db: FuncId,
     pub(super) sample_wave_db: FuncId,
@@ -129,7 +131,9 @@ pub(super) struct MathHelperRefs {
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncRef,
     #[cfg(feature = "hardened")]
-    pub(super) hardened_validate_buf_desc: FuncRef,
+    pub(super) hardened_load_db_buf: FuncRef,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_load_db_as: FuncRef,
     pub(super) sample_2d_db: FuncRef,
     pub(super) sample_2d_nu_db: FuncRef,
     pub(super) sample_wave_db: FuncRef,
@@ -570,14 +574,21 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
 
     // `VK_EXT_descriptor_buffer` pointer-based runtime helpers.
     #[cfg(feature = "hardened")]
-    let hardened_validate_buf_desc = {
-        let mut sig = Signature::new(cc);
-        sig.params.push(AbiParam::new(types::I64));
-        sig.params.push(AbiParam::new(types::I64));
-        sig.returns.push(AbiParam::new(types::I64));
-        module
-            .declare_function("vrooom_hardened_validate_buf_desc", Linkage::Import, &sig)
-            .map_err(|e| CompileError::Cranelift(e.to_string()))?
+    let (hardened_load_db_buf, hardened_load_db_as) = {
+        let mut buf_sig = Signature::new(cc);
+        buf_sig.params.push(AbiParam::new(ptr_ty));
+        buf_sig.params.push(AbiParam::new(ptr_ty));
+        buf_sig.returns.push(AbiParam::new(types::I64));
+        let f_buf = module
+            .declare_function("vrooom_hardened_load_db_buf", Linkage::Import, &buf_sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        let mut as_sig = Signature::new(cc);
+        as_sig.params.push(AbiParam::new(ptr_ty));
+        as_sig.returns.push(AbiParam::new(types::I64));
+        let f_as = module
+            .declare_function("vrooom_hardened_load_db_as", Linkage::Import, &as_sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+        (f_buf, f_as)
     };
     let mut sample_2d_db_sig = Signature::new(cc);
     for _ in 0..5 {
@@ -760,7 +771,9 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         #[cfg(feature = "hardened")]
         hardened_check_as,
         #[cfg(feature = "hardened")]
-        hardened_validate_buf_desc,
+        hardened_load_db_buf,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_as,
         sample_2d_db,
         sample_2d_nu_db,
         sample_wave_db,
@@ -837,8 +850,9 @@ pub(super) fn import_math_helpers(
     #[cfg(feature = "hardened")]
     let hardened_check_as = module.declare_func_in_func(ids.hardened_check_as, func);
     #[cfg(feature = "hardened")]
-    let hardened_validate_buf_desc =
-        module.declare_func_in_func(ids.hardened_validate_buf_desc, func);
+    let hardened_load_db_buf = module.declare_func_in_func(ids.hardened_load_db_buf, func);
+    #[cfg(feature = "hardened")]
+    let hardened_load_db_as = module.declare_func_in_func(ids.hardened_load_db_as, func);
     let sample_2d_db = module.declare_func_in_func(ids.sample_2d_db, func);
     let sample_2d_nu_db = module.declare_func_in_func(ids.sample_2d_nu_db, func);
     let sample_wave_db = module.declare_func_in_func(ids.sample_wave_db, func);
@@ -900,7 +914,9 @@ pub(super) fn import_math_helpers(
         #[cfg(feature = "hardened")]
         hardened_check_as,
         #[cfg(feature = "hardened")]
-        hardened_validate_buf_desc,
+        hardened_load_db_buf,
+        #[cfg(feature = "hardened")]
+        hardened_load_db_as,
         sample_2d_db,
         sample_2d_nu_db,
         sample_wave_db,

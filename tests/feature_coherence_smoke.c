@@ -243,6 +243,70 @@ static int check_multi_draw_limit(VkPhysicalDevice gpu) {
     return failures;
 }
 
+static int check_descriptor_limits(VkPhysicalDevice gpu) {
+    int failures = 0;
+
+    // Descriptor indexing: UpdateAfterBind uniform buffer limits must match between driver and layer.
+    VkPhysicalDeviceDescriptorIndexingProperties di_drv = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+    };
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT db_drv = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT,
+        .pNext = &di_drv,
+    };
+    VkPhysicalDeviceProperties2 q = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &db_drv,
+    };
+    vkGetPhysicalDeviceProperties2(gpu, &q);
+
+    VkPhysicalDeviceDescriptorIndexingProperties di_clamped;
+    memset(&di_clamped, 0xFF, sizeof(di_clamped));
+    di_clamped.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+    di_clamped.pNext = NULL;
+    clamp_properties_pnext(&di_clamped);
+    if (di_clamped.maxPerStageDescriptorUpdateAfterBindUniformBuffers !=
+        di_drv.maxPerStageDescriptorUpdateAfterBindUniformBuffers) {
+        fprintf(stderr, "FAIL: maxPerStageDescriptorUpdateAfterBindUniformBuffers: compat=%u driver=%u\n",
+                di_clamped.maxPerStageDescriptorUpdateAfterBindUniformBuffers,
+                di_drv.maxPerStageDescriptorUpdateAfterBindUniformBuffers);
+        ++failures;
+    }
+    if (di_clamped.maxDescriptorSetUpdateAfterBindUniformBuffers !=
+        di_drv.maxDescriptorSetUpdateAfterBindUniformBuffers) {
+        fprintf(stderr, "FAIL: maxDescriptorSetUpdateAfterBindUniformBuffers: compat=%u driver=%u\n",
+                di_clamped.maxDescriptorSetUpdateAfterBindUniformBuffers,
+                di_drv.maxDescriptorSetUpdateAfterBindUniformBuffers);
+        ++failures;
+    }
+
+    VkPhysicalDeviceDescriptorBufferPropertiesEXT db_clamped;
+    memset(&db_clamped, 0, sizeof(db_clamped));
+    db_clamped.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+    db_clamped.pNext = NULL;
+    db_clamped.maxDescriptorBufferBindings = UINT32_MAX;
+    db_clamped.maxResourceDescriptorBufferBindings = UINT32_MAX;
+    db_clamped.maxSamplerDescriptorBufferBindings = UINT32_MAX;
+    db_clamped.maxEmbeddedImmutableSamplerBindings = UINT32_MAX;
+    db_clamped.maxEmbeddedImmutableSamplers = UINT32_MAX;
+    db_clamped.descriptorBufferAddressSpaceSize = UINT64_MAX;
+    db_clamped.combinedImageSamplerDescriptorSingleArray = VK_TRUE;
+    db_clamped.bufferlessPushDescriptors = VK_TRUE;
+    clamp_properties_pnext(&db_clamped);
+    if (db_clamped.maxDescriptorBufferBindings != db_drv.maxDescriptorBufferBindings ||
+        db_clamped.maxEmbeddedImmutableSamplers != db_drv.maxEmbeddedImmutableSamplers ||
+        db_clamped.descriptorBufferAddressSpaceSize != db_drv.descriptorBufferAddressSpaceSize) {
+        fprintf(stderr,
+                "FAIL: descriptor_buffer limits mismatch: compat=(%u,%u,%llu) driver=(%u,%u,%llu)\n",
+                db_clamped.maxDescriptorBufferBindings, db_clamped.maxEmbeddedImmutableSamplers,
+                (unsigned long long)db_clamped.descriptorBufferAddressSpaceSize,
+                db_drv.maxDescriptorBufferBindings, db_drv.maxEmbeddedImmutableSamplers,
+                (unsigned long long)db_drv.descriptorBufferAddressSpaceSize);
+        ++failures;
+    }
+    return failures;
+}
+
 static int check_extensions(VkPhysicalDevice gpu) {
     uint32_t count = 0;
     if (vkEnumerateDeviceExtensionProperties(gpu, NULL, &count, NULL) != VK_SUCCESS) return 1;
@@ -303,8 +367,8 @@ int main(void) {
         return 0;
     }
 
-    const int failures =
-        check_features(gpu) + check_multi_draw_limit(gpu) + check_extensions(gpu);
+    const int failures = check_features(gpu) + check_multi_draw_limit(gpu) +
+                         check_descriptor_limits(gpu) + check_extensions(gpu);
     vkDestroyInstance(instance, NULL);
     if (failures) {
         fprintf(stderr, "FAIL: %d feature coherence mismatch(es)\n", failures);

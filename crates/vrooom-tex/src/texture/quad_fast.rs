@@ -2360,7 +2360,13 @@ unsafe fn sample_quad_compressed_8bit_soa_cached<const CODEC: u8, const SRGB: bo
     } else {
         base_off
     };
-    if !dims_ok || block_bytes < req_bytes || plane_end > img.size || img.ptr.is_null() {
+    if !dims_ok
+        || mw <= 0
+        || mh <= 0
+        || block_bytes < req_bytes
+        || plane_end > img.size
+        || img.ptr.is_null()
+    {
         let c = robust_oob_texel_unswizzled(img, false);
         return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }
@@ -2697,7 +2703,13 @@ unsafe fn sample_quad_astc_unorm_soa_cached(
     let astc_ok = crate::astc::astc_ldr_info(fmt).is_some_and(|(ebw, ebh, _)| {
         ebw as u32 == bw && ebh as u32 == bh && bw.saturating_mul(bh) <= 144
     });
-    if !astc_ok || block_bytes < 16 || plane_end > img.size || img.ptr.is_null() {
+    if !astc_ok
+        || mw <= 0
+        || mh <= 0
+        || block_bytes < 16
+        || plane_end > img.size
+        || img.ptr.is_null()
+    {
         let c = robust_oob_texel_unswizzled(img, false);
         return [[c[0]; 4], [c[1]; 4], [c[2]; 4], [c[3]; 4]];
     }

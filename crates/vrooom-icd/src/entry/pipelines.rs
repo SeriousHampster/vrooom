@@ -813,16 +813,20 @@ pub(crate) unsafe fn compute_pipeline_key_from_create_info(
                 let (binding_remap, db_layout, db_imm) = {
                     let pl_h = GenHandle::from_raw_handle(ci.layout);
                     let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                    if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
-                        if is_db {
-                            let (dl, imm) = pl.build_db_layout_and_samplers();
-                            (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                    if pl_h.matches_kind(HandleKind::PipelineLayout) {
+                        if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
+                            if is_db {
+                                let (dl, imm) = pl.build_db_layout_and_samplers();
+                                (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                            } else {
+                                (
+                                    pl.binding_remap.clone(),
+                                    None,
+                                    core::array::from_fn(|_| None),
+                                )
+                            }
                         } else {
-                            (
-                                pl.binding_remap.clone(),
-                                None,
-                                core::array::from_fn(|_| None),
-                            )
+                            (Vec::new(), None, core::array::from_fn(|_| None))
                         }
                     } else {
                         (Vec::new(), None, core::array::from_fn(|_| None))
@@ -1702,16 +1706,20 @@ impl VrooomDriver {
                 let (binding_remap, db_layout, db_imm) = {
                     let pl_h = GenHandle::from_raw_handle(ci.layout);
                     let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
-                    if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
-                        if is_db {
-                            let (dl, imm) = pl.build_db_layout_and_samplers();
-                            (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                    if pl_h.matches_kind(HandleKind::PipelineLayout) {
+                        if let Some(pl) = pls.get(pl_h.slot(), pl_h.generation()) {
+                            if is_db {
+                                let (dl, imm) = pl.build_db_layout_and_samplers();
+                                (pl.binding_remap.clone(), Some(Arc::new(dl)), imm)
+                            } else {
+                                (
+                                    pl.binding_remap.clone(),
+                                    None,
+                                    core::array::from_fn(|_| None),
+                                )
+                            }
                         } else {
-                            (
-                                pl.binding_remap.clone(),
-                                None,
-                                core::array::from_fn(|_| None),
-                            )
+                            (Vec::new(), None, core::array::from_fn(|_| None))
                         }
                     } else {
                         (Vec::new(), None, core::array::from_fn(|_| None))
@@ -2391,6 +2399,10 @@ impl VrooomDriver {
             };
         } else if !ci.pipeline.is_null() {
             let ph = GenHandle::from_raw_handle(ci.pipeline);
+            if !ph.matches_kind(HandleKind::Pipeline) {
+                out.pipelineBinaryCount = 0;
+                return sys::VK_PIPELINE_BINARY_MISSING_KHR;
+            }
             let pipes = dev.pools.pipelines.lock().unpoisoned();
             let Some(ps) = pipes.get(ph.slot(), ph.generation()) else {
                 out.pipelineBinaryCount = 0;

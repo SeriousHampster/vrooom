@@ -2644,6 +2644,50 @@ impl<'a> WaveLowerer<'a> {
 
     /// Load `(base_ptr, size_u64)` for a `VK_EXT_descriptor_buffer` buffer / inline-UBO / AS
     /// binding at element index `elem_idx_i32`.
+    /// Load an 8-byte `VK_EXT_descriptor_buffer` acceleration structure pointer (used for both
+    /// explicit `ACCELERATION_STRUCTURE_KHR` and `VK_DESCRIPTOR_TYPE_MUTABLE_EXT` bindings
+    /// loaded as `OpTypeAccelerationStructureKHR`).
+    pub(super) fn load_db_accel_struct_ptr(
+        &mut self,
+        set: u32,
+        vk_binding: u32,
+        elem_idx_i32: Value,
+    ) -> Value {
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
+            return zero_ptr;
+        };
+        let (elem_addr, ok) = self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_AS as u64);
+        #[cfg(feature = "hardened")]
+        {
+            let safe_ptr = self.fb.ins().select(ok, elem_addr, zero_ptr);
+            let call = self
+                .fb
+                .ins()
+                .call(self.math.hardened_load_db_as, &[safe_ptr]);
+            let checked = self.fb.inst_results(call)[0];
+            if self.ptr_ty == types::I64 {
+                checked
+            } else {
+                self.fb.ins().ireduce(self.ptr_ty, checked)
+            }
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let empty_ptr = self
+                .fb
+                .ins()
+                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+            let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
+            let raw_as = self
+                .fb
+                .ins()
+                .load(self.ptr_ty, MemFlagsData::new(), safe_ptr, 0);
+            self.fb.ins().select(ok, raw_as, zero_ptr)
+        }
+    }
+
+    /// Load `(base_ptr, size_u64)` for a `VK_EXT_descriptor_buffer` binding element.
     pub(super) fn load_db_buffer_base_and_size(
         &mut self,
         set: u32,
@@ -2694,76 +2738,58 @@ impl<'a> WaveLowerer<'a> {
             );
         }
         if b.is_accel_struct {
-            let (elem_addr, ok) =
-                self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_AS as u64);
-            let empty_ptr = self
-                .fb
-                .ins()
-                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
-            let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
-            let raw_as = self
-                .fb
-                .ins()
-                .load(self.ptr_ty, MemFlagsData::new(), safe_ptr, 0);
-            #[allow(unused_mut)]
-            let mut as_ptr = self.fb.ins().select(ok, raw_as, zero_ptr);
-            #[cfg(feature = "hardened")]
-            {
-                let as_u64 = if self.ptr_ty == types::I64 {
-                    as_ptr
-                } else {
-                    self.fb.ins().uextend(types::I64, as_ptr)
-                };
-                let call = self.fb.ins().call(self.math.hardened_check_as, &[as_u64]);
-                let checked = self.fb.inst_results(call)[0];
-                as_ptr = if self.ptr_ty == types::I64 {
-                    checked
-                } else {
-                    self.fb.ins().ireduce(self.ptr_ty, checked)
-                };
-            }
+            let as_ptr = self.load_db_accel_struct_ptr(set, vk_binding, elem_idx_i32);
             return (as_ptr, zero_64);
         }
         let (elem_addr, ok) =
             self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_BUFFER as u64);
-        let empty_ptr = self
-            .fb
-            .ins()
-            .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
-        let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
-        let raw_ptr = self.fb.ins().load(
-            self.ptr_ty,
-            MemFlagsData::new(),
-            safe_ptr,
-            offset_of!(DescriptorBufferBinding, ptr) as i32,
-        );
-        let raw_size = self.fb.ins().load(
-            types::I64,
-            MemFlagsData::new(),
-            safe_ptr,
-            offset_of!(DescriptorBufferBinding, size) as i32,
-        );
-        let base_ptr = self.fb.ins().select(ok, raw_ptr, zero_ptr);
         #[cfg(feature = "hardened")]
         {
-            let ptr_u64 = if self.ptr_ty == types::I64 {
-                base_ptr
-            } else {
-                self.fb.ins().uextend(types::I64, base_ptr)
-            };
+            let safe_ptr = self.fb.ins().select(ok, elem_addr, zero_ptr);
+            let out_slot_ptr = self
+                .fb
+                .ins()
+                .stack_addr(self.ptr_ty, self.db_buf_out_slot, 0);
             let call = self
                 .fb
                 .ins()
-                .call(self.math.hardened_validate_buf_desc, &[ptr_u64, raw_size]);
+                .call(self.math.hardened_load_db_buf, &[safe_ptr, out_slot_ptr]);
             let val_size = self.fb.inst_results(call)[0];
+            let raw_ptr64 =
+                self.fb
+                    .ins()
+                    .load(types::I64, MemFlagsData::trusted(), out_slot_ptr, 0);
+            let loaded_ptr = if self.ptr_ty == types::I64 {
+                raw_ptr64
+            } else {
+                self.fb.ins().ireduce(self.ptr_ty, raw_ptr64)
+            };
             let sz_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, val_size, 0);
             let eff_ok = self.fb.ins().band(ok, sz_nz);
-            let out_ptr = self.fb.ins().select(eff_ok, base_ptr, zero_ptr);
+            let out_ptr = self.fb.ins().select(eff_ok, loaded_ptr, zero_ptr);
             let out_sz = self.fb.ins().select(eff_ok, val_size, zero_64);
             (out_ptr, out_sz)
         }
         #[cfg(not(feature = "hardened"))]
         {
+            let empty_ptr = self
+                .fb
+                .ins()
+                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+            let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
+            let raw_ptr = self.fb.ins().load(
+                self.ptr_ty,
+                MemFlagsData::new(),
+                safe_ptr,
+                offset_of!(DescriptorBufferBinding, ptr) as i32,
+            );
+            let raw_size = self.fb.ins().load(
+                types::I64,
+                MemFlagsData::new(),
+                safe_ptr,
+                offset_of!(DescriptorBufferBinding, size) as i32,
+            );
+            let base_ptr = self.fb.ins().select(ok, raw_ptr, zero_ptr);
             let max_range = self.fb.ins().iconst(types::I64, u32::MAX as i64);
             let clamped_size = self.fb.ins().umin(raw_size, max_range);
             let ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);

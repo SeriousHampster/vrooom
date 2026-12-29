@@ -146,19 +146,29 @@ impl<'a> WaveLowerer<'a> {
                 self.spv.types.get(&pointee_ty),
                 Some(SpirvType::AccelerationStructureKHR)
             ) {
+                let is_db = self.is_db_set(set);
                 let ptrs = if let Some(dv) = dyn_binding {
                     let dyn_v = self.fb.use_var(dv);
                     let mut out = Vec::with_capacity(4);
                     for lane in 0..4u8 {
                         let b_lane = self.fb.ins().extractlane(dyn_v, lane);
-                        let (base_ptr, _) =
-                            self.load_buffer_base_and_size_for_binding_idx(set, binding, b_lane);
+                        let base_ptr = if is_db {
+                            self.load_db_accel_struct_ptr(set, binding, b_lane)
+                        } else {
+                            self.load_buffer_base_and_size_for_binding_idx(set, binding, b_lane)
+                                .0
+                        };
                         out.push(base_ptr);
                     }
                     out
                 } else {
-                    let (base_ptr, _) =
-                        self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
+                    let base_ptr = if is_db {
+                        let idx_c = self.fb.ins().iconst(types::I32, arr_elem as i64);
+                        self.load_db_accel_struct_ptr(set, binding, idx_c)
+                    } else {
+                        self.load_buffer_base_and_size_elem(set, binding, arr_elem, None)
+                            .0
+                    };
                     vec![base_ptr; 4]
                 };
                 self.define_ssa(res_id, res_ty, SimdVal::Vector(ptrs));

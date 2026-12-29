@@ -221,9 +221,87 @@ def render_pass_scope_expr(scope: CommandScope) -> str:
     return "RenderPassScope::None"
 
 
-def cmd_gate_expr(cmd) -> str:
+def _parse_depends_expr(expr: str) -> str:
+    """Convert a vk.xml `depends` boolean expression (`,` = OR, `+` = AND, `(...)`) into Rust."""
+    tokens = re.findall(r"[(),+]|[A-Za-z0-9_]+", expr)
+    pos = 0
+
+    def parse_or() -> str:
+        nonlocal pos
+        parts = [parse_and()]
+        while pos < len(tokens) and tokens[pos] == ",":
+            pos += 1
+            parts.append(parse_and())
+        return parts[0] if len(parts) == 1 else "(" + " || ".join(parts) + ")"
+
+    def parse_and() -> str:
+        nonlocal pos
+        parts = [parse_atom()]
+        while pos < len(tokens) and tokens[pos] == "+":
+            pos += 1
+            parts.append(parse_atom())
+        return parts[0] if len(parts) == 1 else "(" + " && ".join(parts) + ")"
+
+    def parse_atom() -> str:
+        nonlocal pos
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            inner = parse_or()
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            return inner
+        pos += 1
+        if tok in VERSION_MAP:
+            maj, min_ = VERSION_MAP[tok]
+            return f"api_version >= vk_make_api_version(0, {maj}, {min_}, 0)"
+        if tok == "VK_VERSION_1_0":
+            return "true"
+        return f'has_ext("{tok}")'
+
+    return parse_or()
+
+
+def cmd_gate_expr(cmd, vk_extensions: dict) -> str:
     """Emit a Rust boolean expression checking whether a command is enabled by API version or extensions."""
     checks: list[str] = []
+    if cmd.definingRequirements:
+        for owner, dep in cmd.definingRequirements.items():
+            if owner == "VK_VERSION_1_0":
+                if not dep:
+                    return "true"
+                checks.append(_parse_depends_expr(dep))
+                continue
+            if owner in VERSION_MAP:
+                maj, min_ = VERSION_MAP[owner]
+                owner_expr = f"api_version >= vk_make_api_version(0, {maj}, {min_}, 0)"
+            else:
+                owner_expr = f'has_ext("{owner}")'
+                # Canonical (non-alias) extension commands gated on another extension via
+                # `<require depends="...">` (e.g. VK_KHR_maintenance6's *2EXT descriptor-buffer
+                # commands) remain available when the owner extension is promoted to core Vulkan.
+                ext_obj = vk_extensions.get(owner)
+                if (
+                    cmd.alias is None
+                    and dep
+                    and ext_obj is not None
+                    and ext_obj.promotedTo in VERSION_MAP
+                ):
+                    pmaj, pmin = VERSION_MAP[ext_obj.promotedTo]
+                    owner_expr = (
+                        f"(api_version >= vk_make_api_version(0, {pmaj}, {pmin}, 0) "
+                        f'|| has_ext("{owner}"))'
+                    )
+            if dep:
+                dep_expr = _parse_depends_expr(dep)
+                term = f"({owner_expr} && {dep_expr})"
+            else:
+                term = owner_expr
+            if term not in checks:
+                checks.append(term)
+        if checks:
+            return " || ".join(checks)
+
     if cmd.version is not None:
         vname = cmd.version.name
         if vname in VERSION_MAP:
@@ -420,7 +498,7 @@ class VrooomRustGenerator(BaseGenerator):
         ])
         for cmd in global_cmds:
             canon = self._canonical_cmd_name(cmd.name)
-            gate = cmd_gate_expr(cmd)
+            gate = cmd_gate_expr(cmd, self.vk.extensions)
             lines.append(
                 f'        "{cmd.name}" if {gate} => unsafe {{ as_pfn(trampoline_{canon}::<D> as *const core::ffi::c_void) }},'
             )
@@ -447,7 +525,7 @@ class VrooomRustGenerator(BaseGenerator):
         ])
         for cmd in non_global_cmds:
             canon = self._canonical_cmd_name(cmd.name)
-            gate = cmd_gate_expr(cmd)
+            gate = cmd_gate_expr(cmd, self.vk.extensions)
             lines.append(
                 f'        "{cmd.name}" if {gate} => unsafe {{ as_pfn(trampoline_{canon}::<D> as *const core::ffi::c_void) }},'
             )
@@ -470,7 +548,7 @@ class VrooomRustGenerator(BaseGenerator):
         ])
         for cmd in phys_cmds:
             canon = self._canonical_cmd_name(cmd.name)
-            gate = cmd_gate_expr(cmd)
+            gate = cmd_gate_expr(cmd, self.vk.extensions)
             lines.append(
                 f'        "{cmd.name}" if {gate} => unsafe {{ as_pfn(trampoline_{canon}::<D> as *const core::ffi::c_void) }},'
             )
@@ -493,7 +571,7 @@ class VrooomRustGenerator(BaseGenerator):
         ])
         for cmd in device_cmds:
             canon = self._canonical_cmd_name(cmd.name)
-            gate = cmd_gate_expr(cmd)
+            gate = cmd_gate_expr(cmd, self.vk.extensions)
             lines.append(
                 f'        "{cmd.name}" if {gate} => unsafe {{ as_pfn(trampoline_{canon}::<D> as *const core::ffi::c_void) }},'
             )

@@ -6379,10 +6379,10 @@ fn local_dyn_sibling_isolation_bitcast_width_ubo_readonly_and_dowhile_hdr_sg() {
 
 #[test]
 fn strided_linear_plane_view_static_image_fetch_write_gather_and_lod() {
-    // Static (set=0, binding<16) descriptors with `plane_pixel_strides[0] > bpp`
+    // Static (set=0, binding<16) descriptors with `plane0_pixel_stride > bpp`
     // (e.g. interleaved Cb/Cr plane views from multi-plane YCbCr / AHB) must bypass
     // JIT inline 2D fast paths so `imageLoad`, `imageStore`, `textureGather`, and
-    // `textureLod` (RG16F) step by `plane_pixel_strides[0]` without touching sibling bytes.
+    // `textureLod` (RG16F) step by `plane0_pixel_stride` without touching sibling bytes.
     let spv = compile_glsl(
         "comp",
         r#"

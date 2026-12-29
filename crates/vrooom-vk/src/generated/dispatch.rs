@@ -18600,28 +18600,44 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkQueuePresentKHR::<D> as *const core::ffi::c_void)
         },
         "vkGetDeviceGroupPresentCapabilitiesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetDeviceGroupPresentCapabilitiesKHR::<D> as *const core::ffi::c_void,
             )
         },
         "vkGetDeviceGroupSurfacePresentModesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetDeviceGroupSurfacePresentModesKHR::<D> as *const core::ffi::c_void,
             )
         },
         "vkGetPhysicalDevicePresentRectanglesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetPhysicalDevicePresentRectanglesKHR::<D> as *const core::ffi::c_void,
             )
         },
         "vkAcquireNextImage2KHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_swapchain"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe { as_pfn(trampoline_vkAcquireNextImage2KHR::<D> as *const core::ffi::c_void) },
         "vkGetPhysicalDeviceDisplayPropertiesKHR" if has_ext("VK_KHR_display") => unsafe {
             as_pfn(
@@ -18813,8 +18829,11 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkCmdPushDescriptorSet::<D> as *const core::ffi::c_void)
         },
         "vkCmdPushDescriptorSetWithTemplateKHR"
-            if has_ext("VK_KHR_push_descriptor")
-                || has_ext("VK_KHR_descriptor_update_template") =>
+            if (has_ext("VK_KHR_descriptor_update_template")
+                && has_ext("VK_KHR_push_descriptor"))
+                || (has_ext("VK_KHR_push_descriptor")
+                    && (api_version >= vk_make_api_version(0, 1, 1, 0)
+                        || has_ext("VK_KHR_descriptor_update_template"))) =>
         unsafe {
             as_pfn(trampoline_vkCmdPushDescriptorSetWithTemplate::<D> as *const core::ffi::c_void)
         },
@@ -19093,39 +19112,68 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdCopyQueryPoolResultsToMemoryKHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
             as_pfn(trampoline_vkCmdCopyQueryPoolResultsToMemoryKHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawIndirectCount2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdDrawIndirectCount2KHR::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdDrawIndexedIndirectCount2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawIndirectCount2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && (has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))) =>
+        unsafe { as_pfn(trampoline_vkCmdDrawIndirectCount2KHR::<D> as *const core::ffi::c_void) },
+        "vkCmdDrawIndexedIndirectCount2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && (has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawIndexedIndirectCount2KHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBeginConditionalRendering2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBeginConditionalRendering2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_conditional_rendering")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdBeginConditionalRendering2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBindTransformFeedbackBuffers2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBindTransformFeedbackBuffers2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkCmdBindTransformFeedbackBuffers2EXT::<D> as *const core::ffi::c_void,
             )
         },
-        "vkCmdBeginTransformFeedback2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBeginTransformFeedback2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdBeginTransformFeedback2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdEndTransformFeedback2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdEndTransformFeedback2EXT::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdDrawIndirectByteCount2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdEndTransformFeedback2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe { as_pfn(trampoline_vkCmdEndTransformFeedback2EXT::<D> as *const core::ffi::c_void) },
+        "vkCmdDrawIndirectByteCount2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawIndirectByteCount2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirect2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawMeshTasksIndirect2EXT"
+            if (has_ext("VK_KHR_device_address_commands") && has_ext("VK_EXT_mesh_shader")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirect2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCount2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCount2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && ((has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))
+                    && has_ext("VK_EXT_mesh_shader"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCount2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdWriteMarkerToMemoryAMD" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdWriteMarkerToMemoryAMD::<D> as *const core::ffi::c_void)
-        },
-        "vkCreateAccelerationStructure2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdWriteMarkerToMemoryAMD"
+            if (has_ext("VK_KHR_device_address_commands") && has_ext("VK_AMD_buffer_marker")) =>
+        unsafe { as_pfn(trampoline_vkCmdWriteMarkerToMemoryAMD::<D> as *const core::ffi::c_void) },
+        "vkCreateAccelerationStructure2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_KHR_acceleration_structure")) =>
+        unsafe {
             as_pfn(trampoline_vkCreateAccelerationStructure2KHR::<D> as *const core::ffi::c_void)
         },
         "vkCmdCopyBuffer2KHR" if has_ext("VK_KHR_copy_commands2") => unsafe {
@@ -19146,9 +19194,10 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdResolveImage2KHR" if has_ext("VK_KHR_copy_commands2") => unsafe {
             as_pfn(trampoline_vkCmdResolveImage2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdTraceRaysIndirect2KHR" if has_ext("VK_KHR_ray_tracing_maintenance1") => unsafe {
-            as_pfn(trampoline_vkCmdTraceRaysIndirect2KHR::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdTraceRaysIndirect2KHR"
+            if (has_ext("VK_KHR_ray_tracing_maintenance1")
+                && has_ext("VK_KHR_ray_tracing_pipeline")) =>
+        unsafe { as_pfn(trampoline_vkCmdTraceRaysIndirect2KHR::<D> as *const core::ffi::c_void) },
         "vkGetDeviceBufferMemoryRequirementsKHR" if has_ext("VK_KHR_maintenance4") => unsafe {
             as_pfn(trampoline_vkGetDeviceBufferMemoryRequirements::<D> as *const core::ffi::c_void)
         },
@@ -19222,16 +19271,26 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdPushConstants2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
             as_pfn(trampoline_vkCmdPushConstants2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdPushDescriptorSet2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
-            as_pfn(trampoline_vkCmdPushDescriptorSet2::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdPushDescriptorSetWithTemplate2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdPushDescriptorSet2KHR"
+            if (has_ext("VK_KHR_maintenance6") && has_ext("VK_KHR_push_descriptor")) =>
+        unsafe { as_pfn(trampoline_vkCmdPushDescriptorSet2::<D> as *const core::ffi::c_void) },
+        "vkCmdPushDescriptorSetWithTemplate2KHR"
+            if (has_ext("VK_KHR_maintenance6") && has_ext("VK_KHR_push_descriptor")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdPushDescriptorSetWithTemplate2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdSetDescriptorBufferOffsets2EXT" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdSetDescriptorBufferOffsets2EXT"
+            if ((api_version >= vk_make_api_version(0, 1, 4, 0)
+                || has_ext("VK_KHR_maintenance6"))
+                && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdSetDescriptorBufferOffsets2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"
+            if ((api_version >= vk_make_api_version(0, 1, 4, 0)
+                || has_ext("VK_KHR_maintenance6"))
+                && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT::<D>
                     as *const core::ffi::c_void,
@@ -19480,13 +19539,19 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkGetPhysicalDeviceDescriptorSizeEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
             as_pfn(trampoline_vkGetPhysicalDeviceDescriptorSizeEXT::<D> as *const core::ffi::c_void)
         },
-        "vkRegisterCustomBorderColorEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkRegisterCustomBorderColorEXT"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_EXT_custom_border_color")) =>
+        unsafe {
             as_pfn(trampoline_vkRegisterCustomBorderColorEXT::<D> as *const core::ffi::c_void)
         },
-        "vkUnregisterCustomBorderColorEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkUnregisterCustomBorderColorEXT"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_EXT_custom_border_color")) =>
+        unsafe {
             as_pfn(trampoline_vkUnregisterCustomBorderColorEXT::<D> as *const core::ffi::c_void)
         },
-        "vkGetTensorOpaqueCaptureDataARM" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkGetTensorOpaqueCaptureDataARM"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_ARM_tensors")) =>
+        unsafe {
             as_pfn(trampoline_vkGetTensorOpaqueCaptureDataARM::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetSampleLocationsEXT" if has_ext("VK_EXT_sample_locations") => unsafe {
@@ -19578,9 +19643,11 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdWriteBufferMarkerAMD" if has_ext("VK_AMD_buffer_marker") => unsafe {
             as_pfn(trampoline_vkCmdWriteBufferMarkerAMD::<D> as *const core::ffi::c_void)
         },
-        "vkCmdWriteBufferMarker2AMD" if has_ext("VK_AMD_buffer_marker") => unsafe {
-            as_pfn(trampoline_vkCmdWriteBufferMarker2AMD::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdWriteBufferMarker2AMD"
+            if (has_ext("VK_AMD_buffer_marker")
+                && (api_version >= vk_make_api_version(0, 1, 3, 0)
+                    || has_ext("VK_KHR_synchronization2"))) =>
+        unsafe { as_pfn(trampoline_vkCmdWriteBufferMarker2AMD::<D> as *const core::ffi::c_void) },
         "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"
             if has_ext("VK_EXT_calibrated_timestamps") =>
         unsafe {
@@ -19598,7 +19665,12 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdDrawMeshTasksIndirectNV" if has_ext("VK_NV_mesh_shader") => unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectNV::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCountNV" if has_ext("VK_NV_mesh_shader") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCountNV"
+            if (has_ext("VK_NV_mesh_shader")
+                && (api_version >= vk_make_api_version(0, 1, 2, 0)
+                    || has_ext("VK_KHR_draw_indirect_count")
+                    || has_ext("VK_AMD_draw_indirect_count"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCountNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetExclusiveScissorEnableNV" if has_ext("VK_NV_scissor_exclusive") => unsafe {
@@ -19613,9 +19685,11 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkGetQueueCheckpointDataNV" if has_ext("VK_NV_device_diagnostic_checkpoints") => unsafe {
             as_pfn(trampoline_vkGetQueueCheckpointDataNV::<D> as *const core::ffi::c_void)
         },
-        "vkGetQueueCheckpointData2NV" if has_ext("VK_NV_device_diagnostic_checkpoints") => unsafe {
-            as_pfn(trampoline_vkGetQueueCheckpointData2NV::<D> as *const core::ffi::c_void)
-        },
+        "vkGetQueueCheckpointData2NV"
+            if (has_ext("VK_NV_device_diagnostic_checkpoints")
+                && (api_version >= vk_make_api_version(0, 1, 3, 0)
+                    || has_ext("VK_KHR_synchronization2"))) =>
+        unsafe { as_pfn(trampoline_vkGetQueueCheckpointData2NV::<D> as *const core::ffi::c_void) },
         "vkSetSwapchainPresentTimingQueueSizeEXT" if has_ext("VK_EXT_present_timing") => unsafe {
             as_pfn(
                 trampoline_vkSetSwapchainPresentTimingQueueSizeEXT::<D> as *const core::ffi::c_void,
@@ -19879,7 +19953,8 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT"
-            if has_ext("VK_EXT_descriptor_buffer") =>
+            if (has_ext("VK_EXT_descriptor_buffer")
+                && (has_ext("VK_KHR_acceleration_structure") || has_ext("VK_NV_ray_tracing"))) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT::<D>
@@ -19893,7 +19968,7 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkGetDeviceFaultInfoEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetVertexInputEXT"
-            if has_ext("VK_EXT_vertex_input_dynamic_state") || has_ext("VK_EXT_shader_object") =>
+            if has_ext("VK_EXT_shader_object") || has_ext("VK_EXT_vertex_input_dynamic_state") =>
         unsafe { as_pfn(trampoline_vkCmdSetVertexInputEXT::<D> as *const core::ffi::c_void) },
         "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI"
             if has_ext("VK_HUAWEI_subpass_shading") =>
@@ -20073,17 +20148,25 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
         unsafe { as_pfn(trampoline_vkCmdSetColorWriteMaskEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetTessellationDomainOriginEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (has_ext("VK_KHR_maintenance2")
+                    || api_version >= vk_make_api_version(0, 1, 1, 0)))
+                || has_ext("VK_EXT_shader_object") =>
         unsafe {
             as_pfn(trampoline_vkCmdSetTessellationDomainOriginEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetRasterizationStreamEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_transform_feedback"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_transform_feedback")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetRasterizationStreamEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetConservativeRasterizationModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_conservative_rasterization"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_conservative_rasterization")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetConservativeRasterizationModeEXT::<D>
@@ -20091,7 +20174,10 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetExtraPrimitiveOverestimationSizeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_conservative_rasterization"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_conservative_rasterization")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetExtraPrimitiveOverestimationSizeEXT::<D>
@@ -20099,76 +20185,124 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetDepthClipEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_depth_clip_enable"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clip_enable")) =>
         unsafe { as_pfn(trampoline_vkCmdSetDepthClipEnableEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetSampleLocationsEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_sample_locations"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_sample_locations")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetSampleLocationsEnableEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetColorBlendAdvancedEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_blend_operation_advanced"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_blend_operation_advanced")) =>
         unsafe { as_pfn(trampoline_vkCmdSetColorBlendAdvancedEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetProvokingVertexModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_provoking_vertex"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_provoking_vertex")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetProvokingVertexModeEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetLineRasterizationModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                    || has_ext("VK_KHR_line_rasterization")
+                    || has_ext("VK_EXT_line_rasterization")))
+                || (has_ext("VK_EXT_shader_object")
+                    && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                        || has_ext("VK_KHR_line_rasterization")
+                        || has_ext("VK_EXT_line_rasterization"))) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetLineRasterizationModeEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetLineStippleEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                    || has_ext("VK_KHR_line_rasterization")
+                    || has_ext("VK_EXT_line_rasterization")))
+                || (has_ext("VK_EXT_shader_object")
+                    && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                        || has_ext("VK_KHR_line_rasterization")
+                        || has_ext("VK_EXT_line_rasterization"))) =>
         unsafe { as_pfn(trampoline_vkCmdSetLineStippleEnableEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetDepthClipNegativeOneToOneEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_depth_clip_control"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clip_control")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetDepthClipNegativeOneToOneEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetViewportWScalingEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_clip_space_w_scaling"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_clip_space_w_scaling")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetViewportWScalingEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetViewportSwizzleNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3") && has_ext("VK_NV_viewport_swizzle"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_viewport_swizzle")) =>
         unsafe { as_pfn(trampoline_vkCmdSetViewportSwizzleNV::<D> as *const core::ffi::c_void) },
         "vkCmdSetCoverageToColorEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_fragment_coverage_to_color"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_fragment_coverage_to_color")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageToColorEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageToColorLocationNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_fragment_coverage_to_color"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_fragment_coverage_to_color")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageToColorLocationNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageModulationModeNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageModulationModeNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageModulationTableEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetCoverageModulationTableEnableNV::<D> as *const core::ffi::c_void,
             )
         },
         "vkCmdSetCoverageModulationTableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageModulationTableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetShadingRateImageEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_shading_rate_image"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_shading_rate_image")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetShadingRateImageEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetRepresentativeFragmentTestEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_representative_fragment_test"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_representative_fragment_test")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetRepresentativeFragmentTestEnableNV::<D>
@@ -20176,7 +20310,10 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetCoverageReductionModeNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_coverage_reduction_mode"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_coverage_reduction_mode")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageReductionModeNV::<D> as *const core::ffi::c_void)
         },
@@ -20212,13 +20349,17 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
                     as *const core::ffi::c_void,
             )
         },
-        "vkGetTensorOpaqueCaptureDescriptorDataARM" if has_ext("VK_ARM_tensors") => unsafe {
+        "vkGetTensorOpaqueCaptureDescriptorDataARM"
+            if (has_ext("VK_ARM_tensors") && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkGetTensorOpaqueCaptureDescriptorDataARM::<D>
                     as *const core::ffi::c_void,
             )
         },
-        "vkGetTensorViewOpaqueCaptureDescriptorDataARM" if has_ext("VK_ARM_tensors") => unsafe {
+        "vkGetTensorViewOpaqueCaptureDescriptorDataARM"
+            if (has_ext("VK_ARM_tensors") && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkGetTensorViewOpaqueCaptureDescriptorDataARM::<D>
                     as *const core::ffi::c_void,
@@ -20269,7 +20410,8 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkCmdBindShadersEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetDepthClampRangeEXT"
-            if has_ext("VK_EXT_shader_object") || has_ext("VK_EXT_depth_clamp_control") =>
+            if has_ext("VK_EXT_depth_clamp_control")
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clamp_control")) =>
         unsafe { as_pfn(trampoline_vkCmdSetDepthClampRangeEXT::<D> as *const core::ffi::c_void) },
         "vkGetFramebufferTilePropertiesQCOM" if has_ext("VK_QCOM_tile_properties") => unsafe {
             as_pfn(trampoline_vkGetFramebufferTilePropertiesQCOM::<D> as *const core::ffi::c_void)
@@ -20515,9 +20657,11 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdEndRendering2EXT" if has_ext("VK_EXT_fragment_density_map_offset") => unsafe {
             as_pfn(trampoline_vkCmdEndRendering2KHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBeginCustomResolveEXT" if has_ext("VK_EXT_custom_resolve") => unsafe {
-            as_pfn(trampoline_vkCmdBeginCustomResolveEXT::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdBeginCustomResolveEXT"
+            if (has_ext("VK_EXT_custom_resolve")
+                && (has_ext("VK_KHR_dynamic_rendering")
+                    || api_version >= vk_make_api_version(0, 1, 3, 0))) =>
+        unsafe { as_pfn(trampoline_vkCmdBeginCustomResolveEXT::<D> as *const core::ffi::c_void) },
         "vkGetPhysicalDeviceQueueFamilyDataGraphOpticalFlowImageFormatsARM"
             if has_ext("VK_ARM_data_graph_optical_flow") =>
         unsafe {
@@ -20670,7 +20814,12 @@ pub fn lookup_instance_proc<D: VulkanDriver>(
         "vkCmdDrawMeshTasksIndirectEXT" if has_ext("VK_EXT_mesh_shader") => unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectEXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCountEXT" if has_ext("VK_EXT_mesh_shader") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCountEXT"
+            if (has_ext("VK_EXT_mesh_shader")
+                && (api_version >= vk_make_api_version(0, 1, 2, 0)
+                    || has_ext("VK_KHR_draw_indirect_count")
+                    || has_ext("VK_AMD_draw_indirect_count"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCountEXT::<D> as *const core::ffi::c_void)
         },
         _ => None,
@@ -20809,7 +20958,11 @@ pub fn lookup_physical_device_proc<D: VulkanDriver>(
             )
         },
         "vkGetPhysicalDevicePresentRectanglesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetPhysicalDevicePresentRectanglesKHR::<D> as *const core::ffi::c_void,
@@ -21812,21 +21965,33 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkQueuePresentKHR::<D> as *const core::ffi::c_void)
         },
         "vkGetDeviceGroupPresentCapabilitiesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetDeviceGroupPresentCapabilitiesKHR::<D> as *const core::ffi::c_void,
             )
         },
         "vkGetDeviceGroupSurfacePresentModesKHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_surface"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetDeviceGroupSurfacePresentModesKHR::<D> as *const core::ffi::c_void,
             )
         },
         "vkAcquireNextImage2KHR"
-            if has_ext("VK_KHR_swapchain") || has_ext("VK_KHR_device_group") =>
+            if ((api_version >= vk_make_api_version(0, 1, 1, 0)
+                || has_ext("VK_KHR_device_group"))
+                && has_ext("VK_KHR_swapchain"))
+                || (has_ext("VK_KHR_swapchain")
+                    && api_version >= vk_make_api_version(0, 1, 1, 0)) =>
         unsafe { as_pfn(trampoline_vkAcquireNextImage2KHR::<D> as *const core::ffi::c_void) },
         "vkCreateSharedSwapchainsKHR" if has_ext("VK_KHR_display_swapchain") => unsafe {
             as_pfn(trampoline_vkCreateSharedSwapchainsKHR::<D> as *const core::ffi::c_void)
@@ -21900,8 +22065,11 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkCmdPushDescriptorSet::<D> as *const core::ffi::c_void)
         },
         "vkCmdPushDescriptorSetWithTemplateKHR"
-            if has_ext("VK_KHR_push_descriptor")
-                || has_ext("VK_KHR_descriptor_update_template") =>
+            if (has_ext("VK_KHR_descriptor_update_template")
+                && has_ext("VK_KHR_push_descriptor"))
+                || (has_ext("VK_KHR_push_descriptor")
+                    && (api_version >= vk_make_api_version(0, 1, 1, 0)
+                        || has_ext("VK_KHR_descriptor_update_template"))) =>
         unsafe {
             as_pfn(trampoline_vkCmdPushDescriptorSetWithTemplate::<D> as *const core::ffi::c_void)
         },
@@ -22109,39 +22277,68 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdCopyQueryPoolResultsToMemoryKHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
             as_pfn(trampoline_vkCmdCopyQueryPoolResultsToMemoryKHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawIndirectCount2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdDrawIndirectCount2KHR::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdDrawIndexedIndirectCount2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawIndirectCount2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && (has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))) =>
+        unsafe { as_pfn(trampoline_vkCmdDrawIndirectCount2KHR::<D> as *const core::ffi::c_void) },
+        "vkCmdDrawIndexedIndirectCount2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && (has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawIndexedIndirectCount2KHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBeginConditionalRendering2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBeginConditionalRendering2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_conditional_rendering")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdBeginConditionalRendering2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBindTransformFeedbackBuffers2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBindTransformFeedbackBuffers2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkCmdBindTransformFeedbackBuffers2EXT::<D> as *const core::ffi::c_void,
             )
         },
-        "vkCmdBeginTransformFeedback2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdBeginTransformFeedback2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdBeginTransformFeedback2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdEndTransformFeedback2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdEndTransformFeedback2EXT::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdDrawIndirectByteCount2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdEndTransformFeedback2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe { as_pfn(trampoline_vkCmdEndTransformFeedback2EXT::<D> as *const core::ffi::c_void) },
+        "vkCmdDrawIndirectByteCount2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_EXT_transform_feedback")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawIndirectByteCount2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirect2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawMeshTasksIndirect2EXT"
+            if (has_ext("VK_KHR_device_address_commands") && has_ext("VK_EXT_mesh_shader")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirect2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCount2EXT" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCount2EXT"
+            if (has_ext("VK_KHR_device_address_commands")
+                && ((has_ext("VK_KHR_draw_indirect_count")
+                    || api_version >= vk_make_api_version(0, 1, 2, 0))
+                    && has_ext("VK_EXT_mesh_shader"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCount2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdWriteMarkerToMemoryAMD" if has_ext("VK_KHR_device_address_commands") => unsafe {
-            as_pfn(trampoline_vkCmdWriteMarkerToMemoryAMD::<D> as *const core::ffi::c_void)
-        },
-        "vkCreateAccelerationStructure2KHR" if has_ext("VK_KHR_device_address_commands") => unsafe {
+        "vkCmdWriteMarkerToMemoryAMD"
+            if (has_ext("VK_KHR_device_address_commands") && has_ext("VK_AMD_buffer_marker")) =>
+        unsafe { as_pfn(trampoline_vkCmdWriteMarkerToMemoryAMD::<D> as *const core::ffi::c_void) },
+        "vkCreateAccelerationStructure2KHR"
+            if (has_ext("VK_KHR_device_address_commands")
+                && has_ext("VK_KHR_acceleration_structure")) =>
+        unsafe {
             as_pfn(trampoline_vkCreateAccelerationStructure2KHR::<D> as *const core::ffi::c_void)
         },
         "vkCmdCopyBuffer2KHR" if has_ext("VK_KHR_copy_commands2") => unsafe {
@@ -22162,9 +22359,10 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdResolveImage2KHR" if has_ext("VK_KHR_copy_commands2") => unsafe {
             as_pfn(trampoline_vkCmdResolveImage2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdTraceRaysIndirect2KHR" if has_ext("VK_KHR_ray_tracing_maintenance1") => unsafe {
-            as_pfn(trampoline_vkCmdTraceRaysIndirect2KHR::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdTraceRaysIndirect2KHR"
+            if (has_ext("VK_KHR_ray_tracing_maintenance1")
+                && has_ext("VK_KHR_ray_tracing_pipeline")) =>
+        unsafe { as_pfn(trampoline_vkCmdTraceRaysIndirect2KHR::<D> as *const core::ffi::c_void) },
         "vkGetDeviceBufferMemoryRequirementsKHR" if has_ext("VK_KHR_maintenance4") => unsafe {
             as_pfn(trampoline_vkGetDeviceBufferMemoryRequirements::<D> as *const core::ffi::c_void)
         },
@@ -22222,16 +22420,26 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdPushConstants2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
             as_pfn(trampoline_vkCmdPushConstants2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdPushDescriptorSet2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
-            as_pfn(trampoline_vkCmdPushDescriptorSet2::<D> as *const core::ffi::c_void)
-        },
-        "vkCmdPushDescriptorSetWithTemplate2KHR" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdPushDescriptorSet2KHR"
+            if (has_ext("VK_KHR_maintenance6") && has_ext("VK_KHR_push_descriptor")) =>
+        unsafe { as_pfn(trampoline_vkCmdPushDescriptorSet2::<D> as *const core::ffi::c_void) },
+        "vkCmdPushDescriptorSetWithTemplate2KHR"
+            if (has_ext("VK_KHR_maintenance6") && has_ext("VK_KHR_push_descriptor")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdPushDescriptorSetWithTemplate2::<D> as *const core::ffi::c_void)
         },
-        "vkCmdSetDescriptorBufferOffsets2EXT" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdSetDescriptorBufferOffsets2EXT"
+            if ((api_version >= vk_make_api_version(0, 1, 4, 0)
+                || has_ext("VK_KHR_maintenance6"))
+                && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(trampoline_vkCmdSetDescriptorBufferOffsets2EXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT" if has_ext("VK_KHR_maintenance6") => unsafe {
+        "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT"
+            if ((api_version >= vk_make_api_version(0, 1, 4, 0)
+                || has_ext("VK_KHR_maintenance6"))
+                && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT::<D>
                     as *const core::ffi::c_void,
@@ -22440,13 +22648,19 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkGetImageOpaqueCaptureDataEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
             as_pfn(trampoline_vkGetImageOpaqueCaptureDataEXT::<D> as *const core::ffi::c_void)
         },
-        "vkRegisterCustomBorderColorEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkRegisterCustomBorderColorEXT"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_EXT_custom_border_color")) =>
+        unsafe {
             as_pfn(trampoline_vkRegisterCustomBorderColorEXT::<D> as *const core::ffi::c_void)
         },
-        "vkUnregisterCustomBorderColorEXT" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkUnregisterCustomBorderColorEXT"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_EXT_custom_border_color")) =>
+        unsafe {
             as_pfn(trampoline_vkUnregisterCustomBorderColorEXT::<D> as *const core::ffi::c_void)
         },
-        "vkGetTensorOpaqueCaptureDataARM" if has_ext("VK_EXT_descriptor_heap") => unsafe {
+        "vkGetTensorOpaqueCaptureDataARM"
+            if (has_ext("VK_EXT_descriptor_heap") && has_ext("VK_ARM_tensors")) =>
+        unsafe {
             as_pfn(trampoline_vkGetTensorOpaqueCaptureDataARM::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetSampleLocationsEXT" if has_ext("VK_EXT_sample_locations") => unsafe {
@@ -22532,9 +22746,11 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdWriteBufferMarkerAMD" if has_ext("VK_AMD_buffer_marker") => unsafe {
             as_pfn(trampoline_vkCmdWriteBufferMarkerAMD::<D> as *const core::ffi::c_void)
         },
-        "vkCmdWriteBufferMarker2AMD" if has_ext("VK_AMD_buffer_marker") => unsafe {
-            as_pfn(trampoline_vkCmdWriteBufferMarker2AMD::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdWriteBufferMarker2AMD"
+            if (has_ext("VK_AMD_buffer_marker")
+                && (api_version >= vk_make_api_version(0, 1, 3, 0)
+                    || has_ext("VK_KHR_synchronization2"))) =>
+        unsafe { as_pfn(trampoline_vkCmdWriteBufferMarker2AMD::<D> as *const core::ffi::c_void) },
         "vkGetCalibratedTimestampsEXT" if has_ext("VK_EXT_calibrated_timestamps") => unsafe {
             as_pfn(trampoline_vkGetCalibratedTimestampsKHR::<D> as *const core::ffi::c_void)
         },
@@ -22544,7 +22760,12 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdDrawMeshTasksIndirectNV" if has_ext("VK_NV_mesh_shader") => unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectNV::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCountNV" if has_ext("VK_NV_mesh_shader") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCountNV"
+            if (has_ext("VK_NV_mesh_shader")
+                && (api_version >= vk_make_api_version(0, 1, 2, 0)
+                    || has_ext("VK_KHR_draw_indirect_count")
+                    || has_ext("VK_AMD_draw_indirect_count"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCountNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetExclusiveScissorEnableNV" if has_ext("VK_NV_scissor_exclusive") => unsafe {
@@ -22559,9 +22780,11 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkGetQueueCheckpointDataNV" if has_ext("VK_NV_device_diagnostic_checkpoints") => unsafe {
             as_pfn(trampoline_vkGetQueueCheckpointDataNV::<D> as *const core::ffi::c_void)
         },
-        "vkGetQueueCheckpointData2NV" if has_ext("VK_NV_device_diagnostic_checkpoints") => unsafe {
-            as_pfn(trampoline_vkGetQueueCheckpointData2NV::<D> as *const core::ffi::c_void)
-        },
+        "vkGetQueueCheckpointData2NV"
+            if (has_ext("VK_NV_device_diagnostic_checkpoints")
+                && (api_version >= vk_make_api_version(0, 1, 3, 0)
+                    || has_ext("VK_KHR_synchronization2"))) =>
+        unsafe { as_pfn(trampoline_vkGetQueueCheckpointData2NV::<D> as *const core::ffi::c_void) },
         "vkSetSwapchainPresentTimingQueueSizeEXT" if has_ext("VK_EXT_present_timing") => unsafe {
             as_pfn(
                 trampoline_vkSetSwapchainPresentTimingQueueSizeEXT::<D> as *const core::ffi::c_void,
@@ -22797,7 +23020,8 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT"
-            if has_ext("VK_EXT_descriptor_buffer") =>
+            if (has_ext("VK_EXT_descriptor_buffer")
+                && (has_ext("VK_KHR_acceleration_structure") || has_ext("VK_NV_ray_tracing"))) =>
         unsafe {
             as_pfn(
                 trampoline_vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT::<D>
@@ -22811,7 +23035,7 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkGetDeviceFaultInfoEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetVertexInputEXT"
-            if has_ext("VK_EXT_vertex_input_dynamic_state") || has_ext("VK_EXT_shader_object") =>
+            if has_ext("VK_EXT_shader_object") || has_ext("VK_EXT_vertex_input_dynamic_state") =>
         unsafe { as_pfn(trampoline_vkCmdSetVertexInputEXT::<D> as *const core::ffi::c_void) },
         "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI"
             if has_ext("VK_HUAWEI_subpass_shading") =>
@@ -22991,17 +23215,25 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
         unsafe { as_pfn(trampoline_vkCmdSetColorWriteMaskEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetTessellationDomainOriginEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (has_ext("VK_KHR_maintenance2")
+                    || api_version >= vk_make_api_version(0, 1, 1, 0)))
+                || has_ext("VK_EXT_shader_object") =>
         unsafe {
             as_pfn(trampoline_vkCmdSetTessellationDomainOriginEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetRasterizationStreamEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_transform_feedback"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_transform_feedback")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetRasterizationStreamEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetConservativeRasterizationModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_conservative_rasterization"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_conservative_rasterization")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetConservativeRasterizationModeEXT::<D>
@@ -23009,7 +23241,10 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetExtraPrimitiveOverestimationSizeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_conservative_rasterization"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_conservative_rasterization")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetExtraPrimitiveOverestimationSizeEXT::<D>
@@ -23017,76 +23252,124 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetDepthClipEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_depth_clip_enable"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clip_enable")) =>
         unsafe { as_pfn(trampoline_vkCmdSetDepthClipEnableEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetSampleLocationsEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_sample_locations"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_sample_locations")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetSampleLocationsEnableEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetColorBlendAdvancedEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_blend_operation_advanced"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_EXT_blend_operation_advanced")) =>
         unsafe { as_pfn(trampoline_vkCmdSetColorBlendAdvancedEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetProvokingVertexModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_provoking_vertex"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_provoking_vertex")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetProvokingVertexModeEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetLineRasterizationModeEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                    || has_ext("VK_KHR_line_rasterization")
+                    || has_ext("VK_EXT_line_rasterization")))
+                || (has_ext("VK_EXT_shader_object")
+                    && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                        || has_ext("VK_KHR_line_rasterization")
+                        || has_ext("VK_EXT_line_rasterization"))) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetLineRasterizationModeEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetLineStippleEnableEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                    || has_ext("VK_KHR_line_rasterization")
+                    || has_ext("VK_EXT_line_rasterization")))
+                || (has_ext("VK_EXT_shader_object")
+                    && (api_version >= vk_make_api_version(0, 1, 4, 0)
+                        || has_ext("VK_KHR_line_rasterization")
+                        || has_ext("VK_EXT_line_rasterization"))) =>
         unsafe { as_pfn(trampoline_vkCmdSetLineStippleEnableEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetDepthClipNegativeOneToOneEXT"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_EXT_depth_clip_control"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clip_control")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetDepthClipNegativeOneToOneEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetViewportWScalingEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_clip_space_w_scaling"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_clip_space_w_scaling")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetViewportWScalingEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetViewportSwizzleNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3") && has_ext("VK_NV_viewport_swizzle"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_viewport_swizzle")) =>
         unsafe { as_pfn(trampoline_vkCmdSetViewportSwizzleNV::<D> as *const core::ffi::c_void) },
         "vkCmdSetCoverageToColorEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_fragment_coverage_to_color"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_fragment_coverage_to_color")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageToColorEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageToColorLocationNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_fragment_coverage_to_color"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_fragment_coverage_to_color")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageToColorLocationNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageModulationModeNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageModulationModeNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetCoverageModulationTableEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetCoverageModulationTableEnableNV::<D> as *const core::ffi::c_void,
             )
         },
         "vkCmdSetCoverageModulationTableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_framebuffer_mixed_samples"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_framebuffer_mixed_samples")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageModulationTableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetShadingRateImageEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_shading_rate_image"))
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_NV_shading_rate_image")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetShadingRateImageEnableNV::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetRepresentativeFragmentTestEnableNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_representative_fragment_test"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_representative_fragment_test")) =>
         unsafe {
             as_pfn(
                 trampoline_vkCmdSetRepresentativeFragmentTestEnableNV::<D>
@@ -23094,7 +23377,10 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             )
         },
         "vkCmdSetCoverageReductionModeNV"
-            if has_ext("VK_EXT_extended_dynamic_state3") || has_ext("VK_EXT_shader_object") =>
+            if (has_ext("VK_EXT_extended_dynamic_state3")
+                && has_ext("VK_NV_coverage_reduction_mode"))
+                || (has_ext("VK_EXT_shader_object")
+                    && has_ext("VK_NV_coverage_reduction_mode")) =>
         unsafe {
             as_pfn(trampoline_vkCmdSetCoverageReductionModeNV::<D> as *const core::ffi::c_void)
         },
@@ -23124,13 +23410,17 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdCopyTensorARM" if has_ext("VK_ARM_tensors") => unsafe {
             as_pfn(trampoline_vkCmdCopyTensorARM::<D> as *const core::ffi::c_void)
         },
-        "vkGetTensorOpaqueCaptureDescriptorDataARM" if has_ext("VK_ARM_tensors") => unsafe {
+        "vkGetTensorOpaqueCaptureDescriptorDataARM"
+            if (has_ext("VK_ARM_tensors") && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkGetTensorOpaqueCaptureDescriptorDataARM::<D>
                     as *const core::ffi::c_void,
             )
         },
-        "vkGetTensorViewOpaqueCaptureDescriptorDataARM" if has_ext("VK_ARM_tensors") => unsafe {
+        "vkGetTensorViewOpaqueCaptureDescriptorDataARM"
+            if (has_ext("VK_ARM_tensors") && has_ext("VK_EXT_descriptor_buffer")) =>
+        unsafe {
             as_pfn(
                 trampoline_vkGetTensorViewOpaqueCaptureDescriptorDataARM::<D>
                     as *const core::ffi::c_void,
@@ -23175,7 +23465,8 @@ pub fn lookup_device_proc<D: VulkanDriver>(
             as_pfn(trampoline_vkCmdBindShadersEXT::<D> as *const core::ffi::c_void)
         },
         "vkCmdSetDepthClampRangeEXT"
-            if has_ext("VK_EXT_shader_object") || has_ext("VK_EXT_depth_clamp_control") =>
+            if has_ext("VK_EXT_depth_clamp_control")
+                || (has_ext("VK_EXT_shader_object") && has_ext("VK_EXT_depth_clamp_control")) =>
         unsafe { as_pfn(trampoline_vkCmdSetDepthClampRangeEXT::<D> as *const core::ffi::c_void) },
         "vkGetFramebufferTilePropertiesQCOM" if has_ext("VK_QCOM_tile_properties") => unsafe {
             as_pfn(trampoline_vkGetFramebufferTilePropertiesQCOM::<D> as *const core::ffi::c_void)
@@ -23366,9 +23657,11 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdEndRendering2EXT" if has_ext("VK_EXT_fragment_density_map_offset") => unsafe {
             as_pfn(trampoline_vkCmdEndRendering2KHR::<D> as *const core::ffi::c_void)
         },
-        "vkCmdBeginCustomResolveEXT" if has_ext("VK_EXT_custom_resolve") => unsafe {
-            as_pfn(trampoline_vkCmdBeginCustomResolveEXT::<D> as *const core::ffi::c_void)
-        },
+        "vkCmdBeginCustomResolveEXT"
+            if (has_ext("VK_EXT_custom_resolve")
+                && (has_ext("VK_KHR_dynamic_rendering")
+                    || api_version >= vk_make_api_version(0, 1, 3, 0))) =>
+        unsafe { as_pfn(trampoline_vkCmdBeginCustomResolveEXT::<D> as *const core::ffi::c_void) },
         "vkCmdSetComputeOccupancyPriorityNV" if has_ext("VK_NV_compute_occupancy_priority") => unsafe {
             as_pfn(trampoline_vkCmdSetComputeOccupancyPriorityNV::<D> as *const core::ffi::c_void)
         },
@@ -23502,7 +23795,12 @@ pub fn lookup_device_proc<D: VulkanDriver>(
         "vkCmdDrawMeshTasksIndirectEXT" if has_ext("VK_EXT_mesh_shader") => unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectEXT::<D> as *const core::ffi::c_void)
         },
-        "vkCmdDrawMeshTasksIndirectCountEXT" if has_ext("VK_EXT_mesh_shader") => unsafe {
+        "vkCmdDrawMeshTasksIndirectCountEXT"
+            if (has_ext("VK_EXT_mesh_shader")
+                && (api_version >= vk_make_api_version(0, 1, 2, 0)
+                    || has_ext("VK_KHR_draw_indirect_count")
+                    || has_ext("VK_AMD_draw_indirect_count"))) =>
+        unsafe {
             as_pfn(trampoline_vkCmdDrawMeshTasksIndirectCountEXT::<D> as *const core::ffi::c_void)
         },
         _ => None,

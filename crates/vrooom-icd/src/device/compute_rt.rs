@@ -90,9 +90,9 @@ impl ComputeDispatchState {
     #[inline]
     pub fn clear_desc_refs(&mut self) {
         self.ext_desc_refs = core::array::from_fn(|_| None);
-        self.ext_dyn_page0 = core::array::from_fn(|_| None);
         self.inline_ubo_refs = core::array::from_fn(|_| None);
         self.db_embedded_refs = core::array::from_fn(|_| None);
+        // Keep `ext_dyn_page0` POD scratch buffers warm across submits to avoid 4 KiB heap churn.
         for s in 0..MAX_DESCRIPTOR_SETS {
             self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
             self.descriptors.db_embedded_samplers[s] = core::ptr::null();

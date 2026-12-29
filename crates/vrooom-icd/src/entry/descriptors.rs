@@ -328,6 +328,26 @@ impl VrooomDriver {
                 }
             }
         });
+        let min_lod = if ci.minLod.is_finite() {
+            ci.minLod
+        } else {
+            0.0
+        };
+        let max_lod = if ci.maxLod.is_finite() {
+            ci.maxLod.max(min_lod)
+        } else {
+            1000.0f32.max(min_lod)
+        };
+        let mip_lod_bias = if ci.mipLodBias.is_finite() {
+            ci.mipLodBias
+        } else {
+            0.0
+        };
+        let max_anisotropy = if ci.maxAnisotropy.is_finite() {
+            ci.maxAnisotropy.clamp(1.0, 16.0)
+        } else {
+            1.0
+        };
         let state = SamplerState(DescriptorSamplerBinding {
             mag_filter: ci.magFilter as u8,
             min_filter: ci.minFilter as u8,
@@ -339,11 +359,11 @@ impl VrooomDriver {
             unnormalized: u8::from(ci.unnormalizedCoordinates != 0),
             compare_enable: u8::from(ci.compareEnable != 0),
             compare_op: ci.compareOp as u8,
-            mip_lod_bias: ci.mipLodBias,
-            min_lod: ci.minLod,
-            max_lod: ci.maxLod,
+            mip_lod_bias,
+            min_lod,
+            max_lod,
             anisotropy_enable: u8::from(ci.anisotropyEnable != 0),
-            max_anisotropy: ci.maxAnisotropy.clamp(1.0, 16.0),
+            max_anisotropy,
             ycbcr_enable,
             ycbcr_model,
             ycbcr_range,
@@ -506,7 +526,14 @@ impl VrooomDriver {
                         && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER || is_combined);
                     let imm_base = if has_imm { db_emb.len() as u32 } else { 0 };
                     if has_imm {
-                        let cnt = (b.descriptorCount as usize).min(MAX_DESC_SET_SLOTS as usize);
+                        let cnt = b.descriptorCount as usize;
+                        if db_emb
+                            .len()
+                            .checked_add(cnt)
+                            .is_none_or(|tot| tot > MAX_DESC_SET_SLOTS as usize)
+                        {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        }
                         let Some(imm_slice) = checked_raw_slice(b.pImmutableSamplers, cnt) else {
                             return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
                         };
@@ -515,10 +542,14 @@ impl VrooomDriver {
                         }
                         for &raw_s in imm_slice {
                             let sh = GenHandle::from_raw_handle(raw_s);
-                            let sb = samplers_guard
-                                .get(sh.slot(), sh.generation())
-                                .map(|s| s.0)
-                                .unwrap_or_default();
+                            let sb = if sh.matches_kind(HandleKind::Sampler) {
+                                samplers_guard
+                                    .get(sh.slot(), sh.generation())
+                                    .map(|s| s.0)
+                                    .unwrap_or_default()
+                            } else {
+                                DescriptorSamplerBinding::default()
+                            };
                             db_emb.push(sb);
                         }
                         state.has_immutable_samplers = true;
@@ -537,7 +568,26 @@ impl VrooomDriver {
                         });
                         continue;
                     }
-                    cur_off = cur_off.saturating_add(align - 1) & !(align - 1);
+                    let Some(aligned_off) =
+                        cur_off.checked_add(align - 1).map(|v| v & !(align - 1))
+                    else {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    };
+                    cur_off = aligned_off;
+                    let span = if is_inline {
+                        b.descriptorCount as u64
+                    } else {
+                        let Some(s) = (b.descriptorCount as u64).checked_mul(stride as u64) else {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        };
+                        s
+                    };
+                    let Some(next_off) = cur_off.checked_add(span) else {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    };
+                    if next_off > u32::MAX as u64 {
+                        return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
                     db_bindings.push(vrooom_jit::DbBindingDesc {
                         vk_binding: b.binding,
                         byte_offset: cur_off,
@@ -549,40 +599,46 @@ impl VrooomDriver {
                         has_imm_samplers: has_imm,
                         imm_sampler_base: imm_base,
                     });
-                    if is_inline {
-                        cur_off = cur_off.saturating_add(b.descriptorCount as u64);
-                    } else {
-                        cur_off = cur_off.saturating_add(
-                            (b.descriptorCount as u64).saturating_mul(stride as u64),
-                        );
-                    }
+                    cur_off = next_off;
                 }
             }
             state.db_size = if is_embedded_samplers {
                 0
             } else {
-                cur_off.saturating_add(align - 1) & !(align - 1)
+                let Some(aligned_sz) = cur_off.checked_add(align - 1).map(|v| v & !(align - 1))
+                else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                if aligned_sz > u32::MAX as u64 {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                aligned_sz
             };
             state.db_bindings = Some(Arc::new(db_bindings));
             if !db_emb.is_empty() {
                 state.db_embedded_samplers = Some(Arc::from(db_emb));
             }
         } else if !info.pBindings.is_null() && info.bindingCount > 0 {
+            let Some(bindings_slice) =
+                checked_raw_slice(info.pBindings, info.bindingCount as usize)
+            else {
+                return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            let flags_slice = checked_raw_slice(
+                binding_flags_ptr,
+                binding_flags_cnt.min(bindings_slice.len()),
+            )
+            .unwrap_or(&[]);
             let mutable_lists = checked_raw_slice(mutable_lists_ptr, mutable_lists_cnt);
             let Some(mut sorted_bindings) = try_vec_with_capacity::<(
                 sys::VkDescriptorSetLayoutBinding,
                 sys::VkDescriptorBindingFlags,
                 u8,
-            )>(info.bindingCount as usize) else {
+            )>(bindings_slice.len()) else {
                 return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
             };
-            for i in 0..info.bindingCount as usize {
-                let b = *info.pBindings.add(i);
-                let fl = if i < binding_flags_cnt {
-                    *binding_flags_ptr.add(i)
-                } else {
-                    0
-                };
+            for (i, &b) in bindings_slice.iter().enumerate() {
+                let fl = flags_slice.get(i).copied().unwrap_or(0);
                 if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
                     state.has_mutable_bindings = true;
                 }
@@ -788,18 +844,24 @@ impl VrooomDriver {
                         && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                             || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     {
-                        for e in 0..slot_count {
-                            let idx = base_slot.saturating_add(e);
-                            let sh = GenHandle::from_raw_handle(*b.pImmutableSamplers.add(e));
-                            if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
-                                if idx < MAX_BINDINGS_PER_SET {
-                                    state.immutable_samplers[idx] = Some(s.0);
-                                    state.has_immutable_samplers = true;
+                        if let Some(imm_slice) = checked_raw_slice(b.pImmutableSamplers, slot_count)
+                        {
+                            for (e, &raw_s) in imm_slice.iter().enumerate() {
+                                let idx = base_slot.saturating_add(e);
+                                let sh = GenHandle::from_raw_handle(raw_s);
+                                if sh.matches_kind(HandleKind::Sampler) {
+                                    if let Some(s) = samplers_guard.get(sh.slot(), sh.generation())
+                                    {
+                                        if idx < MAX_BINDINGS_PER_SET {
+                                            state.immutable_samplers[idx] = Some(s.0);
+                                            state.has_immutable_samplers = true;
+                                        }
+                                        if ext_imm.try_reserve(1).is_err() {
+                                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                                        }
+                                        ext_imm.push((idx as u32, s.0));
+                                    }
                                 }
-                                if ext_imm.try_reserve(1).is_err() {
-                                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
-                                }
-                                ext_imm.push((idx as u32, s.0));
                             }
                         }
                     }
@@ -873,15 +935,18 @@ impl VrooomDriver {
                         && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                             || b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
                     {
-                        for e in 0..slot_count {
-                            let idx = base_slot.saturating_add(e);
-                            if idx >= MAX_BINDINGS_PER_SET {
-                                break;
-                            }
-                            let sh = GenHandle::from_raw_handle(*b.pImmutableSamplers.add(e));
-                            if let Some(s) = samplers_guard.get(sh.slot(), sh.generation()) {
-                                state.immutable_samplers[idx] = Some(s.0);
-                                state.has_immutable_samplers = true;
+                        let n = slot_count.min(MAX_BINDINGS_PER_SET.saturating_sub(base_slot));
+                        if let Some(imm_slice) = checked_raw_slice(b.pImmutableSamplers, n) {
+                            for (e, &raw_s) in imm_slice.iter().enumerate() {
+                                let idx = base_slot + e;
+                                let sh = GenHandle::from_raw_handle(raw_s);
+                                if sh.matches_kind(HandleKind::Sampler) {
+                                    if let Some(s) = samplers_guard.get(sh.slot(), sh.generation())
+                                    {
+                                        state.immutable_samplers[idx] = Some(s.0);
+                                        state.has_immutable_samplers = true;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1047,7 +1112,9 @@ impl VrooomDriver {
             {
                 let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
                 let max_range = u32::MAX as u64;
+                const MAX_EMBEDDED_IMM_SAMPLERS: u64 = 4096;
                 let mut total_bytes = 0u64;
+                let mut total_emb_samplers = 0u64;
                 let mut var_binding: Option<(sys::VkDescriptorSetLayoutBinding, u32)> = None;
                 for (i, &b) in bindings.iter().enumerate() {
                     let fl = flags.get(i).copied().unwrap_or(0);
@@ -1057,7 +1124,10 @@ impl VrooomDriver {
                         (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
                     if is_var {
                         if let Some((prev, prev_stride)) = var_binding.replace((b, stride)) {
-                            if !is_embedded_samplers {
+                            if is_embedded_samplers {
+                                total_emb_samplers =
+                                    total_emb_samplers.saturating_add(prev.descriptorCount as u64);
+                            } else {
                                 total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                                 let sz = if prev.descriptorType
                                     == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
@@ -1069,7 +1139,10 @@ impl VrooomDriver {
                                 total_bytes = total_bytes.saturating_add(sz);
                             }
                         }
-                    } else if !is_embedded_samplers {
+                    } else if is_embedded_samplers {
+                        total_emb_samplers =
+                            total_emb_samplers.saturating_add(b.descriptorCount as u64);
+                    } else {
                         total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                         let sz = if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
                         {
@@ -1108,9 +1181,17 @@ impl VrooomDriver {
                             db_max_var = (rem / var_stride as u64).min(u32::MAX as u64) as u32;
                         }
                     } else {
-                        db_max_var = MAX_DESC_SET_SLOTS as u32;
+                        let rem = MAX_EMBEDDED_IMM_SAMPLERS.saturating_sub(total_emb_samplers);
+                        if (req as u64) > rem {
+                            db_supported = false;
+                        }
+                        db_max_var = rem as u32;
                     }
-                } else if !is_embedded_samplers {
+                } else if is_embedded_samplers {
+                    if total_emb_samplers > MAX_EMBEDDED_IMM_SAMPLERS {
+                        db_supported = false;
+                    }
+                } else {
                     total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
                     if total_bytes > max_range {
                         db_supported = false;
@@ -1185,10 +1266,15 @@ impl VrooomDriver {
         let mut binding_remap: Vec<(u32, u32, u32)> = Vec::new();
         let mut set_layouts: [Option<Arc<DescriptorSetLayoutState>>; MAX_DESCRIPTOR_SETS] =
             core::array::from_fn(|_| None);
-        if !info.pSetLayouts.is_null() && info.setLayoutCount > 0 {
+        if let Some(layout_slice) =
+            checked_raw_slice(info.pSetLayouts, info.setLayoutCount as usize)
+        {
             let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
-            for set_idx in 0..info.setLayoutCount as usize {
-                let lh = GenHandle::from_raw_handle(*info.pSetLayouts.add(set_idx));
+            for (set_idx, &raw_dsl) in layout_slice.iter().enumerate() {
+                let lh = GenHandle::from_raw_handle(raw_dsl);
+                if !lh.matches_kind(HandleKind::DescriptorSetLayout) {
+                    continue;
+                }
                 if let Some(dsl) = dsls.get(lh.slot(), lh.generation()) {
                     if set_idx < MAX_DESCRIPTOR_SETS {
                         set_layouts[set_idx] = Some(Arc::new(dsl.clone()));
@@ -1802,17 +1888,11 @@ impl VrooomDriver {
         if device.is_null() {
             return;
         }
-        let write_n = if p_descriptor_writes.is_null() {
-            0
-        } else {
-            descriptor_write_count as usize
-        };
-        let copy_n = if p_descriptor_copies.is_null() {
-            0
-        } else {
-            descriptor_copy_count as usize
-        };
-        if write_n == 0 && copy_n == 0 {
+        let writes =
+            checked_raw_slice(p_descriptor_writes, descriptor_write_count as usize).unwrap_or(&[]);
+        let copies =
+            checked_raw_slice(p_descriptor_copies, descriptor_copy_count as usize).unwrap_or(&[]);
+        if writes.is_empty() && copies.is_empty() {
             return;
         }
         let dev = &*(device as *const VrooomDevice);
@@ -1824,9 +1904,11 @@ impl VrooomDriver {
         // `pDescriptorWrites[i].dstSet` and `pDescriptorCopies[i].dstSet` is externally
         // synchronized, and referenced buffers/views/samplers remain valid and immutable
         // for the duration of the call.
-        for i in 0..write_n {
-            let w = &*p_descriptor_writes.add(i);
+        for w in writes {
             let set_h = GenHandle::from_raw_handle(w.dstSet);
+            if !set_h.matches_kind(HandleKind::DescriptorSet) {
+                continue;
+            }
             let Some(ds_slot) = pools
                 .desc_sets
                 .get_ref_lockfree(set_h.slot(), set_h.generation())
@@ -1844,15 +1926,15 @@ impl VrooomDriver {
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
-                    if w.pBufferInfo.is_null() {
+                    let Some(buf_infos) = checked_raw_slice(w.pBufferInfo, cnt) else {
                         continue;
-                    }
+                    };
                     if fast_linear {
                         let base =
                             (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
                         let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
                         for idx in base..end {
-                            let bi = &*w.pBufferInfo.add(idx - base);
+                            let bi = &buf_infos[idx - base];
                             if bi.buffer.is_null() {
                                 ds.buffers[idx] = DescriptorBufferBinding::default();
                                 ds.buffer_avail_sizes[idx] = 0;
@@ -1862,22 +1944,24 @@ impl VrooomDriver {
                             }
                             let buf_h = GenHandle::from_raw_handle(bi.buffer);
                             let mut wrote = false;
-                            if let Some(buf) = pools
-                                .buffers
-                                .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                            {
-                                if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                    let avail = buf.bound_size - bi.offset;
-                                    let whole = bi.range == u64::MAX;
-                                    let range = if whole { avail } else { bi.range.min(avail) };
-                                    ds.buffers[idx] = DescriptorBufferBinding {
-                                        ptr: buf.bound_ptr.add(bi.offset as usize),
-                                        size: range,
-                                    };
-                                    ds.buffer_avail_sizes[idx] = avail;
-                                    ds.buffer_whole_size[idx] = whole;
-                                    ds.buffers_mask |= 1u16 << idx;
-                                    wrote = true;
+                            if buf_h.matches_kind(HandleKind::Buffer) {
+                                if let Some(buf) = pools
+                                    .buffers
+                                    .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                {
+                                    if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
+                                        let avail = buf.bound_size - bi.offset;
+                                        let whole = bi.range == u64::MAX;
+                                        let range = if whole { avail } else { bi.range.min(avail) };
+                                        ds.buffers[idx] = DescriptorBufferBinding {
+                                            ptr: buf.bound_ptr.add(bi.offset as usize),
+                                            size: range,
+                                        };
+                                        ds.buffer_avail_sizes[idx] = avail;
+                                        ds.buffer_whole_size[idx] = whole;
+                                        ds.buffers_mask |= 1u16 << idx;
+                                        wrote = true;
+                                    }
                                 }
                             }
                             if !wrote {
@@ -1905,26 +1989,30 @@ impl VrooomDriver {
                             }
                             let eff_len = run_len.min(cap - dst_base);
                             ds.write_buffer_run(dst_base, eff_len, |rel| {
-                                let bi = &*w.pBufferInfo.add(elem_off + rel);
+                                let bi = &buf_infos[elem_off + rel];
                                 if !bi.buffer.is_null() {
                                     let buf_h = GenHandle::from_raw_handle(bi.buffer);
-                                    if let Some(buf) = pools
-                                        .buffers
-                                        .get_ref_lockfree(buf_h.slot(), buf_h.generation())
-                                    {
-                                        if !buf.bound_ptr.is_null() && bi.offset <= buf.bound_size {
-                                            let avail = buf.bound_size - bi.offset;
-                                            let whole = bi.range == u64::MAX;
-                                            let range =
-                                                if whole { avail } else { bi.range.min(avail) };
-                                            return (
-                                                DescriptorBufferBinding {
-                                                    ptr: buf.bound_ptr.add(bi.offset as usize),
-                                                    size: range,
-                                                },
-                                                avail,
-                                                whole,
-                                            );
+                                    if buf_h.matches_kind(HandleKind::Buffer) {
+                                        if let Some(buf) = pools
+                                            .buffers
+                                            .get_ref_lockfree(buf_h.slot(), buf_h.generation())
+                                        {
+                                            if !buf.bound_ptr.is_null()
+                                                && bi.offset <= buf.bound_size
+                                            {
+                                                let avail = buf.bound_size - bi.offset;
+                                                let whole = bi.range == u64::MAX;
+                                                let range =
+                                                    if whole { avail } else { bi.range.min(avail) };
+                                                return (
+                                                    DescriptorBufferBinding {
+                                                        ptr: buf.bound_ptr.add(bi.offset as usize),
+                                                        size: range,
+                                                    },
+                                                    avail,
+                                                    whole,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1939,9 +2027,9 @@ impl VrooomDriver {
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
                 | sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
-                    if w.pImageInfo.is_null() {
+                    let Some(img_infos) = checked_raw_slice(w.pImageInfo, cnt) else {
                         continue;
-                    }
+                    };
                     let wants_img = w.descriptorType != sys::VK_DESCRIPTOR_TYPE_SAMPLER;
                     let wants_samp = w.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER
                         || w.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1950,36 +2038,38 @@ impl VrooomDriver {
                             (w.dstBinding as usize).saturating_add(w.dstArrayElement as usize);
                         let end = base.saturating_add(cnt).min(MAX_BINDINGS_PER_SET);
                         for idx in base..end {
-                            let ii = &*w.pImageInfo.add(idx - base);
+                            let ii = &img_infos[idx - base];
                             if wants_img {
                                 let mut wrote_img = false;
                                 if !ii.imageView.is_null() {
                                     let vh = GenHandle::from_raw_handle(ii.imageView);
-                                    if let Some(view) = pools
-                                        .image_views
-                                        .get_ref_lockfree(vh.slot(), vh.generation())
-                                    {
-                                        if let Some(ref binding) = view.cached_desc_binding {
-                                            ds.images[idx] = *binding;
-                                            if !binding.ptr.is_null() {
-                                                ds.images_mask |= 1u16 << idx;
-                                            } else {
-                                                ds.images_mask &= !(1u16 << idx);
-                                            }
-                                            wrote_img = true;
-                                        } else {
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) =
-                                                imgs.get(view.image.slot(), view.image.generation())
-                                            {
-                                                let b = img.to_descriptor_binding(view);
-                                                ds.images[idx] = b;
-                                                if !b.ptr.is_null() {
+                                    if vh.matches_kind(HandleKind::ImageView) {
+                                        if let Some(view) = pools
+                                            .image_views
+                                            .get_ref_lockfree(vh.slot(), vh.generation())
+                                        {
+                                            if let Some(ref binding) = view.cached_desc_binding {
+                                                ds.images[idx] = *binding;
+                                                if !binding.ptr.is_null() {
                                                     ds.images_mask |= 1u16 << idx;
                                                 } else {
                                                     ds.images_mask &= !(1u16 << idx);
                                                 }
                                                 wrote_img = true;
+                                            } else {
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    let b = img.to_descriptor_binding(view);
+                                                    ds.images[idx] = b;
+                                                    if !b.ptr.is_null() {
+                                                        ds.images_mask |= 1u16 << idx;
+                                                    } else {
+                                                        ds.images_mask &= !(1u16 << idx);
+                                                    }
+                                                    wrote_img = true;
+                                                }
                                             }
                                         }
                                     }
@@ -1993,12 +2083,15 @@ impl VrooomDriver {
                                 let mut wrote_samp = false;
                                 if !ii.sampler.is_null() {
                                     let sh = GenHandle::from_raw_handle(ii.sampler);
-                                    if let Some(samp) =
-                                        pools.samplers.get_ref_lockfree(sh.slot(), sh.generation())
-                                    {
-                                        ds.samplers[idx] = samp.0;
-                                        ds.samplers_mask |= 1u16 << idx;
-                                        wrote_samp = true;
+                                    if sh.matches_kind(HandleKind::Sampler) {
+                                        if let Some(samp) = pools
+                                            .samplers
+                                            .get_ref_lockfree(sh.slot(), sh.generation())
+                                        {
+                                            ds.samplers[idx] = samp.0;
+                                            ds.samplers_mask |= 1u16 << idx;
+                                            wrote_samp = true;
+                                        }
                                     }
                                 }
                                 if !wrote_samp {
@@ -2031,21 +2124,23 @@ impl VrooomDriver {
                                 let eff_len = run_len.min(img_cap - dst_base);
                                 cleared_len = cleared_len.max(eff_len);
                                 ds.write_image_run(dst_base, eff_len, |rel| {
-                                    let ii = &*w.pImageInfo.add(elem_off + rel);
+                                    let ii = &img_infos[elem_off + rel];
                                     if !ii.imageView.is_null() {
                                         let vh = GenHandle::from_raw_handle(ii.imageView);
-                                        if let Some(view) = pools
-                                            .image_views
-                                            .get_ref_lockfree(vh.slot(), vh.generation())
-                                        {
-                                            if let Some(binding) = view.cached_desc_binding {
-                                                return binding;
-                                            }
-                                            let imgs = pools.images.lock().unpoisoned();
-                                            if let Some(img) =
-                                                imgs.get(view.image.slot(), view.image.generation())
+                                        if vh.matches_kind(HandleKind::ImageView) {
+                                            if let Some(view) = pools
+                                                .image_views
+                                                .get_ref_lockfree(vh.slot(), vh.generation())
                                             {
-                                                return img.to_descriptor_binding(view);
+                                                if let Some(binding) = view.cached_desc_binding {
+                                                    return binding;
+                                                }
+                                                let imgs = pools.images.lock().unpoisoned();
+                                                if let Some(img) = imgs
+                                                    .get(view.image.slot(), view.image.generation())
+                                                {
+                                                    return img.to_descriptor_binding(view);
+                                                }
                                             }
                                         }
                                     }
@@ -2060,14 +2155,16 @@ impl VrooomDriver {
                                 let eff_len = run_len.min(samp_cap - dst_base);
                                 cleared_len = cleared_len.max(eff_len);
                                 ds.write_sampler_run(dst_base, eff_len, |rel| {
-                                    let ii = &*w.pImageInfo.add(elem_off + rel);
+                                    let ii = &img_infos[elem_off + rel];
                                     if !ii.sampler.is_null() {
                                         let sh = GenHandle::from_raw_handle(ii.sampler);
-                                        if let Some(samp) = pools
-                                            .samplers
-                                            .get_ref_lockfree(sh.slot(), sh.generation())
-                                        {
-                                            return Some(samp.0);
+                                        if sh.matches_kind(HandleKind::Sampler) {
+                                            if let Some(samp) = pools
+                                                .samplers
+                                                .get_ref_lockfree(sh.slot(), sh.generation())
+                                            {
+                                                return Some(samp.0);
+                                            }
                                         }
                                     }
                                     None
@@ -2079,9 +2176,9 @@ impl VrooomDriver {
                 }
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                    if w.pTexelBufferView.is_null() {
+                    let Some(bv_slice) = checked_raw_slice(w.pTexelBufferView, cnt) else {
                         continue;
-                    }
+                    };
                     let mut spans: Vec<(usize, usize, usize, u8)> = Vec::new();
                     ds.for_each_binding_span(
                         w.dstBinding,
@@ -2098,21 +2195,23 @@ impl VrooomDriver {
                         }
                         let eff_len = run_len.min(cap - dst_base);
                         ds.write_image_run(dst_base, eff_len, |rel| {
-                            let bv_raw = *w.pTexelBufferView.add(elem_off + rel);
+                            let bv_raw = bv_slice[elem_off + rel];
                             if !bv_raw.is_null() {
                                 let bvh = GenHandle::from_raw_handle(bv_raw);
-                                if let Some(bv) = pools
-                                    .buffer_views
-                                    .get_ref_lockfree(bvh.slot(), bvh.generation())
-                                {
-                                    if let Some(binding) = bv.cached_desc_binding {
-                                        return binding;
-                                    }
-                                    if let Some(buf) = pools
-                                        .buffers
-                                        .get_ref_lockfree(bv.buffer.slot(), bv.buffer.generation())
+                                if bvh.matches_kind(HandleKind::BufferView) {
+                                    if let Some(bv) = pools
+                                        .buffer_views
+                                        .get_ref_lockfree(bvh.slot(), bvh.generation())
                                     {
-                                        return bv.to_descriptor_binding(buf);
+                                        if let Some(binding) = bv.cached_desc_binding {
+                                            return binding;
+                                        }
+                                        if let Some(buf) = pools.buffers.get_ref_lockfree(
+                                            bv.buffer.slot(),
+                                            bv.buffer.generation(),
+                                        ) {
+                                            return bv.to_descriptor_binding(buf);
+                                        }
                                     }
                                 }
                             }
@@ -2154,11 +2253,11 @@ impl VrooomDriver {
                             as_count = aw.accelerationStructureCount as usize;
                         }
                     });
-                    if !as_ptr_arr.is_null() {
+                    let n = as_count.min(cnt);
+                    if let Some(as_slice) = checked_raw_slice(as_ptr_arr, n) {
                         let accel_structs = pools.accel_structs.lock().unpoisoned();
                         let cap = ds.slot_capacity_for_kind(DESC_KIND_BUF);
-                        let n = as_count.min(cnt);
-                        for d in 0..n {
+                        for (d, &raw_as) in as_slice.iter().enumerate() {
                             let (binding_idx, slot_kind) = ds.map_binding_with_kind(
                                 w.dstBinding,
                                 w.dstArrayElement.saturating_add(d as u32),
@@ -2166,7 +2265,6 @@ impl VrooomDriver {
                             if binding_idx >= cap {
                                 break;
                             }
-                            let raw_as = *as_ptr_arr.add(d);
                             if raw_as.is_null() {
                                 ds.write_buffer(
                                     binding_idx,
@@ -2176,17 +2274,28 @@ impl VrooomDriver {
                                 );
                             } else {
                                 let ash = GenHandle::from_raw_handle(raw_as);
-                                if let Some(a) = accel_structs.get(ash.slot(), ash.generation()) {
-                                    let (a_ptr, a_size) = resolve_as_ptr_size_lockfree(pools, a);
-                                    ds.write_buffer(
-                                        binding_idx,
-                                        DescriptorBufferBinding {
-                                            ptr: a_ptr,
-                                            size: a_size,
-                                        },
-                                        a_size,
-                                        false,
-                                    );
+                                if ash.matches_kind(HandleKind::AccelerationStructureKHR) {
+                                    if let Some(a) = accel_structs.get(ash.slot(), ash.generation())
+                                    {
+                                        let (a_ptr, a_size) =
+                                            resolve_as_ptr_size_lockfree(pools, a);
+                                        ds.write_buffer(
+                                            binding_idx,
+                                            DescriptorBufferBinding {
+                                                ptr: a_ptr,
+                                                size: a_size,
+                                            },
+                                            a_size,
+                                            false,
+                                        );
+                                    } else {
+                                        ds.write_buffer(
+                                            binding_idx,
+                                            DescriptorBufferBinding::default(),
+                                            0,
+                                            false,
+                                        );
+                                    }
                                 } else {
                                     ds.write_buffer(
                                         binding_idx,
@@ -2316,10 +2425,14 @@ impl VrooomDriver {
             }
         }
 
-        for i in 0..copy_n {
-            let c = &*p_descriptor_copies.add(i);
+        for c in copies {
             let src_h = GenHandle::from_raw_handle(c.srcSet);
             let dst_h = GenHandle::from_raw_handle(c.dstSet);
+            if !src_h.matches_kind(HandleKind::DescriptorSet)
+                || !dst_h.matches_kind(HandleKind::DescriptorSet)
+            {
+                continue;
+            }
             if src_h.slot() != dst_h.slot() {
                 if let (Some(src_slot), Some(dst_slot)) = (
                     pools
@@ -2960,6 +3073,10 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(layout);
+        if !h.matches_kind(HandleKind::DescriptorSetLayout) {
+            *p_layout_size_in_bytes = 0;
+            return;
+        }
         let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
         *p_layout_size_in_bytes = dsls
             .get(h.slot(), h.generation())
@@ -2978,6 +3095,10 @@ impl VrooomDriver {
         }
         let dev = &*(device as *const VrooomDevice);
         let h = GenHandle::from_raw_handle(layout);
+        if !h.matches_kind(HandleKind::DescriptorSetLayout) {
+            *p_offset = 0;
+            return;
+        }
         let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
         *p_offset = dsls
             .get(h.slot(), h.generation())
@@ -3008,42 +3129,48 @@ impl VrooomDriver {
         let dev = &*(device as *const VrooomDevice);
         let info = &*p_descriptor_info;
 
-        let resolve_img = |iv_handle: sys::VkImageView| -> DescriptorImageBinding {
+        let resolve_img = |iv_handle: sys::VkImageView| -> Option<DescriptorImageBinding> {
             if iv_handle.is_null() {
-                return DescriptorImageBinding::default();
+                return None;
             }
             #[cfg(feature = "hardened")]
             let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
             let vh = GenHandle::from_raw_handle(iv_handle);
-            let Some(view) = dev
+            if !vh.matches_kind(HandleKind::ImageView) {
+                return None;
+            }
+            let view = dev
                 .pools
                 .image_views
-                .get_ref_lockfree(vh.slot(), vh.generation())
-            else {
-                return DescriptorImageBinding::default();
-            };
-            if let Some(binding) = view.cached_desc_binding {
+                .get_ref_lockfree(vh.slot(), vh.generation())?;
+            let b = if let Some(binding) = view.cached_desc_binding {
                 binding
             } else {
                 let imgs = dev.pools.images.lock().unpoisoned();
                 imgs.get(view.image.slot(), view.image.generation())
-                    .map(|img| img.to_descriptor_binding(view))
-                    .unwrap_or_default()
+                    .map(|img| img.to_descriptor_binding(view))?
+            };
+            if b.ptr.is_null() {
+                None
+            } else {
+                Some(b)
             }
         };
 
-        let resolve_samp = |s_handle: sys::VkSampler| -> DescriptorSamplerBinding {
+        let resolve_samp = |s_handle: sys::VkSampler| -> Option<DescriptorSamplerBinding> {
             if s_handle.is_null() {
-                return DescriptorSamplerBinding::default();
+                return None;
             }
             #[cfg(feature = "hardened")]
             let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
             let sh = GenHandle::from_raw_handle(s_handle);
+            if !sh.matches_kind(HandleKind::Sampler) {
+                return None;
+            }
             dev.pools
                 .samplers
                 .get_ref_lockfree(sh.slot(), sh.generation())
                 .map(|s| s.0)
-                .unwrap_or_default()
         };
 
         let write_pod = |off: usize, bytes: &[u8]| {
@@ -3056,86 +3183,102 @@ impl VrooomDriver {
         match info.type_ {
             sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
                 if !info.data.pSampler.is_null() {
-                    let sb = resolve_samp(*info.data.pSampler);
-                    let src = core::slice::from_raw_parts(
-                        (&sb as *const DescriptorSamplerBinding) as *const u8,
-                        core::mem::size_of::<DescriptorSamplerBinding>(),
-                    );
-                    write_pod(0, src);
+                    if let Some(sb) = resolve_samp(*info.data.pSampler) {
+                        let src = core::slice::from_raw_parts(
+                            (&sb as *const DescriptorSamplerBinding) as *const u8,
+                            core::mem::size_of::<DescriptorSamplerBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
                 if !info.data.pCombinedImageSampler.is_null() {
                     let ii = &*info.data.pCombinedImageSampler;
-                    let ib = resolve_img(ii.imageView);
-                    let img_src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, img_src);
-                    let sb = resolve_samp(ii.sampler);
-                    let samp_src = core::slice::from_raw_parts(
-                        (&sb as *const DescriptorSamplerBinding) as *const u8,
-                        core::mem::size_of::<DescriptorSamplerBinding>(),
-                    );
-                    write_pod(vrooom_jit::DB_DESC_SIZE_IMAGE as usize, samp_src);
+                    if let Some(ib) = resolve_img(ii.imageView) {
+                        let img_src = core::slice::from_raw_parts(
+                            (&ib as *const DescriptorImageBinding) as *const u8,
+                            core::mem::size_of::<DescriptorImageBinding>(),
+                        );
+                        write_pod(0, img_src);
+                    }
+                    if let Some(sb) = resolve_samp(ii.sampler) {
+                        let samp_src = core::slice::from_raw_parts(
+                            (&sb as *const DescriptorSamplerBinding) as *const u8,
+                            core::mem::size_of::<DescriptorSamplerBinding>(),
+                        );
+                        write_pod(vrooom_jit::DB_DESC_SIZE_IMAGE as usize, samp_src);
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
                 if !info.data.pSampledImage.is_null() {
                     let ii = &*info.data.pSampledImage;
-                    let ib = resolve_img(ii.imageView);
-                    let src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, src);
+                    if let Some(ib) = resolve_img(ii.imageView) {
+                        let src = core::slice::from_raw_parts(
+                            (&ib as *const DescriptorImageBinding) as *const u8,
+                            core::mem::size_of::<DescriptorImageBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE => {
                 if !info.data.pStorageImage.is_null() {
                     let ii = &*info.data.pStorageImage;
-                    let ib = resolve_img(ii.imageView);
-                    let src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, src);
+                    if let Some(ib) = resolve_img(ii.imageView) {
+                        let src = core::slice::from_raw_parts(
+                            (&ib as *const DescriptorImageBinding) as *const u8,
+                            core::mem::size_of::<DescriptorImageBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => {
                 if !info.data.pInputAttachmentImage.is_null() {
                     let ii = &*info.data.pInputAttachmentImage;
-                    let ib = resolve_img(ii.imageView);
-                    let src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, src);
+                    if let Some(ib) = resolve_img(ii.imageView) {
+                        let src = core::slice::from_raw_parts(
+                            (&ib as *const DescriptorImageBinding) as *const u8,
+                            core::mem::size_of::<DescriptorImageBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
                 if !info.data.pUniformTexelBuffer.is_null() {
                     let ai = &*info.data.pUniformTexelBuffer;
-                    let ib =
-                        BufferViewState::descriptor_from_address(ai.address, ai.range, ai.format);
-                    let src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, src);
+                    if ai.address != 0 && ai.range != 0 && ai.range != u64::MAX {
+                        let ib = BufferViewState::descriptor_from_address(
+                            ai.address, ai.range, ai.format,
+                        );
+                        if !ib.ptr.is_null() {
+                            let src = core::slice::from_raw_parts(
+                                (&ib as *const DescriptorImageBinding) as *const u8,
+                                core::mem::size_of::<DescriptorImageBinding>(),
+                            );
+                            write_pod(0, src);
+                        }
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
                 if !info.data.pStorageTexelBuffer.is_null() {
                     let ai = &*info.data.pStorageTexelBuffer;
-                    let ib =
-                        BufferViewState::descriptor_from_address(ai.address, ai.range, ai.format);
-                    let src = core::slice::from_raw_parts(
-                        (&ib as *const DescriptorImageBinding) as *const u8,
-                        core::mem::size_of::<DescriptorImageBinding>(),
-                    );
-                    write_pod(0, src);
+                    if ai.address != 0 && ai.range != 0 && ai.range != u64::MAX {
+                        let ib = BufferViewState::descriptor_from_address(
+                            ai.address, ai.range, ai.format,
+                        );
+                        if !ib.ptr.is_null() {
+                            let src = core::slice::from_raw_parts(
+                                (&ib as *const DescriptorImageBinding) as *const u8,
+                                core::mem::size_of::<DescriptorImageBinding>(),
+                            );
+                            write_pod(0, src);
+                        }
+                    }
                 }
             }
             sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
@@ -5596,5 +5739,233 @@ mod descriptor_layout_support_tests {
             VrooomDriver::unmap_memory(dev.device, mem);
             VrooomDriver::free_memory(dev.device, mem, null());
         }
+    }
+
+    #[test]
+    fn descriptor_buffer_proc_addr_gating_vulkan_14_and_maintenance6() {
+        use core::ptr::{null, null_mut};
+
+        let make_dev = |api_version: u32, exts: &[&[u8]]| -> (sys::VkInstance, sys::VkDevice) {
+            let app = sys::VkApplicationInfo {
+                sType: sys::VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                apiVersion: api_version,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let ici = sys::VkInstanceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                pApplicationInfo: &app,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut inst = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_instance(&ici, null(), &mut inst) },
+                sys::VK_SUCCESS
+            );
+            let mut cnt = 1u32;
+            let mut pdev = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::enumerate_physical_devices(inst, &mut cnt, &mut pdev) },
+                sys::VK_SUCCESS
+            );
+            let prio = 1.0f32;
+            let qci = sys::VkDeviceQueueCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                queueCount: 1,
+                pQueuePriorities: &prio,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let ext_ptrs: Vec<*const core::ffi::c_char> =
+                exts.iter().map(|s| s.as_ptr().cast()).collect();
+            let dci = sys::VkDeviceCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                queueCreateInfoCount: 1,
+                pQueueCreateInfos: &qci,
+                enabledExtensionCount: ext_ptrs.len() as u32,
+                ppEnabledExtensionNames: ext_ptrs.as_ptr(),
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut dev = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_device(pdev, &dci, null(), &mut dev) },
+                sys::VK_SUCCESS
+            );
+            (inst, dev)
+        };
+
+        let core_12: [&[u8]; 12] = [
+            b"vkGetDescriptorSetLayoutSizeEXT\0",
+            b"vkGetDescriptorSetLayoutBindingOffsetEXT\0",
+            b"vkGetDescriptorEXT\0",
+            b"vkCmdBindDescriptorBuffersEXT\0",
+            b"vkCmdSetDescriptorBufferOffsetsEXT\0",
+            b"vkCmdBindDescriptorBufferEmbeddedSamplersEXT\0",
+            b"vkGetBufferOpaqueCaptureDescriptorDataEXT\0",
+            b"vkGetImageOpaqueCaptureDescriptorDataEXT\0",
+            b"vkGetImageViewOpaqueCaptureDescriptorDataEXT\0",
+            b"vkGetSamplerOpaqueCaptureDescriptorDataEXT\0",
+            b"vkCmdSetDescriptorBufferOffsets2EXT\0",
+            b"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT\0",
+        ];
+        let as_cmd: &[u8] = b"vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT\0";
+
+        // 1. Vulkan 1.4 + VK_EXT_descriptor_buffer (without redundant VK_KHR_maintenance6 or AS):
+        //    All 12 core DB commands including *2EXT MUST resolve; AS capture data requires AS ext.
+        let (inst14, dev14) = make_dev(
+            vrooom_vk::vk_make_api_version(0, 1, 4, 0),
+            &[b"VK_EXT_descriptor_buffer\0"],
+        );
+        for name in core_12 {
+            let pfn = unsafe { VrooomDriver::get_device_proc_addr(dev14, name.as_ptr().cast()) };
+            assert!(
+                pfn.is_some(),
+                "1.4 + VK_EXT_descriptor_buffer must expose {}",
+                core::str::from_utf8(&name[..name.len() - 1]).unwrap()
+            );
+        }
+        assert!(
+            unsafe { VrooomDriver::get_device_proc_addr(dev14, as_cmd.as_ptr().cast()) }.is_none(),
+            "AS capture descriptor proc must require VK_KHR_acceleration_structure"
+        );
+        unsafe {
+            VrooomDriver::destroy_device(dev14, null());
+            VrooomDriver::destroy_instance(inst14, null());
+        }
+
+        // 1b. With VK_KHR_acceleration_structure enabled, the 13th proc resolves too.
+        let (inst_as, dev_as) = make_dev(
+            vrooom_vk::vk_make_api_version(0, 1, 4, 0),
+            &[
+                b"VK_EXT_descriptor_buffer\0",
+                b"VK_KHR_acceleration_structure\0",
+            ],
+        );
+        assert!(
+            unsafe { VrooomDriver::get_device_proc_addr(dev_as, as_cmd.as_ptr().cast()) }.is_some(),
+            "1.4 + VK_EXT_descriptor_buffer + VK_KHR_acceleration_structure must expose AS proc"
+        );
+        unsafe {
+            VrooomDriver::destroy_device(dev_as, null());
+            VrooomDriver::destroy_instance(inst_as, null());
+        }
+
+        // 2. Vulkan 1.3 + VK_KHR_maintenance6 ONLY (without VK_EXT_descriptor_buffer):
+        //    *2EXT commands MUST return None!
+        let (inst13, dev13) = make_dev(
+            vrooom_vk::vk_make_api_version(0, 1, 3, 0),
+            &[b"VK_KHR_maintenance6\0"],
+        );
+        for name in [
+            b"vkCmdSetDescriptorBufferOffsets2EXT\0".as_slice(),
+            b"vkCmdBindDescriptorBufferEmbeddedSamplers2EXT\0".as_slice(),
+        ] {
+            let pfn = unsafe { VrooomDriver::get_device_proc_addr(dev13, name.as_ptr().cast()) };
+            assert!(
+                pfn.is_none(),
+                "VK_KHR_maintenance6 without VK_EXT_descriptor_buffer must not expose {}",
+                core::str::from_utf8(&name[..name.len() - 1]).unwrap()
+            );
+        }
+        unsafe {
+            VrooomDriver::destroy_device(dev13, null());
+            VrooomDriver::destroy_instance(inst13, null());
+        }
+    }
+
+    #[test]
+    fn descriptor_buffer_null_bytes_nan_sampler_and_embedded_limit() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+
+        // 1. Byte-identical null descriptors for NULL struct ptr vs VK_NULL_HANDLE / addr==0.
+        let mut a = [0xAAu8; 192];
+        let mut b = [0x55u8; 192];
+        let null_ii = sys::VkDescriptorImageInfo {
+            sampler: null_mut(),
+            imageView: null_mut(),
+            imageLayout: 0,
+        };
+        let gdi_null_ptr = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            data: sys::VkDescriptorDataEXT {
+                pCombinedImageSampler: null(),
+            },
+        };
+        let gdi_null_handles = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            data: sys::VkDescriptorDataEXT {
+                pCombinedImageSampler: &null_ii,
+            },
+        };
+        unsafe {
+            VrooomDriver::get_descriptor_ext(dev.device, &gdi_null_ptr, 192, a.as_mut_ptr().cast());
+            VrooomDriver::get_descriptor_ext(
+                dev.device,
+                &gdi_null_handles,
+                192,
+                b.as_mut_ptr().cast(),
+            );
+        }
+        assert_eq!(a, [0u8; 192]);
+        assert_eq!(a, b);
+
+        // 2. NaN sampler LODs / anisotropy are sanitized at vkCreateSampler time.
+        let sci_nan = sys::VkSamplerCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            mipLodBias: f32::NAN,
+            minLod: f32::NAN,
+            maxLod: f32::NAN,
+            maxAnisotropy: f32::NAN,
+            ..unsafe { core::mem::zeroed() }
+        };
+        let mut samp = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_sampler(dev.device, &sci_nan, null(), &mut samp) },
+            sys::VK_SUCCESS
+        );
+        let mut s_bytes = [0u8; 64];
+        let gdi_s = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_SAMPLER,
+            data: sys::VkDescriptorDataEXT { pSampler: &samp },
+        };
+        unsafe {
+            VrooomDriver::get_descriptor_ext(dev.device, &gdi_s, 64, s_bytes.as_mut_ptr().cast());
+        }
+        let sb: DescriptorSamplerBinding =
+            unsafe { core::ptr::read_unaligned(s_bytes.as_ptr().cast()) };
+        assert!(sb.mip_lod_bias.is_finite());
+        assert!(sb.min_lod.is_finite());
+        assert!(sb.max_lod.is_finite() && sb.max_lod >= sb.min_lod);
+        assert!(sb.max_anisotropy.is_finite() && (1.0..=16.0).contains(&sb.max_anisotropy));
+        unsafe { VrooomDriver::destroy_sampler(dev.device, samp, null()) };
+
+        // 3. Embedded immutable sampler layout support respects maxEmbeddedImmutableSamplers (4096).
+        let emb_b = sys::VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_SAMPLER,
+            descriptorCount: 5000,
+            stageFlags: sys::VK_SHADER_STAGE_ALL,
+            pImmutableSamplers: null(),
+        };
+        let emb_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: null(),
+            flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT,
+            bindingCount: 1,
+            pBindings: &emb_b,
+        };
+        let mut sup = sys::VkDescriptorSetLayoutSupport {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+            pNext: null_mut(),
+            supported: sys::VK_TRUE,
+        };
+        unsafe { VrooomDriver::get_descriptor_set_layout_support(dev.device, &emb_ci, &mut sup) };
+        assert_eq!(sup.supported, sys::VK_FALSE);
     }
 }

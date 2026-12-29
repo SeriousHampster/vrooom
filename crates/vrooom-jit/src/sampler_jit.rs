@@ -1877,7 +1877,7 @@ mod tests {
         arena.reclaim_retired();
         assert_eq!(arena.stats().total_live_allocs, 0);
 
-        // Strided linear plane view (e.g. R8_UNORM with plane_pixel_strides[0] == 2) must
+        // Strided linear plane view (e.g. R8_UNORM with plane0_pixel_stride == 2) must
         // bypass inline JIT / fast wave samplers and step by pixel_stride == 2 cleanly.
         let mut interleaved = [10u8, 250, 20, 250, 30, 250, 40, 250]; // 2x2 Cb(even), Cr(odd)
         let mut desc_s = Box::new(DescriptorTable::default());

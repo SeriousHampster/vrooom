@@ -487,7 +487,6 @@ pub struct CmdBindDescriptorBuffersPayload {
     pub count: u32,
     pub _pad: u32,
     pub addrs: [u64; 8],
-    pub usages: [u32; 8],
 }
 
 #[repr(C)]

@@ -850,8 +850,8 @@ static void clamp_properties_pnext(void* pNext) {
             if (p12->maxPerStageDescriptorUpdateAfterBindSamplers > 500000) {
                 p12->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
             }
-            if (p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 64) {
-                p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 64;
+            if (p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 500000) {
+                p12->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 500000;
             }
             if (p12->maxPerStageDescriptorUpdateAfterBindStorageBuffers > 500000) {
                 p12->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
@@ -871,8 +871,8 @@ static void clamp_properties_pnext(void* pNext) {
             if (p12->maxDescriptorSetUpdateAfterBindSamplers > 500000) {
                 p12->maxDescriptorSetUpdateAfterBindSamplers = 500000;
             }
-            if (p12->maxDescriptorSetUpdateAfterBindUniformBuffers > 256) {
-                p12->maxDescriptorSetUpdateAfterBindUniformBuffers = 256;
+            if (p12->maxDescriptorSetUpdateAfterBindUniformBuffers > 500000) {
+                p12->maxDescriptorSetUpdateAfterBindUniformBuffers = 500000;
             }
             if (p12->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic > 16) {
                 p12->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 16;
@@ -901,8 +901,8 @@ static void clamp_properties_pnext(void* pNext) {
             if (di->maxPerStageDescriptorUpdateAfterBindSamplers > 500000) {
                 di->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
             }
-            if (di->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 64) {
-                di->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 64;
+            if (di->maxPerStageDescriptorUpdateAfterBindUniformBuffers > 500000) {
+                di->maxPerStageDescriptorUpdateAfterBindUniformBuffers = 500000;
             }
             if (di->maxPerStageDescriptorUpdateAfterBindStorageBuffers > 500000) {
                 di->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
@@ -922,8 +922,8 @@ static void clamp_properties_pnext(void* pNext) {
             if (di->maxDescriptorSetUpdateAfterBindSamplers > 500000) {
                 di->maxDescriptorSetUpdateAfterBindSamplers = 500000;
             }
-            if (di->maxDescriptorSetUpdateAfterBindUniformBuffers > 256) {
-                di->maxDescriptorSetUpdateAfterBindUniformBuffers = 256;
+            if (di->maxDescriptorSetUpdateAfterBindUniformBuffers > 500000) {
+                di->maxDescriptorSetUpdateAfterBindUniformBuffers = 500000;
             }
             if (di->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic > 16) {
                 di->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = 16;

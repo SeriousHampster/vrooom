@@ -1072,10 +1072,13 @@ impl CpTokenSink<'_> {
                                 &mut dst_state.inline_ubo_refs,
                             )
                         } else {
+                            dst_state.ext_desc_refs = core::array::from_fn(|_| None);
+                            dst_state.inline_ubo_refs = core::array::from_fn(|_| None);
                             false
                         };
                         db_refs || push_refs
                     } else {
+                        dst_state.db_embedded_refs = core::array::from_fn(|_| None);
                         self.populate_descriptor_table(
                             &self.state.bound_graphics_sets,
                             &self.state.bound_graphics_dyn_offsets,
@@ -1326,7 +1329,7 @@ impl CpTokenSink<'_> {
                         // VS/GS descriptor pointers or backing ext/inline slabs mid-draw.
                         // Copy `gs_descriptors` from the repointed `vs_descriptors` BEFORE
                         // VS sampler-site resolution so GS inherits the scratch-owned
-                        // `ext_dyn_buffers` pointers rather than aliasing `dst_state`.
+                        // `ext_dyn_page0` pointers rather than aliasing `dst_state`.
                         self.state.vs_scratch.snapshot_descriptors_from(dst_state);
                         *self.state.vs_scratch.gs_descriptors =
                             *self.state.vs_scratch.vs_descriptors;

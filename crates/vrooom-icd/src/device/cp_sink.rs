@@ -366,9 +366,15 @@ impl VsScratch {
     #[inline]
     pub(super) fn clear_desc_refs(&mut self) {
         self.vs_ext_desc_refs = Default::default();
-        self.vs_ext_dyn_page0 = core::array::from_fn(|_| None);
         self.vs_inline_ubo_refs = Default::default();
         self.vs_db_embedded_refs = core::array::from_fn(|_| None);
+        // Keep `vs_ext_dyn_page0` POD scratch buffers allocated across submits to avoid
+        // repeated 4 KiB heap churn; clear the raw pointers in `vs_descriptors`.
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            self.vs_descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.vs_descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.vs_descriptors.db_embedded_sampler_lens[s] = 0;
+        }
     }
 
     #[inline]
@@ -399,8 +405,8 @@ pub(super) struct CpState {
     pub(super) next_state_slot: usize,
     pub(super) next_gfx_state_slot: usize,
     /// Tracks whether any populated graphics/compute `StateRing` slot holds an `ext_desc_refs`,
-    /// `ext_dyn_buffers`, or `inline_ubo_refs` snapshot, plus the high-water slot prefix to clear
-    /// at quiescence so idle-GPU descriptor updates see `Arc::strong_count == 1`.
+    /// `ext_dyn_page0`, `inline_ubo_refs`, or `db_embedded_refs` snapshot, plus the high-water
+    /// slot prefix to clear at quiescence so idle-GPU descriptor updates see `Arc::strong_count == 1`.
     pub(super) gfx_has_desc_refs: bool,
     pub(super) gfx_desc_ref_hwm: usize,
     pub(super) comp_has_desc_refs: bool,
@@ -947,10 +953,9 @@ impl CpTokenSink<'_> {
         let cnt = (p.count as usize).min(8);
         let dbr = self.shared.pools.desc_buffer_ranges.lock().unpoisoned();
         for i in 0..cnt {
-            #[cfg_attr(not(feature = "hardened"), allow(unused_mut))]
             let mut addr = p.addrs[i];
             let mut range = 0u64;
-            if addr != 0 {
+            if addr != 0 && addr.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT) {
                 for &(_, base, sz) in dbr.iter() {
                     let end = base.saturating_add(sz);
                     if addr >= base && addr < end {
@@ -962,6 +967,8 @@ impl CpTokenSink<'_> {
                     addr = 0;
                     range = 0;
                 }
+            } else {
+                addr = 0;
             }
             self.state.bound_db_addrs[i] = addr;
             self.state.bound_db_ranges[i] = range;
@@ -982,10 +989,13 @@ impl CpTokenSink<'_> {
         let cnt = (p.set_count as usize).min(MAX_DESCRIPTOR_SETS.saturating_sub(first));
         let is_gfx = p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
         let mut changed = false;
-        let target = if is_gfx {
-            &mut self.state.gfx_db_sets
+        let (target, emb_target) = if is_gfx {
+            (&mut self.state.gfx_db_sets, &mut self.state.gfx_db_embedded)
         } else {
-            &mut self.state.comp_db_sets
+            (
+                &mut self.state.comp_db_sets,
+                &mut self.state.comp_db_embedded,
+            )
         };
         for i in 0..cnt {
             let slot = first + i;
@@ -993,6 +1003,7 @@ impl CpTokenSink<'_> {
             let off = p.offsets[i];
             let next = if bi < self.state.bound_db_count
                 && self.state.bound_db_addrs[bi] != 0
+                && off.is_multiple_of(vrooom_jit::DB_OFFSET_ALIGNMENT)
                 && off < self.state.bound_db_ranges[bi]
             {
                 DescriptorBufferSetBinding {
@@ -1006,6 +1017,9 @@ impl CpTokenSink<'_> {
                 || target[slot].range_bytes != next.range_bytes
             {
                 target[slot] = next;
+                changed = true;
+            }
+            if emb_target[slot].take().is_some() {
                 changed = true;
             }
         }
@@ -1033,9 +1047,11 @@ impl CpTokenSink<'_> {
         let is_gfx = p.bind_point == sys::VK_PIPELINE_BIND_POINT_GRAPHICS as u32;
         if is_gfx {
             self.state.gfx_db_embedded[set] = dsl.db_embedded_samplers.clone();
+            self.state.gfx_db_sets[set] = DescriptorBufferSetBinding::default();
             self.state.gfx_state_dirty = true;
         } else {
             self.state.comp_db_embedded[set] = dsl.db_embedded_samplers.clone();
+            self.state.comp_db_sets[set] = DescriptorBufferSetBinding::default();
             self.state.comp_state_dirty = true;
         }
     }

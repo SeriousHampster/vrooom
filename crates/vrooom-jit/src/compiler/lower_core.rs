@@ -696,6 +696,8 @@ pub(super) struct WaveLowerer<'a> {
     pub(super) fs_uncond_color_comp_mask: [u8; 9],
     pub(super) sample_sites: Vec<SampleSiteDesc>,
     pub(super) tex_scratch_slot: StackSlot,
+    #[cfg(feature = "hardened")]
+    pub(super) db_buf_out_slot: StackSlot,
     pub(super) wave_tex_ready: HashMap<u32, WaveTexSlotInfo>,
     pub(super) wave_tex_skip_entry: HashSet<usize>,
     pub(super) wave_tex_entry_label: u32,
@@ -1064,6 +1066,9 @@ impl<'a> WaveLowerer<'a> {
         // ABI (bytes 0..320) plus descriptor-buffer 4-lane pointer/mask arrays (bytes 320..400).
         let tex_scratch_slot =
             fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 400, 4));
+        #[cfg(feature = "hardened")]
+        let db_buf_out_slot =
+            fb.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
         let dummy = Value::from_u32(0);
         Self {
             spv,
@@ -1211,6 +1216,8 @@ impl<'a> WaveLowerer<'a> {
             fs_uncond_color_comp_mask: [0; 9],
             sample_sites: Vec::new(),
             tex_scratch_slot,
+            #[cfg(feature = "hardened")]
+            db_buf_out_slot,
             wave_tex_ready: HashMap::new(),
             wave_tex_skip_entry: HashSet::new(),
             wave_tex_entry_label: 0,

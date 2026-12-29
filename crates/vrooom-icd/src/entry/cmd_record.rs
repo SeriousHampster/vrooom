@@ -34,7 +34,7 @@ struct PushDescRecordBuf<'a> {
     layout_ptr: u64,
     layout_id: u64,
     record_mem_free_epoch: u64,
-    stack: [u8; 4096],
+    stack: core::mem::MaybeUninit<[u8; 4096]>,
     stack_len: usize,
     heap: Vec<u8>,
     entry_count: u32,
@@ -59,7 +59,7 @@ impl<'a> PushDescRecordBuf<'a> {
             layout_ptr,
             layout_id,
             record_mem_free_epoch,
-            stack: [0u8; 4096],
+            stack: core::mem::MaybeUninit::uninit(),
             stack_len: 0,
             heap: Vec::new(),
             entry_count: 0,
@@ -87,7 +87,8 @@ impl<'a> PushDescRecordBuf<'a> {
             _pad: 0,
         };
         let bytes: &[u8] = if self.heap.is_empty() {
-            &self.stack[..self.stack_len]
+            // SAFETY: `self.stack[..self.stack_len]` was initialized by `append_bytes`.
+            unsafe { core::slice::from_raw_parts(self.stack.as_ptr().cast::<u8>(), self.stack_len) }
         } else {
             &self.heap
         };
@@ -102,18 +103,28 @@ impl<'a> PushDescRecordBuf<'a> {
     }
 
     fn append_bytes(&mut self, bytes: &[u8]) -> bool {
-        if self.heap.is_empty() && self.stack_len + bytes.len() <= self.stack.len() {
-            self.stack[self.stack_len..self.stack_len + bytes.len()].copy_from_slice(bytes);
+        if self.heap.is_empty() && self.stack_len + bytes.len() <= 4096 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.stack.as_mut_ptr().cast::<u8>().add(self.stack_len),
+                    bytes.len(),
+                );
+            }
             self.stack_len += bytes.len();
             return true;
         }
         if self.heap.is_empty() {
-            let cap = (self.stack_len + bytes.len()).max(self.stack.len() * 2);
+            let cap = (self.stack_len + bytes.len()).max(4096 * 2);
             if self.heap.try_reserve(cap).is_err() {
                 self.cb.tokens.oom_or_overflow = true;
                 return false;
             }
-            self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+            // SAFETY: `self.stack[..self.stack_len]` was initialized by prior `append_bytes`.
+            let init = unsafe {
+                core::slice::from_raw_parts(self.stack.as_ptr().cast::<u8>(), self.stack_len)
+            };
+            self.heap.extend_from_slice(init);
             self.stack_len = 0;
         } else if self.heap.try_reserve(bytes.len()).is_err() {
             self.cb.tokens.oom_or_overflow = true;
@@ -812,13 +823,10 @@ impl VrooomDriver {
             count: cnt as u32,
             _pad: 0,
             addrs: [0; 8],
-            usages: [0; 8],
         };
-        if !p_binding_infos.is_null() && cnt > 0 {
-            for i in 0..cnt {
-                let bi = &*p_binding_infos.add(i);
+        if let Some(infos) = checked_raw_slice(p_binding_infos, cnt) {
+            for (i, bi) in infos.iter().enumerate() {
                 payload.addrs[i] = bi.address;
-                payload.usages[i] = bi.usage;
             }
         }
         let _ = cb
@@ -845,6 +853,12 @@ impl VrooomDriver {
         }
         let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
         let cnt = (set_count as usize).min(MAX_DESCRIPTOR_SETS.saturating_sub(first_set as usize));
+        let (Some(indices), Some(offsets)) = (
+            checked_raw_slice(p_buffer_indices, cnt),
+            checked_raw_slice(p_offsets, cnt),
+        ) else {
+            return;
+        };
         let mut payload = vrooom_cmd::CmdSetDescriptorBufferOffsetsPayload {
             bind_point: pipeline_bind_point as u32,
             first_set,
@@ -853,10 +867,8 @@ impl VrooomDriver {
             buffer_indices: [0; 8],
             offsets: [0; 8],
         };
-        for i in 0..cnt {
-            payload.buffer_indices[i] = *p_buffer_indices.add(i);
-            payload.offsets[i] = *p_offsets.add(i);
-        }
+        payload.buffer_indices[..cnt].copy_from_slice(indices);
+        payload.offsets[..cnt].copy_from_slice(offsets);
         let _ = cb
             .tokens
             .push_pod(CmdOpcode::SetDescriptorBufferOffsetsEXT, 0, &payload);
@@ -1039,18 +1051,22 @@ impl VrooomDriver {
             layout_id,
             record_mem_free_epoch,
         );
-        for i in 0..descriptor_write_count as usize {
-            let w = &*p_descriptor_writes.add(i);
+        let Some(writes) = checked_raw_slice(p_descriptor_writes, descriptor_write_count as usize)
+        else {
+            return;
+        };
+        for w in writes {
             match w.descriptorType {
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => {
-                    if w.pBufferInfo.is_null() {
+                    let Some(buf_infos) =
+                        checked_raw_slice(w.pBufferInfo, w.descriptorCount as usize)
+                    else {
                         continue;
-                    }
-                    for d in 0..w.descriptorCount as usize {
-                        let bi = &*w.pBufferInfo.add(d);
+                    };
+                    for (d, bi) in buf_infos.iter().enumerate() {
                         let payload = resolve_push_buffer(pools, bi);
                         if !enc.push_record_parts(
                             PUSH_WRITE_BUFFER,
@@ -1065,11 +1081,12 @@ impl VrooomDriver {
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
-                    if w.pImageInfo.is_null() {
+                    let Some(img_infos) =
+                        checked_raw_slice(w.pImageInfo, w.descriptorCount as usize)
+                    else {
                         continue;
-                    }
-                    for d in 0..w.descriptorCount as usize {
-                        let ii = &*w.pImageInfo.add(d);
+                    };
+                    for (d, ii) in img_infos.iter().enumerate() {
                         let img = resolve_push_image(pools, ii.imageView);
                         let samp = resolve_push_sampler(pools, ii.sampler);
                         let mut flags = 0u8;
@@ -1100,11 +1117,12 @@ impl VrooomDriver {
                 sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => {
-                    if w.pImageInfo.is_null() {
+                    let Some(img_infos) =
+                        checked_raw_slice(w.pImageInfo, w.descriptorCount as usize)
+                    else {
                         continue;
-                    }
-                    for d in 0..w.descriptorCount as usize {
-                        let ii = &*w.pImageInfo.add(d);
+                    };
+                    for (d, ii) in img_infos.iter().enumerate() {
                         let img = resolve_push_image(pools, ii.imageView);
                         let (flags, part_a) = if let Some(ref b) = img {
                             (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
@@ -1124,11 +1142,12 @@ impl VrooomDriver {
                     }
                 }
                 sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
-                    if w.pImageInfo.is_null() {
+                    let Some(img_infos) =
+                        checked_raw_slice(w.pImageInfo, w.descriptorCount as usize)
+                    else {
                         continue;
-                    }
-                    for d in 0..w.descriptorCount as usize {
-                        let ii = &*w.pImageInfo.add(d);
+                    };
+                    for (d, ii) in img_infos.iter().enumerate() {
                         let samp = resolve_push_sampler(pools, ii.sampler);
                         let (flags, part_a) = if let Some(ref s) = samp {
                             (PUSH_FLAG_HAS_SAMPLER, pod_as_bytes(s))
@@ -1149,11 +1168,12 @@ impl VrooomDriver {
                 }
                 sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
                 | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
-                    if w.pTexelBufferView.is_null() {
+                    let Some(bv_slice) =
+                        checked_raw_slice(w.pTexelBufferView, w.descriptorCount as usize)
+                    else {
                         continue;
-                    }
-                    for d in 0..w.descriptorCount as usize {
-                        let bv = *w.pTexelBufferView.add(d);
+                    };
+                    for (d, &bv) in bv_slice.iter().enumerate() {
                         let img = resolve_push_buffer_view(pools, bv);
                         let (flags, part_a) = if let Some(ref b) = img {
                             (PUSH_FLAG_HAS_IMAGE, pod_as_bytes(b))
@@ -1215,10 +1235,9 @@ impl VrooomDriver {
                             as_count = aw.accelerationStructureCount as usize;
                         }
                     });
-                    if !as_ptr_arr.is_null() {
-                        let n = as_count.min(w.descriptorCount as usize);
-                        for d in 0..n {
-                            let raw_as = *as_ptr_arr.add(d);
+                    let n = as_count.min(w.descriptorCount as usize);
+                    if let Some(as_slice) = checked_raw_slice(as_ptr_arr, n) {
+                        for (d, &raw_as) in as_slice.iter().enumerate() {
                             let payload = resolve_push_accel(pools, raw_as);
                             if !enc.push_record_parts(
                                 PUSH_WRITE_ACCEL_STRUCT,

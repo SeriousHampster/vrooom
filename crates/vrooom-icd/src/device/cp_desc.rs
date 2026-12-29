@@ -356,7 +356,11 @@ impl CpTokenSink<'_> {
         out.db_sets = *db_sets;
         let mut any_refs = false;
         for s in 0..MAX_DESCRIPTOR_SETS {
-            if let Some(arc) = bound_embedded[s].as_ref().or(pipe_immutable[s].as_ref()) {
+            // Non-embedded DB sets with `pImmutableSamplers` populate `pipe_immutable[s]`
+            // (and leave `bound_embedded[s]` irrelevant); embedded sampler sets leave
+            // `pipe_immutable[s] = None` and supply `bound_embedded[s]` via
+            // `vkCmdBindDescriptorBufferEmbeddedSamplers*EXT`.
+            if let Some(arc) = pipe_immutable[s].as_ref().or(bound_embedded[s].as_ref()) {
                 out.db_embedded_samplers[s] = arc.as_ptr();
                 out.db_embedded_sampler_lens[s] = arc.len().min(u32::MAX as usize) as u32;
                 out_embedded_refs[s] = Some(Arc::clone(arc));
@@ -371,7 +375,7 @@ impl CpTokenSink<'_> {
     }
 
     /// Populate `out` in-place from bound descriptor sets (and/or pushed descriptor sets) + dynamic
-    /// buffer offsets (zero stack copies of the ~41 KiB `DescriptorTable`, and skips zeroing sets
+    /// buffer offsets (zero stack copies of the ~27 KiB `DescriptorTable`, and skips zeroing sets
     /// that were already empty via `populated_mask`!).
     ///
     /// Returns `true` if any set retains an `ext_desc_refs`, `ext_dyn_page0`, or `inline_ubo_refs`

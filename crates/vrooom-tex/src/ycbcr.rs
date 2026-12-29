@@ -92,13 +92,10 @@ fn wrap_clamp_or_mode(coord: i32, size: i32, mode: u8) -> i32 {
         0 => coord.rem_euclid(size), // REPEAT
         1 => {
             // MIRRORED_REPEAT
-            let period = size * 2;
-            let m = coord.rem_euclid(period);
-            if m < size {
-                m
-            } else {
-                period - 1 - m
-            }
+            let s64 = size as i64;
+            let period = s64 * 2;
+            let m = (coord as i64).rem_euclid(period);
+            (if m < s64 { m } else { period - 1 - m }) as i32
         }
         4 => {
             // MIRROR_CLAMP_TO_EDGE

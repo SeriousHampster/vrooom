@@ -43,13 +43,13 @@ fuzz_target!(|data: &[u8]| {
 
     // 1. VK_KHR_pipeline_binary compute + graphics deserializers (raw AND magic-prefixed so
     //    mutations immediately reach the post-header payload decoders without having to guess
-    //    the 8-byte `VROOMBC4`/`VROOMBG7` signature first).
+    //    the 8-byte `VROOMBC*`/`VROOMBG*` signature first).
     vulkan_vrooom::fuzz_probes::probe_pipeline_binary(data);
     if data.len() >= 2 {
         let magic: &[u8; 8] = if (data[0] & 1) == 0 {
-            b"VROOMBC4"
+            vulkan_vrooom::fuzz_probes::PIPELINE_BINARY_MAGIC_COMPUTE
         } else {
-            b"VROOMBG7"
+            vulkan_vrooom::fuzz_probes::PIPELINE_BINARY_MAGIC_GRAPHICS
         };
         let mut prefixed = Vec::with_capacity(8 + data.len() - 1);
         prefixed.extend_from_slice(magic);

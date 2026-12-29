@@ -64,6 +64,22 @@ pub(super) struct MathHelperIds {
     pub(super) hardened_check_bda: FuncId,
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncId,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_validate_buf_desc: FuncId,
+    pub(super) sample_2d_db: FuncId,
+    pub(super) sample_2d_nu_db: FuncId,
+    pub(super) sample_wave_db: FuncId,
+    pub(super) image_gather_db: FuncId,
+    pub(super) image_gather_nu_db: FuncId,
+    pub(super) image_query_lod_db: FuncId,
+    pub(super) image_query_lod_nu_db: FuncId,
+    pub(super) image_query_size_db: FuncId,
+    pub(super) image_query_samples_db: FuncId,
+    pub(super) image_fetch_db: FuncId,
+    pub(super) image_fetch_nu_db: FuncId,
+    pub(super) image_write_db: FuncId,
+    pub(super) image_write_nu_db: FuncId,
+    pub(super) image_texel_ptr_db: FuncId,
     pub(super) sample_2d_sig: Signature,
     pub(super) sample_wave_sig: Signature,
 }
@@ -112,6 +128,22 @@ pub(super) struct MathHelperRefs {
     pub(super) hardened_check_bda: FuncRef,
     #[cfg(feature = "hardened")]
     pub(super) hardened_check_as: FuncRef,
+    #[cfg(feature = "hardened")]
+    pub(super) hardened_validate_buf_desc: FuncRef,
+    pub(super) sample_2d_db: FuncRef,
+    pub(super) sample_2d_nu_db: FuncRef,
+    pub(super) sample_wave_db: FuncRef,
+    pub(super) image_gather_db: FuncRef,
+    pub(super) image_gather_nu_db: FuncRef,
+    pub(super) image_query_lod_db: FuncRef,
+    pub(super) image_query_lod_nu_db: FuncRef,
+    pub(super) image_query_size_db: FuncRef,
+    pub(super) image_query_samples_db: FuncRef,
+    pub(super) image_fetch_db: FuncRef,
+    pub(super) image_fetch_nu_db: FuncRef,
+    pub(super) image_write_db: FuncRef,
+    pub(super) image_write_nu_db: FuncRef,
+    pub(super) image_texel_ptr_db: FuncRef,
     pub(super) sample_2d_sig: SigRef,
     pub(super) sample_wave_sig: SigRef,
 }
@@ -536,6 +568,153 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         (hs, hi)
     };
 
+    // `VK_EXT_descriptor_buffer` pointer-based runtime helpers.
+    #[cfg(feature = "hardened")]
+    let hardened_validate_buf_desc = {
+        let mut sig = Signature::new(cc);
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        module
+            .declare_function("vrooom_hardened_validate_buf_desc", Linkage::Import, &sig)
+            .map_err(|e| CompileError::Cranelift(e.to_string()))?
+    };
+    let mut sample_2d_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        sample_2d_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    sample_2d_db_sig.params.push(AbiParam::new(types::I32));
+    sample_2d_db_sig.params.push(AbiParam::new(ptr_ty));
+    let sample_2d_db = module
+        .declare_function(
+            "vrooom_sample_2d_quad_db",
+            Linkage::Import,
+            &sample_2d_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_gather_db = module
+        .declare_function(
+            "vrooom_image_gather_quad_db",
+            Linkage::Import,
+            &sample_2d_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut sample_2d_nu_db_sig = Signature::new(cc);
+    for _ in 0..6 {
+        sample_2d_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    sample_2d_nu_db_sig.params.push(AbiParam::new(types::I32));
+    sample_2d_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    let sample_2d_nu_db = module
+        .declare_function(
+            "vrooom_sample_2d_quad_nu_db",
+            Linkage::Import,
+            &sample_2d_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_gather_nu_db = module
+        .declare_function(
+            "vrooom_image_gather_quad_nu_db",
+            Linkage::Import,
+            &sample_2d_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let sample_wave_db = module
+        .declare_function("vrooom_sample_wave_db", Linkage::Import, &sample_wave_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_lod_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        query_lod_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_query_lod_db = module
+        .declare_function(
+            "vrooom_image_query_lod_quad_db",
+            Linkage::Import,
+            &query_lod_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_lod_nu_db_sig = Signature::new(cc);
+    for _ in 0..6 {
+        query_lod_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_query_lod_nu_db = module
+        .declare_function(
+            "vrooom_image_query_lod_quad_nu_db",
+            Linkage::Import,
+            &query_lod_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_size_db_sig = Signature::new(cc);
+    query_size_db_sig.params.push(AbiParam::new(ptr_ty));
+    query_size_db_sig.params.push(AbiParam::new(types::I32));
+    query_size_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_query_size_db = module
+        .declare_function(
+            "vrooom_image_query_size_db",
+            Linkage::Import,
+            &query_size_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut query_samples_db_sig = Signature::new(cc);
+    query_samples_db_sig.params.push(AbiParam::new(ptr_ty));
+    query_samples_db_sig.returns.push(AbiParam::new(types::I32));
+    let image_query_samples_db = module
+        .declare_function(
+            "vrooom_image_query_samples_db",
+            Linkage::Import,
+            &query_samples_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut fetch_db_sig = Signature::new(cc);
+    for _ in 0..4 {
+        fetch_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    fetch_db_sig.params.push(AbiParam::new(types::I32));
+    fetch_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_fetch_db = module
+        .declare_function("vrooom_image_fetch_quad_db", Linkage::Import, &fetch_db_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut fetch_nu_db_sig = Signature::new(cc);
+    for _ in 0..5 {
+        fetch_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    fetch_nu_db_sig.params.push(AbiParam::new(types::I32));
+    fetch_nu_db_sig.params.push(AbiParam::new(ptr_ty));
+    let image_fetch_nu_db = module
+        .declare_function(
+            "vrooom_image_fetch_quad_nu_db",
+            Linkage::Import,
+            &fetch_nu_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut write_db_sig = Signature::new(cc);
+    for _ in 0..7 {
+        write_db_sig.params.push(AbiParam::new(ptr_ty));
+    }
+    let image_write_db = module
+        .declare_function("vrooom_image_write_quad_db", Linkage::Import, &write_db_sig)
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let image_write_nu_db = module
+        .declare_function(
+            "vrooom_image_write_quad_nu_db",
+            Linkage::Import,
+            &write_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+    let mut texel_ptr_db_sig = Signature::new(cc);
+    texel_ptr_db_sig.params.push(AbiParam::new(ptr_ty));
+    for _ in 0..5 {
+        texel_ptr_db_sig.params.push(AbiParam::new(types::I32));
+    }
+    texel_ptr_db_sig.returns.push(AbiParam::new(ptr_ty));
+    let image_texel_ptr_db = module
+        .declare_function(
+            "vrooom_image_texel_ptr_db",
+            Linkage::Import,
+            &texel_ptr_db_sig,
+        )
+        .map_err(|e| CompileError::Cranelift(e.to_string()))?;
+
     Ok(MathHelperIds {
         unary,
         binary,
@@ -580,6 +759,22 @@ pub(super) fn declare_math_helpers(module: &mut JITModule) -> Result<MathHelperI
         hardened_check_bda,
         #[cfg(feature = "hardened")]
         hardened_check_as,
+        #[cfg(feature = "hardened")]
+        hardened_validate_buf_desc,
+        sample_2d_db,
+        sample_2d_nu_db,
+        sample_wave_db,
+        image_gather_db,
+        image_gather_nu_db,
+        image_query_lod_db,
+        image_query_lod_nu_db,
+        image_query_size_db,
+        image_query_samples_db,
+        image_fetch_db,
+        image_fetch_nu_db,
+        image_write_db,
+        image_write_nu_db,
+        image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
     })
@@ -641,6 +836,23 @@ pub(super) fn import_math_helpers(
     let hardened_check_bda = module.declare_func_in_func(ids.hardened_check_bda, func);
     #[cfg(feature = "hardened")]
     let hardened_check_as = module.declare_func_in_func(ids.hardened_check_as, func);
+    #[cfg(feature = "hardened")]
+    let hardened_validate_buf_desc =
+        module.declare_func_in_func(ids.hardened_validate_buf_desc, func);
+    let sample_2d_db = module.declare_func_in_func(ids.sample_2d_db, func);
+    let sample_2d_nu_db = module.declare_func_in_func(ids.sample_2d_nu_db, func);
+    let sample_wave_db = module.declare_func_in_func(ids.sample_wave_db, func);
+    let image_gather_db = module.declare_func_in_func(ids.image_gather_db, func);
+    let image_gather_nu_db = module.declare_func_in_func(ids.image_gather_nu_db, func);
+    let image_query_lod_db = module.declare_func_in_func(ids.image_query_lod_db, func);
+    let image_query_lod_nu_db = module.declare_func_in_func(ids.image_query_lod_nu_db, func);
+    let image_query_size_db = module.declare_func_in_func(ids.image_query_size_db, func);
+    let image_query_samples_db = module.declare_func_in_func(ids.image_query_samples_db, func);
+    let image_fetch_db = module.declare_func_in_func(ids.image_fetch_db, func);
+    let image_fetch_nu_db = module.declare_func_in_func(ids.image_fetch_nu_db, func);
+    let image_write_db = module.declare_func_in_func(ids.image_write_db, func);
+    let image_write_nu_db = module.declare_func_in_func(ids.image_write_nu_db, func);
+    let image_texel_ptr_db = module.declare_func_in_func(ids.image_texel_ptr_db, func);
     let sample_2d_sig = func.import_signature(ids.sample_2d_sig.clone());
     let sample_wave_sig = func.import_signature(ids.sample_wave_sig.clone());
     MathHelperRefs {
@@ -687,6 +899,22 @@ pub(super) fn import_math_helpers(
         hardened_check_bda,
         #[cfg(feature = "hardened")]
         hardened_check_as,
+        #[cfg(feature = "hardened")]
+        hardened_validate_buf_desc,
+        sample_2d_db,
+        sample_2d_nu_db,
+        sample_wave_db,
+        image_gather_db,
+        image_gather_nu_db,
+        image_query_lod_db,
+        image_query_lod_nu_db,
+        image_query_size_db,
+        image_query_samples_db,
+        image_fetch_db,
+        image_fetch_nu_db,
+        image_write_db,
+        image_write_nu_db,
+        image_texel_ptr_db,
         sample_2d_sig,
         sample_wave_sig,
     }

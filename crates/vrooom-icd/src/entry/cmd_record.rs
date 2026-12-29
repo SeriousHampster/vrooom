@@ -798,6 +798,177 @@ impl VrooomDriver {
         }
     }
 
+    pub(crate) unsafe fn cmd_bind_descriptor_buffers_ext(
+        command_buffer: sys::VkCommandBuffer,
+        buffer_count: u32,
+        p_binding_infos: *const sys::VkDescriptorBufferBindingInfoEXT,
+    ) {
+        if command_buffer.is_null() {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let cnt = (buffer_count as usize).min(8);
+        let mut payload = vrooom_cmd::CmdBindDescriptorBuffersPayload {
+            count: cnt as u32,
+            _pad: 0,
+            addrs: [0; 8],
+            usages: [0; 8],
+        };
+        if !p_binding_infos.is_null() && cnt > 0 {
+            for i in 0..cnt {
+                let bi = &*p_binding_infos.add(i);
+                payload.addrs[i] = bi.address;
+                payload.usages[i] = bi.usage;
+            }
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::BindDescriptorBuffersEXT, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_set_descriptor_buffer_offsets_ext(
+        command_buffer: sys::VkCommandBuffer,
+        pipeline_bind_point: sys::VkPipelineBindPoint,
+        _layout: sys::VkPipelineLayout,
+        first_set: u32,
+        set_count: u32,
+        p_buffer_indices: *const u32,
+        p_offsets: *const sys::VkDeviceSize,
+    ) {
+        if command_buffer.is_null()
+            || set_count == 0
+            || p_buffer_indices.is_null()
+            || p_offsets.is_null()
+            || (first_set as usize) >= MAX_DESCRIPTOR_SETS
+        {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        let cnt = (set_count as usize).min(MAX_DESCRIPTOR_SETS.saturating_sub(first_set as usize));
+        let mut payload = vrooom_cmd::CmdSetDescriptorBufferOffsetsPayload {
+            bind_point: pipeline_bind_point as u32,
+            first_set,
+            set_count: cnt as u32,
+            _pad: 0,
+            buffer_indices: [0; 8],
+            offsets: [0; 8],
+        };
+        for i in 0..cnt {
+            payload.buffer_indices[i] = *p_buffer_indices.add(i);
+            payload.offsets[i] = *p_offsets.add(i);
+        }
+        let _ = cb
+            .tokens
+            .push_pod(CmdOpcode::SetDescriptorBufferOffsetsEXT, 0, &payload);
+    }
+
+    pub(crate) unsafe fn cmd_set_descriptor_buffer_offsets2_ext(
+        command_buffer: sys::VkCommandBuffer,
+        p_set_descriptor_buffer_offsets_info: *const sys::VkSetDescriptorBufferOffsetsInfoEXT,
+    ) {
+        if command_buffer.is_null() || p_set_descriptor_buffer_offsets_info.is_null() {
+            return;
+        }
+        let info = &*p_set_descriptor_buffer_offsets_info;
+        let is_gfx = (info.stageFlags & sys::VK_SHADER_STAGE_ALL_GRAPHICS) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        let is_comp = (info.stageFlags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        if is_gfx {
+            Self::cmd_set_descriptor_buffer_offsets_ext(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_GRAPHICS,
+                info.layout,
+                info.firstSet,
+                info.setCount,
+                info.pBufferIndices,
+                info.pOffsets,
+            );
+        }
+        if is_comp {
+            Self::cmd_set_descriptor_buffer_offsets_ext(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                info.layout,
+                info.firstSet,
+                info.setCount,
+                info.pBufferIndices,
+                info.pOffsets,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn cmd_bind_descriptor_buffer_embedded_samplers_ext(
+        command_buffer: sys::VkCommandBuffer,
+        pipeline_bind_point: sys::VkPipelineBindPoint,
+        layout: sys::VkPipelineLayout,
+        set: u32,
+    ) {
+        if command_buffer.is_null() || layout.is_null() || (set as usize) >= MAX_DESCRIPTOR_SETS {
+            return;
+        }
+        let cb = &mut *(command_buffer as *mut VrooomCommandBuffer);
+        if cb.device.is_null() {
+            return;
+        }
+        let dev = &*cb.device;
+        let lh = GenHandle::from_raw_handle(layout);
+        let dsl_opt = if lh.matches_kind(HandleKind::PipelineLayout) {
+            let pls = dev.pools.pipeline_layouts.lock().unpoisoned();
+            pls.get(lh.slot(), lh.generation())
+                .and_then(|pl| pl.set_layouts[set as usize].clone())
+        } else {
+            None
+        };
+        let Some(dsl_arc) = dsl_opt else {
+            return;
+        };
+        let Some(layout_ptr) = cb.retain_push_layout(&dsl_arc) else {
+            cb.tokens.oom_or_overflow = true;
+            return;
+        };
+        let payload = vrooom_cmd::CmdBindDescriptorBufferEmbeddedSamplersPayload {
+            bind_point: pipeline_bind_point as u32,
+            set,
+            layout_ptr,
+        };
+        let _ = cb.tokens.push_pod(
+            CmdOpcode::BindDescriptorBufferEmbeddedSamplersEXT,
+            0,
+            &payload,
+        );
+    }
+
+    pub(crate) unsafe fn cmd_bind_descriptor_buffer_embedded_samplers2_ext(
+        command_buffer: sys::VkCommandBuffer,
+        p_bind_descriptor_buffer_embedded_samplers_info: *const sys::VkBindDescriptorBufferEmbeddedSamplersInfoEXT,
+    ) {
+        if command_buffer.is_null() || p_bind_descriptor_buffer_embedded_samplers_info.is_null() {
+            return;
+        }
+        let info = &*p_bind_descriptor_buffer_embedded_samplers_info;
+        let is_gfx = (info.stageFlags & sys::VK_SHADER_STAGE_ALL_GRAPHICS) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        let is_comp = (info.stageFlags & sys::VK_SHADER_STAGE_COMPUTE_BIT) != 0
+            || info.stageFlags == sys::VK_SHADER_STAGE_ALL;
+        if is_gfx {
+            Self::cmd_bind_descriptor_buffer_embedded_samplers_ext(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_GRAPHICS,
+                info.layout,
+                info.set,
+            );
+        }
+        if is_comp {
+            Self::cmd_bind_descriptor_buffer_embedded_samplers_ext(
+                command_buffer,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                info.layout,
+                info.set,
+            );
+        }
+    }
+
     pub(crate) unsafe fn cmd_push_constants2(
         command_buffer: sys::VkCommandBuffer,
         p_push_constants_info: *const sys::VkPushConstantsInfo,

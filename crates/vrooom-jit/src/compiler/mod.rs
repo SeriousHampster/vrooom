@@ -88,8 +88,7 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module, ModuleError, Mo
 
 use crate::jit_arena::{
     cached_native_isa, compile_profile_enabled, dump_asm_enabled, dump_clif_enabled,
-    hash_shader_content, hash_shader_content_with_subgroup_size, JitArenaPool, JitCodeLease,
-    JitLeaseReceiver,
+    hash_shader_content_with_subgroup_size_and_db, JitArenaPool, JitCodeLease, JitLeaseReceiver,
 };
 
 use vrooom_rast::{
@@ -104,11 +103,14 @@ use vrooom_spirv::{
 
 use crate::runtime::{
     empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, ComputeWaveContext, ComputeWaveFn,
-    DescriptorBufferBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferBinding,
+    DescriptorBufferSetBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
     DescriptorTable, FragmentWaveContext, FragmentWaveFn, GeometryWaveContext, GeometryWaveFn,
-    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DESC_PAGE_MASK,
-    DESC_PAGE_SHIFT, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES, RUNTIME_SYMBOLS, SG_PHASE_BIT,
+    GsInVertex, SubgroupScratch, TexWaveRequest, VertexWaveContext, VertexWaveFn, DB_DESC_SIZE_AS,
+    DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
+    DESC_PAGE_MASK, DESC_PAGE_SHIFT, EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE,
+    FS_FLAG_SKIP_DEPTH, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS, MAX_SAMPLE_SITES,
+    RUNTIME_SYMBOLS, SG_PHASE_BIT,
 };
 use crate::sampler_jit::{
     CompiledSamplerHelper, SampleSiteDesc, SamplerCacheKey, SamplerHelperCache,
@@ -1476,6 +1478,7 @@ fn compile_stage_internal(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<StageCompileOut, CompileError> {
     let mut spv = SpirvModule::from_words_with_spec(spirv_words, spec_overrides)?;
     spv.validate_for_jit()?;
@@ -1484,6 +1487,17 @@ fn compile_stage_internal(
         for gv in spv.global_vars.values_mut() {
             if let Some(vk_b) = gv.decorations.binding {
                 let s = gv.decorations.descriptor_set.unwrap_or(0);
+                // Descriptor-buffer sets look up bindings directly by `vk_binding` in
+                // `DbSetLayoutDesc`; only remap traditional/push-descriptor sets.
+                let is_db_set = db_layout.is_some_and(|dl| {
+                    dl.sets
+                        .get(s as usize)
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|ds| !ds.is_push_descriptor)
+                });
+                if is_db_set {
+                    continue;
+                }
                 if let Some(&(_, _, dense_b)) = binding_remap
                     .iter()
                     .find(|&&(rs, rb, _)| rs == s && rb == vk_b)
@@ -1682,6 +1696,7 @@ fn compile_stage_internal(
                 h_refs,
                 true,
                 has_hw_fma,
+                db_layout,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -1786,6 +1801,7 @@ fn compile_stage_internal(
             h_refs,
             false,
             has_hw_fma,
+            db_layout,
         );
         let prof = compile_profile_enabled();
         let t_lower = prof.then(std::time::Instant::now);
@@ -1921,6 +1937,7 @@ fn compile_stage_internal(
                 h_refs,
                 false,
                 has_hw_fma,
+                db_layout,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -2008,6 +2025,7 @@ fn compile_stage_internal(
                 h_refs,
                 false,
                 has_hw_fma,
+                db_layout,
             );
             let prof = compile_profile_enabled();
             let t_lower = prof.then(std::time::Instant::now);
@@ -2250,6 +2268,7 @@ pub fn compile_compute_shader_with_subgroup_size(
         spec_overrides,
         binding_remap,
         subgroup_size,
+        None,
     )
 }
 
@@ -2260,6 +2279,7 @@ fn compile_compute_shader_uncached(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledComputeShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2271,6 +2291,7 @@ fn compile_compute_shader_uncached(
         spec_overrides,
         binding_remap,
         subgroup_size,
+        db_layout,
     )?;
     let entry_fn: ComputeWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledComputeShader {
@@ -2297,13 +2318,36 @@ pub fn compile_compute_shader_in_arena(
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
 ) -> Result<Arc<CompiledComputeShader>, CompileError> {
-    let hash = hash_shader_content_with_subgroup_size(
+    compile_compute_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        subgroup_size,
+        None,
+    )
+}
+
+/// Compile or reuse a SHA-256 content-hashed compute shader with optional
+/// `VK_EXT_descriptor_buffer` layout specialization.
+pub fn compile_compute_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledComputeShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         0,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
         subgroup_size,
+        db_layout,
     );
     arena.get_or_compile_compute(hash, || {
         compile_compute_shader_uncached(
@@ -2313,6 +2357,7 @@ pub fn compile_compute_shader_in_arena(
             spec_overrides,
             binding_remap,
             subgroup_size,
+            db_layout,
         )
     })
 }
@@ -2347,6 +2392,7 @@ pub fn compile_vertex_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -2356,6 +2402,7 @@ fn compile_vertex_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledVertexShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2367,6 +2414,7 @@ fn compile_vertex_shader_uncached(
         spec_overrides,
         binding_remap,
         4,
+        db_layout,
     )?;
     let entry_fn: VertexWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledVertexShader {
@@ -2395,12 +2443,32 @@ pub fn compile_vertex_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledVertexShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_vertex_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_vertex_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledVertexShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         1,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_vertex(hash, || {
         compile_vertex_shader_uncached(
@@ -2409,6 +2477,7 @@ pub fn compile_vertex_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            db_layout,
         )
     })
 }
@@ -2443,6 +2512,7 @@ pub fn compile_geometry_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -2452,6 +2522,7 @@ fn compile_geometry_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledGeometryShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2463,6 +2534,7 @@ fn compile_geometry_shader_uncached(
         spec_overrides,
         binding_remap,
         4,
+        db_layout,
     )?;
     let entry_fn: GeometryWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     Ok(CompiledGeometryShader {
@@ -2497,12 +2569,32 @@ pub fn compile_geometry_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledGeometryShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_geometry_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_geometry_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledGeometryShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         2,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_geometry(hash, || {
         compile_geometry_shader_uncached(
@@ -2511,6 +2603,7 @@ pub fn compile_geometry_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            db_layout,
         )
     })
 }
@@ -2545,6 +2638,7 @@ pub fn compile_fragment_shader_with_spec_and_remap(
         entry_point_name,
         spec_overrides,
         binding_remap,
+        None,
     )
 }
 
@@ -2554,6 +2648,7 @@ fn compile_fragment_shader_uncached(
     entry_point_name: &str,
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
 ) -> Result<CompiledFragmentShader, CompileError> {
     let out = compile_stage_internal(
         arena,
@@ -2565,6 +2660,7 @@ fn compile_fragment_shader_uncached(
         spec_overrides,
         binding_remap,
         4,
+        db_layout,
     )?;
     let entry_fn: FragmentWaveFn = unsafe { core::mem::transmute(out.code_ptr) };
     let fast_affine_nodepth_fn: Option<FragmentWaveFn> = out
@@ -2613,12 +2709,32 @@ pub fn compile_fragment_shader_in_arena(
     spec_overrides: &HashMap<u32, u64>,
     binding_remap: &[(u32, u32, u32)],
 ) -> Result<Arc<CompiledFragmentShader>, CompileError> {
-    let hash = hash_shader_content(
+    compile_fragment_shader_in_arena_with_db(
+        arena,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        None,
+    )
+}
+
+pub fn compile_fragment_shader_in_arena_with_db(
+    arena: &Arc<JitArenaPool>,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    db_layout: Option<&DbPipelineLayoutDesc>,
+) -> Result<Arc<CompiledFragmentShader>, CompileError> {
+    let hash = hash_shader_content_with_subgroup_size_and_db(
         3,
         spirv_words,
         entry_point_name,
         spec_overrides,
         binding_remap,
+        4,
+        db_layout,
     );
     arena.get_or_compile_fragment(hash, || {
         compile_fragment_shader_uncached(
@@ -2627,6 +2743,7 @@ pub fn compile_fragment_shader_in_arena(
             entry_point_name,
             spec_overrides,
             binding_remap,
+            db_layout,
         )
     })
 }

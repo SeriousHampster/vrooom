@@ -258,6 +258,7 @@ impl<'a> WaveLowerer<'a> {
                     return Ok(PtrVal::Buffer {
                         set,
                         binding,
+                        arr_elem: 0,
                         dyn_binding: None,
                         is_desc_array,
                         is_readonly_ubo,
@@ -301,6 +302,7 @@ impl<'a> WaveLowerer<'a> {
                     return Ok(PtrVal::UniformConstant {
                         set,
                         binding,
+                        arr_elem: 0,
                         dyn_binding: None,
                         pointee_ty: gv.pointee_ty,
                     });
@@ -1024,6 +1026,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 is_desc_array,
                 is_readonly_ubo,
@@ -1044,6 +1047,7 @@ impl<'a> WaveLowerer<'a> {
                 PtrVal::Buffer {
                     set,
                     binding,
+                    arr_elem,
                     dyn_binding: db,
                     is_desc_array,
                     is_readonly_ubo,
@@ -1267,6 +1271,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::UniformConstant {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 pointee_ty,
             } => {
@@ -1277,6 +1282,7 @@ impl<'a> WaveLowerer<'a> {
                 PtrVal::UniformConstant {
                     set,
                     binding,
+                    arr_elem,
                     dyn_binding: db,
                     pointee_ty,
                 }
@@ -2019,7 +2025,9 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
                 PtrVal::Buffer {
+                    set,
                     binding,
+                    arr_elem,
                     dyn_binding,
                     is_desc_array,
                     pointee_ty,
@@ -2029,17 +2037,45 @@ impl<'a> WaveLowerer<'a> {
                     match self.spv.types.get(&cur_ty).cloned() {
                         Some(SpirvType::Array { elem_ty, .. })
                         | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
+                            let is_db = self.is_db_set(*set);
+                            let stride = self.desc_array_elem_count(elem_ty);
                             if let Some(idx) = self.const_index_u32_sat(idx_id) {
-                                *binding = binding.saturating_add(idx);
+                                let scaled = idx.saturating_mul(stride);
+                                if let Some(dv) = *dyn_binding {
+                                    let cur = self.fb.use_var(dv);
+                                    let inc_v = self.splat_i32(scaled as i32);
+                                    let sum = self.fb.ins().iadd(cur, inc_v);
+                                    let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
+                                    let next = self.fb.ins().bor(sum, ovf);
+                                    self.fb.def_var(dv, next);
+                                } else if is_db {
+                                    *arr_elem = arr_elem.saturating_add(scaled);
+                                } else {
+                                    *binding = binding.saturating_add(scaled);
+                                }
                             } else {
                                 let idx_v = self.eval_index_u32x4_sat(idx_id)?;
-                                let base_v = self.splat_i32(*binding as i32);
-                                let sum = self.fb.ins().iadd(base_v, idx_v);
-                                let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
-                                let sat = self.fb.ins().bor(sum, ovf);
-                                *dyn_binding = Some(self.new_tracked_var(types::I32X4, sat));
+                                let scaled_v = self.scale_u32x4_sat(idx_v, stride);
+                                if let Some(dv) = *dyn_binding {
+                                    let cur = self.fb.use_var(dv);
+                                    let sum = self.fb.ins().iadd(cur, scaled_v);
+                                    let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
+                                    let next = self.fb.ins().bor(sum, ovf);
+                                    self.fb.def_var(dv, next);
+                                } else {
+                                    let base = if is_db { *arr_elem } else { *binding };
+                                    let base_v = self.splat_i32(base as i32);
+                                    let sum = self.fb.ins().iadd(base_v, scaled_v);
+                                    let ovf =
+                                        self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
+                                    let sat = self.fb.ins().bor(sum, ovf);
+                                    *dyn_binding = Some(self.new_tracked_var(types::I32X4, sat));
+                                }
                             }
-                            *is_desc_array = false;
+                            *is_desc_array = matches!(
+                                self.spv.types.get(&elem_ty),
+                                Some(SpirvType::Array { .. } | SpirvType::RuntimeArray { .. })
+                            );
                             *pointee_ty = elem_ty;
                         }
                         _ => {
@@ -2375,37 +2411,45 @@ impl<'a> WaveLowerer<'a> {
                     }
                 }
                 PtrVal::UniformConstant {
+                    set,
                     binding,
+                    arr_elem,
                     dyn_binding,
                     pointee_ty,
-                    ..
                 } => {
                     let cur_ty = *pointee_ty;
                     match self.spv.types.get(&cur_ty).cloned() {
                         Some(SpirvType::Array { elem_ty, .. })
                         | Some(SpirvType::RuntimeArray { elem_ty, .. }) => {
+                            let is_db = self.is_db_set(*set);
+                            let stride = self.desc_array_elem_count(elem_ty);
                             if let Some(idx) = self.const_index_u32_sat(idx_id) {
+                                let scaled = idx.saturating_mul(stride);
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
-                                    let idx_v = self.splat_i32(idx as i32);
+                                    let idx_v = self.splat_i32(scaled as i32);
                                     let sum = self.fb.ins().iadd(cur, idx_v);
                                     let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
                                     let next = self.fb.ins().bor(sum, ovf);
                                     self.fb.def_var(dv, next);
+                                } else if is_db {
+                                    *arr_elem = arr_elem.saturating_add(scaled);
                                 } else {
-                                    *binding = binding.saturating_add(idx);
+                                    *binding = binding.saturating_add(scaled);
                                 }
                             } else {
                                 let idx_v = self.eval_index_u32x4_sat(idx_id)?;
+                                let scaled_v = self.scale_u32x4_sat(idx_v, stride);
                                 if let Some(dv) = *dyn_binding {
                                     let cur = self.fb.use_var(dv);
-                                    let sum = self.fb.ins().iadd(cur, idx_v);
+                                    let sum = self.fb.ins().iadd(cur, scaled_v);
                                     let ovf = self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, cur);
                                     let next = self.fb.ins().bor(sum, ovf);
                                     self.fb.def_var(dv, next);
                                 } else {
-                                    let base_v = self.splat_i32(*binding as i32);
-                                    let sum = self.fb.ins().iadd(base_v, idx_v);
+                                    let base = if is_db { *arr_elem } else { *binding };
+                                    let base_v = self.splat_i32(base as i32);
+                                    let sum = self.fb.ins().iadd(base_v, scaled_v);
                                     let ovf =
                                         self.fb.ins().icmp(IntCC::UnsignedLessThan, sum, base_v);
                                     let sat = self.fb.ins().bor(sum, ovf);
@@ -2467,6 +2511,299 @@ impl<'a> WaveLowerer<'a> {
         }
         self.define_ptr(res_id, res_ty, ptr);
         Ok(())
+    }
+
+    fn desc_array_elem_count(&self, mut ty_id: u32) -> u32 {
+        let mut total = 1u32;
+        for _ in 0..16 {
+            match self.spv.types.get(&ty_id) {
+                Some(SpirvType::Array {
+                    elem_ty,
+                    len_const_id,
+                    ..
+                }) => {
+                    let len = self.const_u32(*len_const_id).unwrap_or(1);
+                    total = total.saturating_mul(len);
+                    ty_id = *elem_ty;
+                }
+                _ => break,
+            }
+        }
+        total
+    }
+
+    fn scale_u32x4_sat(&mut self, idx_v: Value, stride: u32) -> Value {
+        if stride == 1 {
+            idx_v
+        } else if let Some(max_q) = u32::MAX.checked_div(stride) {
+            let max_idx = self.splat_i32(max_q as i32);
+            let ovf = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThan, idx_v, max_idx);
+            let sv = self.splat_i32(stride as i32);
+            let prod = self.fb.ins().imul(idx_v, sv);
+            self.fb.ins().bor(prod, ovf)
+        } else {
+            self.splat_i32(0)
+        }
+    }
+
+    /// Returns `true` when `set` uses `VK_EXT_descriptor_buffer` memory (i.e. pipeline compiled
+    /// with `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` and `set` is NOT a push-descriptor set).
+    #[inline]
+    pub(super) fn is_db_set(&self, set: u32) -> bool {
+        self.db_layout.is_some_and(|dl| {
+            dl.sets
+                .get(set as usize)
+                .and_then(|o| o.as_ref())
+                .is_some_and(|ds| !ds.is_push_descriptor)
+        })
+    }
+
+    #[inline]
+    pub(super) fn db_binding_for(
+        &self,
+        set: u32,
+        vk_binding: u32,
+    ) -> Option<(&'a DbSetLayoutDesc, &'a DbBindingDesc)> {
+        let dl = self.db_layout?;
+        let ds = dl.sets.get(set as usize)?.as_ref()?;
+        if ds.is_push_descriptor {
+            return None;
+        }
+        let b = ds.find_binding(vk_binding)?;
+        Some((ds, b))
+    }
+
+    /// Compute `(elem_addr, ok_i8)` for descriptor element `elem_idx_i32` inside `db_sets[set]`,
+    /// verifying `db_base != 0`, `elem_idx < b.count`, no multiplication/addition overflow, and
+    /// `b.byte_offset + elem_idx * b.stride + needed_bytes <= db_size`.
+    pub(super) fn emit_db_elem_addr(
+        &mut self,
+        set: u32,
+        b: &DbBindingDesc,
+        elem_idx_i32: Value,
+        needed_bytes: u64,
+    ) -> (Value, Value) {
+        let ro = MemFlagsData::trusted().with_readonly().with_can_move();
+        let set_idx = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
+        let db_off = (offset_of!(DescriptorTable, db_sets)
+            + set_idx * core::mem::size_of::<DescriptorBufferSetBinding>())
+            as i32;
+        let db_base = self.fb.ins().load(
+            self.ptr_ty,
+            ro,
+            self.desc_table_ptr,
+            db_off + offset_of!(DescriptorBufferSetBinding, base_ptr) as i32,
+        );
+        let db_size = self.fb.ins().load(
+            types::I64,
+            ro,
+            self.desc_table_ptr,
+            db_off + offset_of!(DescriptorBufferSetBinding, range_bytes) as i32,
+        );
+        let base_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, db_base, 0);
+        let idx_ok =
+            self.fb
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, elem_idx_i32, b.count as i64);
+        let idx_u64 = self.fb.ins().uextend(types::I64, elem_idx_i32);
+        let stride_u64 = self.fb.ins().iconst(types::I64, b.stride as i64);
+        let scaled = self.fb.ins().imul(idx_u64, stride_u64);
+        let scaled_hi = self.fb.ins().umulhi(idx_u64, stride_u64);
+        let mul_ok = self.fb.ins().icmp_imm_u(IntCC::Equal, scaled_hi, 0);
+        let boff = self.fb.ins().iconst(types::I64, b.byte_offset as i64);
+        let rel_off = self.fb.ins().iadd(boff, scaled);
+        let add1_ok = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, rel_off, boff);
+        let end_off = self.fb.ins().iadd_imm_u(rel_off, needed_bytes as i64);
+        let add2_ok = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, end_off, rel_off);
+        let in_db = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, end_off, db_size);
+        let mut ok = self.fb.ins().band(base_nz, idx_ok);
+        ok = self.fb.ins().band(ok, mul_ok);
+        ok = self.fb.ins().band(ok, add1_ok);
+        ok = self.fb.ins().band(ok, add2_ok);
+        ok = self.fb.ins().band(ok, in_db);
+        let rel_ptr = if self.ptr_ty == types::I64 {
+            rel_off
+        } else {
+            self.fb.ins().ireduce(self.ptr_ty, rel_off)
+        };
+        let elem_addr = self.fb.ins().iadd(db_base, rel_ptr);
+        (elem_addr, ok)
+    }
+
+    /// Load `(base_ptr, size_u64)` for a `VK_EXT_descriptor_buffer` buffer / inline-UBO / AS
+    /// binding at element index `elem_idx_i32`.
+    pub(super) fn load_db_buffer_base_and_size(
+        &mut self,
+        set: u32,
+        vk_binding: u32,
+        elem_idx_i32: Value,
+    ) -> (Value, Value) {
+        let zero_ptr = self.fb.ins().iconst(self.ptr_ty, 0);
+        let zero_64 = self.fb.ins().iconst(types::I64, 0);
+        let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
+            return (zero_ptr, zero_64);
+        };
+        if b.is_inline_ubo {
+            let ro = MemFlagsData::trusted().with_readonly().with_can_move();
+            let set_idx = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
+            let db_off = (offset_of!(DescriptorTable, db_sets)
+                + set_idx * core::mem::size_of::<DescriptorBufferSetBinding>())
+                as i32;
+            let db_base = self.fb.ins().load(
+                self.ptr_ty,
+                ro,
+                self.desc_table_ptr,
+                db_off + offset_of!(DescriptorBufferSetBinding, base_ptr) as i32,
+            );
+            let db_size = self.fb.ins().load(
+                types::I64,
+                ro,
+                self.desc_table_ptr,
+                db_off + offset_of!(DescriptorBufferSetBinding, range_bytes) as i32,
+            );
+            let base_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, db_base, 0);
+            let idx_zero = self.fb.ins().icmp_imm_u(IntCC::Equal, elem_idx_i32, 0);
+            let Some(end_off) = b.byte_offset.checked_add(b.count as u64) else {
+                return (zero_ptr, zero_64);
+            };
+            let end_c = self.fb.ins().iconst(types::I64, end_off as i64);
+            let in_db = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedLessThanOrEqual, end_c, db_size);
+            let ok0 = self.fb.ins().band(base_nz, idx_zero);
+            let ok = self.fb.ins().band(ok0, in_db);
+            let boff_ptr = self.fb.ins().iconst(self.ptr_ty, b.byte_offset as i64);
+            let addr = self.fb.ins().iadd(db_base, boff_ptr);
+            let sz = self.fb.ins().iconst(types::I64, b.count as i64);
+            return (
+                self.fb.ins().select(ok, addr, zero_ptr),
+                self.fb.ins().select(ok, sz, zero_64),
+            );
+        }
+        if b.is_accel_struct {
+            let (elem_addr, ok) =
+                self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_AS as u64);
+            let empty_ptr = self
+                .fb
+                .ins()
+                .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+            let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
+            let raw_as = self
+                .fb
+                .ins()
+                .load(self.ptr_ty, MemFlagsData::new(), safe_ptr, 0);
+            #[allow(unused_mut)]
+            let mut as_ptr = self.fb.ins().select(ok, raw_as, zero_ptr);
+            #[cfg(feature = "hardened")]
+            {
+                let as_u64 = if self.ptr_ty == types::I64 {
+                    as_ptr
+                } else {
+                    self.fb.ins().uextend(types::I64, as_ptr)
+                };
+                let call = self.fb.ins().call(self.math.hardened_check_as, &[as_u64]);
+                let checked = self.fb.inst_results(call)[0];
+                as_ptr = if self.ptr_ty == types::I64 {
+                    checked
+                } else {
+                    self.fb.ins().ireduce(self.ptr_ty, checked)
+                };
+            }
+            return (as_ptr, zero_64);
+        }
+        let (elem_addr, ok) =
+            self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_BUFFER as u64);
+        let empty_ptr = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, EMPTY_BUF_PAGE.as_ptr() as usize as i64);
+        let safe_ptr = self.fb.ins().select(ok, elem_addr, empty_ptr);
+        let raw_ptr = self.fb.ins().load(
+            self.ptr_ty,
+            MemFlagsData::new(),
+            safe_ptr,
+            offset_of!(DescriptorBufferBinding, ptr) as i32,
+        );
+        let raw_size = self.fb.ins().load(
+            types::I64,
+            MemFlagsData::new(),
+            safe_ptr,
+            offset_of!(DescriptorBufferBinding, size) as i32,
+        );
+        let base_ptr = self.fb.ins().select(ok, raw_ptr, zero_ptr);
+        #[cfg(feature = "hardened")]
+        {
+            let ptr_u64 = if self.ptr_ty == types::I64 {
+                base_ptr
+            } else {
+                self.fb.ins().uextend(types::I64, base_ptr)
+            };
+            let call = self
+                .fb
+                .ins()
+                .call(self.math.hardened_validate_buf_desc, &[ptr_u64, raw_size]);
+            let val_size = self.fb.inst_results(call)[0];
+            let sz_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, val_size, 0);
+            let eff_ok = self.fb.ins().band(ok, sz_nz);
+            let out_ptr = self.fb.ins().select(eff_ok, base_ptr, zero_ptr);
+            let out_sz = self.fb.ins().select(eff_ok, val_size, zero_64);
+            (out_ptr, out_sz)
+        }
+        #[cfg(not(feature = "hardened"))]
+        {
+            let max_range = self.fb.ins().iconst(types::I64, u32::MAX as i64);
+            let clamped_size = self.fb.ins().umin(raw_size, max_range);
+            let ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, base_ptr, 0);
+            let eff_ok = self.fb.ins().band(ok, ptr_nz);
+            let size_u64 = self.fb.ins().select(eff_ok, clamped_size, zero_64);
+            (base_ptr, size_u64)
+        }
+    }
+
+    pub(super) fn load_buffer_base_and_size_for_binding_idx(
+        &mut self,
+        set: u32,
+        vk_binding: u32,
+        idx_i32: Value,
+    ) -> (Value, Value) {
+        if self.is_db_set(set) {
+            self.load_db_buffer_base_and_size(set, vk_binding, idx_i32)
+        } else {
+            self.load_buffer_base_and_size_for_idx(set, idx_i32)
+        }
+    }
+
+    pub(super) fn load_buffer_base_and_size_elem(
+        &mut self,
+        set: u32,
+        vk_binding: u32,
+        arr_elem: u32,
+        dyn_binding: Option<Variable>,
+    ) -> (Value, Value) {
+        if self.is_db_set(set) {
+            let elem_idx = if let Some(dv) = dyn_binding {
+                let b_v = self.fb.use_var(dv);
+                self.fb.ins().extractlane(b_v, 0)
+            } else {
+                self.fb.ins().iconst(types::I32, arr_elem as i64)
+            };
+            self.load_db_buffer_base_and_size(set, vk_binding, elem_idx)
+        } else {
+            self.load_buffer_base_and_size(set, vk_binding, dyn_binding)
+        }
     }
 
     pub(super) fn load_buffer_base_and_size_for_idx(
@@ -2575,9 +2912,10 @@ impl<'a> WaveLowerer<'a> {
         (base_ptr, size_u64)
     }
 
-    pub(super) fn resolve_dyn_buffer_lane_addrs(
+    pub(super) fn resolve_dyn_buffer_lane_addrs_for_binding(
         &mut self,
         set: u32,
+        vk_binding: u32,
         dv: Variable,
         const_offset: Option<u32>,
         byte_offset: Option<Variable>,
@@ -2589,7 +2927,8 @@ impl<'a> WaveLowerer<'a> {
         let mut out = [zero64; 4];
         for lane in 0..4u8 {
             let b_lane = self.fb.ins().extractlane(b_v, lane);
-            let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b_lane);
+            let (base_ptr, size_u64) =
+                self.load_buffer_base_and_size_for_binding_idx(set, vk_binding, b_lane);
             let off_i32 = self.fb.ins().extractlane(bo_v, lane);
             let off_u64 = self.fb.ins().uextend(types::I64, off_i32);
             let end_u64 = self.fb.ins().iadd_imm_u(off_u64, access_bytes as i64);

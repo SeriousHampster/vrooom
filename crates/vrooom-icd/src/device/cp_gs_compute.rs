@@ -125,19 +125,49 @@ impl CpTokenSink<'_> {
         unsafe {
             let dst_state = self.shared.graphics_arena.state_mut(slot);
             dst_state.pipeline = Some(Arc::clone(pipe));
-            let has_refs = self.populate_descriptor_table(
-                &self.state.bound_graphics_sets,
-                &self.state.bound_graphics_dyn_offsets,
-                self.state.push_desc_mask_gfx,
-                &self.state.push_desc_gfx,
-                &mut dst_state.descriptors,
-                &mut dst_state.populated_buf_masks,
-                &mut dst_state.populated_img_masks,
-                &mut dst_state.populated_samp_masks,
-                &mut dst_state.ext_desc_refs,
-                &mut dst_state.ext_dyn_page0,
-                &mut dst_state.inline_ubo_refs,
-            );
+            let has_refs = if pipe.is_descriptor_buffer {
+                let db_refs = self.populate_db_descriptor_table(
+                    &self.state.gfx_db_sets,
+                    &self.state.gfx_db_embedded,
+                    &pipe.db_immutable_samplers,
+                    &mut dst_state.descriptors,
+                    &mut dst_state.db_embedded_refs,
+                );
+                let push_refs = if self.state.push_desc_mask_gfx != 0 {
+                    const EMPTY_SETS: [GenHandle; MAX_DESCRIPTOR_SETS] =
+                        [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+                    self.populate_descriptor_table(
+                        &EMPTY_SETS,
+                        &self.state.bound_graphics_dyn_offsets,
+                        self.state.push_desc_mask_gfx,
+                        &self.state.push_desc_gfx,
+                        &mut dst_state.descriptors,
+                        &mut dst_state.populated_buf_masks,
+                        &mut dst_state.populated_img_masks,
+                        &mut dst_state.populated_samp_masks,
+                        &mut dst_state.ext_desc_refs,
+                        &mut dst_state.ext_dyn_page0,
+                        &mut dst_state.inline_ubo_refs,
+                    )
+                } else {
+                    false
+                };
+                db_refs || push_refs
+            } else {
+                self.populate_descriptor_table(
+                    &self.state.bound_graphics_sets,
+                    &self.state.bound_graphics_dyn_offsets,
+                    self.state.push_desc_mask_gfx,
+                    &self.state.push_desc_gfx,
+                    &mut dst_state.descriptors,
+                    &mut dst_state.populated_buf_masks,
+                    &mut dst_state.populated_img_masks,
+                    &mut dst_state.populated_samp_masks,
+                    &mut dst_state.ext_desc_refs,
+                    &mut dst_state.ext_dyn_page0,
+                    &mut dst_state.inline_ubo_refs,
+                )
+            };
             if has_refs {
                 self.state.gfx_has_desc_refs = true;
                 self.state.gfx_desc_ref_hwm = self.state.gfx_desc_ref_hwm.max(slot + 1);
@@ -2152,25 +2182,59 @@ impl CpTokenSink<'_> {
             let dst_state = self.shared.arena.state_mut(state_slot);
             if need_populate {
                 dst_state.shader = Some(Arc::clone(&shader));
-                let has_refs = self.populate_descriptor_table(
-                    &self.state.bound_compute_sets,
-                    &self.state.bound_compute_dyn_offsets,
-                    self.state.push_desc_mask_comp,
-                    &self.state.push_desc_comp,
-                    &mut dst_state.descriptors,
-                    &mut dst_state.populated_buf_masks,
-                    &mut dst_state.populated_img_masks,
-                    &mut dst_state.populated_samp_masks,
-                    &mut dst_state.ext_desc_refs,
-                    &mut dst_state.ext_dyn_page0,
-                    &mut dst_state.inline_ubo_refs,
-                );
+                let has_refs = if self.state.bound_compute_is_db {
+                    let db_refs = self.populate_db_descriptor_table(
+                        &self.state.comp_db_sets,
+                        &self.state.comp_db_embedded,
+                        &self.state.bound_compute_db_immutable_samplers,
+                        &mut dst_state.descriptors,
+                        &mut dst_state.db_embedded_refs,
+                    );
+                    let push_refs = if self.state.push_desc_mask_comp != 0 {
+                        const EMPTY_SETS: [GenHandle; MAX_DESCRIPTOR_SETS] =
+                            [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+                        self.populate_descriptor_table(
+                            &EMPTY_SETS,
+                            &self.state.bound_compute_dyn_offsets,
+                            self.state.push_desc_mask_comp,
+                            &self.state.push_desc_comp,
+                            &mut dst_state.descriptors,
+                            &mut dst_state.populated_buf_masks,
+                            &mut dst_state.populated_img_masks,
+                            &mut dst_state.populated_samp_masks,
+                            &mut dst_state.ext_desc_refs,
+                            &mut dst_state.ext_dyn_page0,
+                            &mut dst_state.inline_ubo_refs,
+                        )
+                    } else {
+                        false
+                    };
+                    db_refs || push_refs
+                } else {
+                    self.populate_descriptor_table(
+                        &self.state.bound_compute_sets,
+                        &self.state.bound_compute_dyn_offsets,
+                        self.state.push_desc_mask_comp,
+                        &self.state.push_desc_comp,
+                        &mut dst_state.descriptors,
+                        &mut dst_state.populated_buf_masks,
+                        &mut dst_state.populated_img_masks,
+                        &mut dst_state.populated_samp_masks,
+                        &mut dst_state.ext_desc_refs,
+                        &mut dst_state.ext_dyn_page0,
+                        &mut dst_state.inline_ubo_refs,
+                    )
+                };
                 if has_refs {
                     self.state.comp_has_desc_refs = true;
                     self.state.comp_desc_ref_hwm = self.state.comp_desc_ref_hwm.max(state_slot + 1);
                 }
-                shader
-                    .resolve_sampler_sites(&mut dst_state.descriptors, &self.shared.sampler_cache);
+                if !shader.sample_sites.is_empty() {
+                    shader.resolve_sampler_sites(
+                        &mut dst_state.descriptors,
+                        &self.shared.sampler_cache,
+                    );
+                }
                 dst_state.push_constants = self.state.push_constants_compute;
                 dst_state.push_constants_size = self.state.push_constants_compute_size;
                 self.state.comp_state_dirty = false;
@@ -2190,125 +2254,151 @@ impl CpTokenSink<'_> {
             let sd_any = self.shared.graphics_arena.subpass_dirty.any_tracked();
             let st_any = self.shared.graphics_arena.stencil_dirty.any_tracked();
             if shader.has_mem_writes && ((c_owner | d_owner | h_owner) != 0 || sd_any || st_any) {
-                let check_img = |img: &DescriptorImageBinding| {
-                    let ip = img.ptr as usize;
-                    if ip != 0 && vrooom_jit::has_write_texel(img) {
-                        if ip == c_owner {
-                            self.shared.graphics_arena.color_packed.invalidate_all();
-                        }
-                        if sd_any {
-                            self.shared
-                                .graphics_arena
-                                .subpass_dirty
-                                .invalidate_ptr(img.ptr);
-                        }
+                if self.state.bound_compute_is_db {
+                    if c_owner != 0 {
+                        self.shared.graphics_arena.color_packed.invalidate_all();
                     }
-                };
-                let check_buf = |buf: &DescriptorBufferBinding| {
-                    let bp = buf.ptr as usize;
-                    let bend = bp.saturating_add(buf.size as usize);
-                    if bp != 0 {
-                        if c_owner >= bp && c_owner < bend {
-                            self.shared.graphics_arena.color_packed.invalidate_all();
-                        }
-                        if d_owner >= bp && d_owner < bend {
-                            self.shared.graphics_arena.depth_packed.invalidate_all();
-                        }
-                        if h_owner >= bp && h_owner < bend {
-                            self.shared.graphics_arena.hiz.invalidate_all();
-                        }
-                        if sd_any {
-                            self.shared
-                                .graphics_arena
-                                .subpass_dirty
-                                .invalidate_range(bp, bend);
-                        }
-                        if st_any {
-                            self.shared
-                                .graphics_arena
-                                .stencil_dirty
-                                .invalidate_range(bp, bend);
-                        }
+                    if d_owner != 0 {
+                        self.shared.graphics_arena.depth_packed.invalidate_all();
                     }
-                };
-                for s in 0..MAX_DESCRIPTOR_SETS {
-                    let mut im = comp_im[s];
-                    while im != 0 {
-                        let b = im.trailing_zeros() as usize;
-                        im &= im - 1;
-                        check_img(&dst_state.descriptors.images[s][b]);
+                    if h_owner != 0 {
+                        self.shared.graphics_arena.hiz.invalidate_all();
                     }
-                    let mut bm = comp_bm[s];
-                    while bm != 0 {
-                        let b = bm.trailing_zeros() as usize;
-                        bm &= bm - 1;
-                        check_buf(&dst_state.descriptors.buffers[s][b]);
+                    if sd_any {
+                        self.shared
+                            .graphics_arena
+                            .subpass_dirty
+                            .invalidate_range(0, usize::MAX);
                     }
-                    if let Some(ref ext) = dst_state.ext_desc_refs[s] {
-                        for (p_idx, page_opt) in ext.images.pages.iter().enumerate() {
-                            let Some(page) = page_opt else {
-                                continue;
-                            };
-                            if !page.has_writable {
-                                continue;
+                    if st_any {
+                        self.shared
+                            .graphics_arena
+                            .stencil_dirty
+                            .invalidate_range(0, usize::MAX);
+                    }
+                } else {
+                    let check_img = |img: &DescriptorImageBinding| {
+                        let ip = img.ptr as usize;
+                        if ip != 0 && vrooom_jit::has_write_texel(img) {
+                            if ip == c_owner {
+                                self.shared.graphics_arena.color_packed.invalidate_all();
                             }
-                            if !sd_any
-                                && !page
-                                    .overlaps_va(c_owner as u64, (c_owner as u64).saturating_add(1))
-                            {
-                                continue;
-                            }
-                            let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
-                            let end = ((ext.images.len as usize)
-                                .saturating_sub(p_idx << DESC_PAGE_SHIFT))
-                            .min(DESC_PAGE_SIZE);
-                            for img in &page.slots[start..end] {
-                                check_img(img);
+                            if sd_any {
+                                self.shared
+                                    .graphics_arena
+                                    .subpass_dirty
+                                    .invalidate_ptr(img.ptr);
                             }
                         }
-                        let has_p0_override =
-                            !dst_state.descriptors.set_ext[s].buffers_page0.is_null();
-                        if has_p0_override {
-                            if let Some(ref p0) = dst_state.ext_dyn_page0[s] {
-                                let end = (ext.buffers.len as usize).min(DESC_PAGE_SIZE);
-                                for buf in &p0[MAX_BINDINGS_PER_SET..end] {
-                                    check_buf(buf);
-                                }
+                    };
+                    let check_buf = |buf: &DescriptorBufferBinding| {
+                        let bp = buf.ptr as usize;
+                        let bend = bp.saturating_add(buf.size as usize);
+                        if bp != 0 {
+                            if c_owner >= bp && c_owner < bend {
+                                self.shared.graphics_arena.color_packed.invalidate_all();
+                            }
+                            if d_owner >= bp && d_owner < bend {
+                                self.shared.graphics_arena.depth_packed.invalidate_all();
+                            }
+                            if h_owner >= bp && h_owner < bend {
+                                self.shared.graphics_arena.hiz.invalidate_all();
+                            }
+                            if sd_any {
+                                self.shared
+                                    .graphics_arena
+                                    .subpass_dirty
+                                    .invalidate_range(bp, bend);
+                            }
+                            if st_any {
+                                self.shared
+                                    .graphics_arena
+                                    .stencil_dirty
+                                    .invalidate_range(bp, bend);
                             }
                         }
-                        for (p_idx, page_opt) in ext.buffers.pages.iter().enumerate() {
-                            if p_idx == 0 && has_p0_override {
-                                continue;
-                            }
-                            let Some(page) = page_opt else {
-                                continue;
-                            };
-                            if !sd_any && !st_any {
-                                let c_hit = c_owner != 0
-                                    && page.overlaps_va(
-                                        c_owner as u64,
-                                        (c_owner as u64).saturating_add(1),
-                                    );
-                                let d_hit = d_owner != 0
-                                    && page.overlaps_va(
-                                        d_owner as u64,
-                                        (d_owner as u64).saturating_add(1),
-                                    );
-                                let h_hit = h_owner != 0
-                                    && page.overlaps_va(
-                                        h_owner as u64,
-                                        (h_owner as u64).saturating_add(1),
-                                    );
-                                if !(c_hit || d_hit || h_hit) {
+                    };
+                    for s in 0..MAX_DESCRIPTOR_SETS {
+                        let mut im = comp_im[s];
+                        while im != 0 {
+                            let b = im.trailing_zeros() as usize;
+                            im &= im - 1;
+                            check_img(&dst_state.descriptors.images[s][b]);
+                        }
+                        let mut bm = comp_bm[s];
+                        while bm != 0 {
+                            let b = bm.trailing_zeros() as usize;
+                            bm &= bm - 1;
+                            check_buf(&dst_state.descriptors.buffers[s][b]);
+                        }
+                        if let Some(ref ext) = dst_state.ext_desc_refs[s] {
+                            for (p_idx, page_opt) in ext.images.pages.iter().enumerate() {
+                                let Some(page) = page_opt else {
+                                    continue;
+                                };
+                                if !page.has_writable {
                                     continue;
                                 }
+                                if !sd_any
+                                    && !page.overlaps_va(
+                                        c_owner as u64,
+                                        (c_owner as u64).saturating_add(1),
+                                    )
+                                {
+                                    continue;
+                                }
+                                let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
+                                let end = ((ext.images.len as usize)
+                                    .saturating_sub(p_idx << DESC_PAGE_SHIFT))
+                                .min(DESC_PAGE_SIZE);
+                                for img in &page.slots[start..end] {
+                                    check_img(img);
+                                }
                             }
-                            let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
-                            let end = ((ext.buffers.len as usize)
-                                .saturating_sub(p_idx << DESC_PAGE_SHIFT))
-                            .min(DESC_PAGE_SIZE);
-                            for buf in &page.slots[start..end] {
-                                check_buf(buf);
+                            let has_p0_override =
+                                !dst_state.descriptors.set_ext[s].buffers_page0.is_null();
+                            if has_p0_override {
+                                if let Some(ref p0) = dst_state.ext_dyn_page0[s] {
+                                    let end = (ext.buffers.len as usize).min(DESC_PAGE_SIZE);
+                                    for buf in &p0[MAX_BINDINGS_PER_SET..end] {
+                                        check_buf(buf);
+                                    }
+                                }
+                            }
+                            for (p_idx, page_opt) in ext.buffers.pages.iter().enumerate() {
+                                if p_idx == 0 && has_p0_override {
+                                    continue;
+                                }
+                                let Some(page) = page_opt else {
+                                    continue;
+                                };
+                                if !sd_any && !st_any {
+                                    let c_hit = c_owner != 0
+                                        && page.overlaps_va(
+                                            c_owner as u64,
+                                            (c_owner as u64).saturating_add(1),
+                                        );
+                                    let d_hit = d_owner != 0
+                                        && page.overlaps_va(
+                                            d_owner as u64,
+                                            (d_owner as u64).saturating_add(1),
+                                        );
+                                    let h_hit = h_owner != 0
+                                        && page.overlaps_va(
+                                            h_owner as u64,
+                                            (h_owner as u64).saturating_add(1),
+                                        );
+                                    if !(c_hit || d_hit || h_hit) {
+                                        continue;
+                                    }
+                                }
+                                let start = if p_idx == 0 { MAX_BINDINGS_PER_SET } else { 0 };
+                                let end = ((ext.buffers.len as usize)
+                                    .saturating_sub(p_idx << DESC_PAGE_SHIFT))
+                                .min(DESC_PAGE_SIZE);
+                                for buf in &page.slots[start..end] {
+                                    check_buf(buf);
+                                }
                             }
                         }
                     }

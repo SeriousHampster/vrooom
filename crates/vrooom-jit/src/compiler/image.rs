@@ -167,41 +167,54 @@ impl<'a> WaveLowerer<'a> {
         let (
             img_set,
             img_binding,
+            img_arr_elem,
             img_dyn_binding,
             samp_set,
             samp_binding,
+            samp_arr_elem,
             samp_dyn_binding,
+            samp_is_combined,
             image_ty,
         ) = match res {
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 samp_set,
                 samp_binding,
+                samp_arr_elem,
                 samp_dyn_binding,
+                samp_is_combined,
                 image_ty,
             } => (
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 samp_set,
                 samp_binding,
+                samp_arr_elem,
                 samp_dyn_binding,
+                samp_is_combined,
                 image_ty,
             ),
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 image_ty,
             } => (
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
+                false,
                 image_ty,
             ),
             _ => {
@@ -391,7 +404,9 @@ impl<'a> WaveLowerer<'a> {
         // Zero-FFI inline fast path for explicit-LOD NEAREST + CLAMP_TO_EDGE on linear 2D RG16F
         // (hot inner loop in vkQuake XeGTAO `ssao_evaluate.comp` depth pyramid taps!).
         // Checked BEFORE any `tex_scratch_slot` stack stores so the fast path has zero stack traffic.
-        let can_inline_lod_rg16f = is_explicit
+        let is_db_op = self.is_db_set(img_set) || self.is_db_set(samp_set);
+        let can_inline_lod_rg16f = !is_db_op
+            && is_explicit
             && !is_dref
             && !is_arrayed
             && !is_3d
@@ -523,7 +538,108 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().store(MemFlagsData::new(), oz_v, out_ptr, 240);
         }
 
-        if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+        if is_db_op {
+            if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+                let mask_v = self.fb.use_var(self.exec_mask_var);
+                let img_diff = if let Some(dv) = img_dyn_binding {
+                    let v = self.fb.use_var(dv);
+                    let l0 = self.fb.ins().extractlane(v, 0);
+                    let s0 = self.fb.ins().splat(types::I32X4, l0);
+                    let ne = self.fb.ins().icmp(IntCC::NotEqual, v, s0);
+                    self.fb.ins().vany_true(ne)
+                } else {
+                    self.fb.ins().iconst(types::I8, 0)
+                };
+                let samp_diff = if let Some(dv) = samp_dyn_binding {
+                    let v = self.fb.use_var(dv);
+                    let l0 = self.fb.ins().extractlane(v, 0);
+                    let s0 = self.fb.ins().splat(types::I32X4, l0);
+                    let ne = self.fb.ins().icmp(IntCC::NotEqual, v, s0);
+                    self.fb.ins().vany_true(ne)
+                } else {
+                    self.fb.ins().iconst(types::I8, 0)
+                };
+                let any_diff = self.fb.ins().bor(img_diff, samp_diff);
+                let no_diff = self.fb.ins().icmp_imm_u(IntCC::Equal, any_diff, 0);
+                let all_active = self.fb.ins().vall_true(mask_v);
+                let uniform_fast = self.fb.ins().band(all_active, no_diff);
+                let uni_blk = self.fb.create_block();
+                let nu_blk = self.fb.create_block();
+                let join_blk = self.fb.create_block();
+                self.fb.ins().brif(uniform_fast, uni_blk, &[], nu_blk, &[]);
+
+                self.fb.switch_to_block(uni_blk);
+                self.maybe_seal(uni_blk);
+                let img_ptr0 = self.emit_any_img_ptr_lane(
+                    img_set,
+                    img_binding,
+                    img_arr_elem,
+                    img_dyn_binding,
+                    0,
+                );
+                let samp_ptr0 = self.emit_any_samp_ptr_lane(
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_dyn_binding,
+                    0,
+                    samp_is_combined,
+                );
+                self.fb.ins().call(
+                    self.math.sample_2d_db,
+                    &[
+                        img_ptr0, samp_ptr0, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
+                    ],
+                );
+                self.fb.ins().jump(join_blk, &[]);
+
+                self.fb.switch_to_block(nu_blk);
+                self.maybe_seal(nu_blk);
+                let (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr) = self.emit_db_img_samp_ptrs4(
+                    img_set,
+                    img_binding,
+                    img_arr_elem,
+                    img_dyn_binding,
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_dyn_binding,
+                    samp_is_combined,
+                    mask_v,
+                );
+                self.fb.ins().call(
+                    self.math.sample_2d_nu_db,
+                    &[
+                        img_ptrs4_ptr,
+                        samp_ptrs4_ptr,
+                        mask4_ptr,
+                        u4_ptr,
+                        v4_ptr,
+                        extra4_ptr,
+                        flags_v,
+                        out_ptr,
+                    ],
+                );
+                self.fb.ins().jump(join_blk, &[]);
+
+                self.fb.switch_to_block(join_blk);
+                self.maybe_seal(join_blk);
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(img_set, img_binding, img_arr_elem);
+                let samp_ptr = self.emit_any_samp_ptr_static(
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_is_combined,
+                );
+                self.fb.ins().call(
+                    self.math.sample_2d_db,
+                    &[
+                        img_ptr, samp_ptr, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
+                    ],
+                );
+            }
+        } else if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
@@ -716,41 +832,54 @@ impl<'a> WaveLowerer<'a> {
         let (
             img_set,
             img_binding,
+            img_arr_elem,
             img_dyn_binding,
             samp_set,
             samp_binding,
+            samp_arr_elem,
             samp_dyn_binding,
+            samp_is_combined,
             image_ty,
         ) = match res {
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 samp_set,
                 samp_binding,
+                samp_arr_elem,
                 samp_dyn_binding,
+                samp_is_combined,
                 image_ty,
             } => (
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 samp_set,
                 samp_binding,
+                samp_arr_elem,
                 samp_dyn_binding,
+                samp_is_combined,
                 image_ty,
             ),
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 image_ty,
             } => (
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
+                false,
                 image_ty,
             ),
             _ => {
@@ -873,7 +1002,9 @@ impl<'a> WaveLowerer<'a> {
         } else {
             None
         };
-        let can_inline_gather = !is_dref
+        let is_db_op = self.is_db_set(img_set) || self.is_db_set(samp_set);
+        let can_inline_gather = !is_db_op
+            && !is_dref
             && !is_arrayed
             && !is_cube
             && dyn_offset_v.is_none()
@@ -958,7 +1089,50 @@ impl<'a> WaveLowerer<'a> {
             }
         }
 
-        if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+        if is_db_op {
+            if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+                let mask_v = self.fb.use_var(self.exec_mask_var);
+                let (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr) = self.emit_db_img_samp_ptrs4(
+                    img_set,
+                    img_binding,
+                    img_arr_elem,
+                    img_dyn_binding,
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_dyn_binding,
+                    samp_is_combined,
+                    mask_v,
+                );
+                self.fb.ins().call(
+                    self.math.image_gather_nu_db,
+                    &[
+                        img_ptrs4_ptr,
+                        samp_ptrs4_ptr,
+                        mask4_ptr,
+                        u4_ptr,
+                        v4_ptr,
+                        extra4_ptr,
+                        flags_v,
+                        out_ptr,
+                    ],
+                );
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(img_set, img_binding, img_arr_elem);
+                let samp_ptr = self.emit_any_samp_ptr_static(
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_is_combined,
+                );
+                self.fb.ins().call(
+                    self.math.image_gather_db,
+                    &[
+                        img_ptr, samp_ptr, u4_ptr, v4_ptr, extra4_ptr, flags_v, out_ptr,
+                    ],
+                );
+            }
+        } else if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
@@ -1041,36 +1215,62 @@ impl<'a> WaveLowerer<'a> {
     pub(super) fn emit_image_query_lod(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
-        let (img_set, img_binding, img_dyn_binding, samp_set, samp_binding, samp_dyn_binding) =
-            match self.resolve_resource(ops[2])? {
-                ResourceVal::SampledImage {
-                    img_set,
-                    img_binding,
-                    img_dyn_binding,
-                    samp_set,
-                    samp_binding,
-                    samp_dyn_binding,
-                    ..
-                } => (
-                    img_set,
-                    img_binding,
-                    img_dyn_binding,
-                    samp_set,
-                    samp_binding,
-                    samp_dyn_binding,
-                ),
-                ResourceVal::Image {
-                    set,
-                    binding,
-                    dyn_binding,
-                    ..
-                } => (set, binding, dyn_binding, set, binding, dyn_binding),
-                _ => {
-                    return Err(CompileError::Unsupported(
-                        "OpImageQueryLod operand is not a SampledImage".into(),
-                    ))
-                }
-            };
+        let (
+            img_set,
+            img_binding,
+            img_arr_elem,
+            img_dyn_binding,
+            samp_set,
+            samp_binding,
+            samp_arr_elem,
+            samp_dyn_binding,
+            samp_is_combined,
+        ) = match self.resolve_resource(ops[2])? {
+            ResourceVal::SampledImage {
+                img_set,
+                img_binding,
+                img_arr_elem,
+                img_dyn_binding,
+                samp_set,
+                samp_binding,
+                samp_arr_elem,
+                samp_dyn_binding,
+                samp_is_combined,
+                ..
+            } => (
+                img_set,
+                img_binding,
+                img_arr_elem,
+                img_dyn_binding,
+                samp_set,
+                samp_binding,
+                samp_arr_elem,
+                samp_dyn_binding,
+                samp_is_combined,
+            ),
+            ResourceVal::Image {
+                set,
+                binding,
+                arr_elem,
+                dyn_binding,
+                ..
+            } => (
+                set,
+                binding,
+                arr_elem,
+                dyn_binding,
+                set,
+                binding,
+                arr_elem,
+                dyn_binding,
+                false,
+            ),
+            _ => {
+                return Err(CompileError::Unsupported(
+                    "OpImageQueryLod operand is not a SampledImage".into(),
+                ))
+            }
+        };
         let coord = self.eval_val(ops[3])?.as_components();
         if coord.is_empty() {
             return Err(CompileError::Unsupported(
@@ -1096,7 +1296,47 @@ impl<'a> WaveLowerer<'a> {
         self.fb.ins().store(MemFlagsData::new(), v_v, v4_ptr, 0);
         self.fb.ins().store(MemFlagsData::new(), w_v, out_ptr, 0);
 
-        if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+        let is_db_op = self.is_db_set(img_set) || self.is_db_set(samp_set);
+        if is_db_op {
+            if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
+                let mask_v = self.fb.use_var(self.exec_mask_var);
+                let (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr) = self.emit_db_img_samp_ptrs4(
+                    img_set,
+                    img_binding,
+                    img_arr_elem,
+                    img_dyn_binding,
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_dyn_binding,
+                    samp_is_combined,
+                    mask_v,
+                );
+                self.fb.ins().call(
+                    self.math.image_query_lod_nu_db,
+                    &[
+                        img_ptrs4_ptr,
+                        samp_ptrs4_ptr,
+                        mask4_ptr,
+                        u4_ptr,
+                        v4_ptr,
+                        out_ptr,
+                    ],
+                );
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(img_set, img_binding, img_arr_elem);
+                let samp_ptr = self.emit_any_samp_ptr_static(
+                    samp_set,
+                    samp_binding,
+                    samp_arr_elem,
+                    samp_is_combined,
+                );
+                self.fb.ins().call(
+                    self.math.image_query_lod_db,
+                    &[img_ptr, samp_ptr, u4_ptr, v4_ptr, out_ptr],
+                );
+            }
+        } else if img_dyn_binding.is_some() || samp_dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(img_set, img_binding, img_dyn_binding);
             let samp_sb4_v = self.emit_sb_i32x4(samp_set, samp_binding, samp_dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
@@ -1171,20 +1411,28 @@ impl<'a> WaveLowerer<'a> {
             ));
         }
         let ops = &inst.operands;
-        let (set, binding, dyn_binding, image_ty) = match self.resolve_resource(ops[2])? {
+        let (set, binding, arr_elem, dyn_binding, image_ty) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 image_ty,
-            } => (set, binding, dyn_binding, image_ty),
+            } => (set, binding, arr_elem, dyn_binding, image_ty),
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 image_ty,
                 ..
-            } => (img_set, img_binding, img_dyn_binding, image_ty),
+            } => (
+                img_set,
+                img_binding,
+                img_arr_elem,
+                img_dyn_binding,
+                image_ty,
+            ),
             _ => {
                 return Err(CompileError::Unsupported(
                     "OpImageFetch/Read operand is not an image".into(),
@@ -1370,8 +1618,10 @@ impl<'a> WaveLowerer<'a> {
             None => true,
             Some(lid) => self.const_u32(lid) == Some(0),
         };
+        let is_db_op = self.is_db_set(set);
         let is_frag_subpass = is_subpass && self.stage == CompileStage::Fragment;
-        let can_inline_fetch = dyn_binding.is_none()
+        let can_inline_fetch = !is_db_op
+            && dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
             && !is_1d
             && !is_3d
@@ -1429,7 +1679,31 @@ impl<'a> WaveLowerer<'a> {
             .ins()
             .store(MemFlagsData::new(), extra_v, extra4_ptr, 0);
 
-        if dyn_binding.is_some() {
+        if is_db_op {
+            if dyn_binding.is_some() {
+                let mask_v = self.fb.use_var(self.exec_mask_var);
+                let (img_ptrs4_ptr, mask4_ptr) =
+                    self.emit_db_img_ptrs4(set, binding, arr_elem, dyn_binding, Some(mask_v));
+                self.fb.ins().call(
+                    self.math.image_fetch_nu_db,
+                    &[
+                        img_ptrs4_ptr,
+                        mask4_ptr,
+                        x4_ptr,
+                        y4_ptr,
+                        extra4_ptr,
+                        flags_v,
+                        out_ptr,
+                    ],
+                );
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(set, binding, arr_elem);
+                self.fb.ins().call(
+                    self.math.image_fetch_db,
+                    &[img_ptr, x4_ptr, y4_ptr, extra4_ptr, flags_v, out_ptr],
+                );
+            }
+        } else if dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
             let mask_v = self.fb.use_var(self.exec_mask_var);
             let img_sb4_ptr = self
@@ -1509,20 +1783,28 @@ impl<'a> WaveLowerer<'a> {
 
     pub(super) fn emit_image_write(&mut self, inst: &SpirvInst) -> Result<(), CompileError> {
         let ops = &inst.operands;
-        let (set, binding, dyn_binding, image_ty) = match self.resolve_resource(ops[0])? {
+        let (set, binding, arr_elem, dyn_binding, image_ty) = match self.resolve_resource(ops[0])? {
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 image_ty,
-            } => (set, binding, dyn_binding, image_ty),
+            } => (set, binding, arr_elem, dyn_binding, image_ty),
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 image_ty,
                 ..
-            } => (img_set, img_binding, img_dyn_binding, image_ty),
+            } => (
+                img_set,
+                img_binding,
+                img_arr_elem,
+                img_dyn_binding,
+                image_ty,
+            ),
             _ => {
                 return Err(CompileError::Unsupported(
                     "OpImageWrite operand is not an image".into(),
@@ -1596,7 +1878,9 @@ impl<'a> WaveLowerer<'a> {
 
         // Zero-FFI inline fast path for linear 2D `imageStore` (`R8`, `RG16F`, `RGBA8`/`BGRA8`, `A2B10G10R10`).
         // Checked BEFORE `tex_scratch_slot` stores so the fast path emits zero stack writes!
-        let can_inline_write = dyn_binding.is_none()
+        let is_db_op = self.is_db_set(set);
+        let can_inline_write = !is_db_op
+            && dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
             && !is_3d
             && !is_cube
@@ -1684,7 +1968,32 @@ impl<'a> WaveLowerer<'a> {
             self.fb.ins().iconst(self.ptr_ty, 0)
         };
 
-        if dyn_binding.is_some() {
+        if is_db_op {
+            if dyn_binding.is_some() {
+                let (img_ptrs4_ptr, _) =
+                    self.emit_db_img_ptrs4(set, binding, arr_elem, dyn_binding, None);
+                self.fb.ins().call(
+                    self.math.image_write_nu_db,
+                    &[
+                        img_ptrs4_ptr,
+                        x4_ptr,
+                        y4_ptr,
+                        mask4_ptr,
+                        rgba4_ptr,
+                        layer_ptr,
+                        sample_ptr,
+                    ],
+                );
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(set, binding, arr_elem);
+                self.fb.ins().call(
+                    self.math.image_write_db,
+                    &[
+                        img_ptr, x4_ptr, y4_ptr, mask4_ptr, rgba4_ptr, layer_ptr, sample_ptr,
+                    ],
+                );
+            }
+        } else if dyn_binding.is_some() {
             let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
             let img_sb4_ptr = self
                 .fb
@@ -1865,6 +2174,395 @@ impl<'a> WaveLowerer<'a> {
         };
         let samp_ptr = self.fb.ins().select(ext_ok, ext_elem, fallback_ptr);
         (samp_ptr, valid)
+    }
+
+    /// Resolve `*const DescriptorImageBinding` for a dynamic binding index on a traditional /
+    /// push-descriptor set (used when paired with a descriptor-buffer sampler in a hybrid pipeline).
+    fn emit_trad_dyn_img_ptr(&mut self, set: u32, b_idx_i32: Value) -> Value {
+        let empty = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64);
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            return empty;
+        }
+        let ro = MemFlagsData::trusted().with_readonly().with_can_move();
+        let set_clamped = set as usize;
+        let ext_base_off = (offset_of!(DescriptorTable, set_ext)
+            + set_clamped * core::mem::size_of::<DescriptorSetExt>())
+            as i32;
+        let ext_dir = self.fb.ins().load(
+            self.ptr_ty,
+            ro,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, images_dir) as i32,
+        );
+        let ext_len = self.fb.ins().load(
+            types::I32,
+            ro,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, images_len) as i32,
+        );
+        let ext_dir_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
+        let ext_len_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_len, 0);
+        let has_ext = self.fb.ins().band(ext_dir_nz, ext_len_nz);
+        let inline_len = self
+            .fb
+            .ins()
+            .iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
+        let arr_len = self.fb.ins().select(has_ext, ext_len, inline_len);
+        let in_bounds = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, b_idx_i32, arr_len);
+        let zero_i = self.fb.ins().iconst(types::I32, 0);
+        let safe_idx = self.fb.ins().select(in_bounds, b_idx_i32, zero_i);
+        let page_idx = self.fb.ins().ushr_imm_u(safe_idx, DESC_PAGE_SHIFT as i64);
+        let slot_in_page = self.fb.ins().band_imm_u(safe_idx, DESC_PAGE_MASK as i64);
+        let empty_dir = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, empty_img_dir_ptr() as usize as i64);
+        let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
+        let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
+        let page_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, safe_page_idx)
+        } else {
+            safe_page_idx
+        };
+        let ptr_shift = if self.ptr_ty == types::I64 { 3 } else { 2 };
+        let dir_off = self.fb.ins().ishl_imm_u(page_ptr_idx, ptr_shift);
+        let dir_entry = self.fb.ins().iadd(safe_dir, dir_off);
+        let ext_page_ptr = self.fb.ins().load(self.ptr_ty, ro, dir_entry, 0);
+        let inline_off = (offset_of!(DescriptorTable, images)
+            + set_clamped * MAX_BINDINGS_PER_SET * core::mem::size_of::<DescriptorImageBinding>())
+            as i64;
+        let inline_base = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
+        let page_base = self.fb.ins().select(has_ext, ext_page_ptr, inline_base);
+        let slot_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, slot_in_page)
+        } else {
+            slot_in_page
+        };
+        const _: () = assert!(core::mem::size_of::<DescriptorImageBinding>() == 128);
+        let elem_off = self.fb.ins().ishl_imm_u(slot_ptr_idx, 7);
+        let elem_ptr = self.fb.ins().iadd(page_base, elem_off);
+        self.fb.ins().select(in_bounds, elem_ptr, empty)
+    }
+
+    /// Resolve `*const DescriptorSamplerBinding` for a dynamic binding index on a traditional /
+    /// push-descriptor set.
+    fn emit_trad_dyn_samp_ptr(&mut self, set: u32, b_idx_i32: Value) -> Value {
+        let empty = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64);
+        if (set as usize) >= MAX_DESCRIPTOR_SETS {
+            return empty;
+        }
+        let ro = MemFlagsData::trusted().with_readonly().with_can_move();
+        let set_clamped = set as usize;
+        let ext_base_off = (offset_of!(DescriptorTable, set_ext)
+            + set_clamped * core::mem::size_of::<DescriptorSetExt>())
+            as i32;
+        let ext_dir = self.fb.ins().load(
+            self.ptr_ty,
+            ro,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, samplers_dir) as i32,
+        );
+        let ext_len = self.fb.ins().load(
+            types::I32,
+            ro,
+            self.desc_table_ptr,
+            ext_base_off + offset_of!(DescriptorSetExt, samplers_len) as i32,
+        );
+        let ext_dir_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_dir, 0);
+        let ext_len_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, ext_len, 0);
+        let has_ext = self.fb.ins().band(ext_dir_nz, ext_len_nz);
+        let inline_len = self
+            .fb
+            .ins()
+            .iconst(types::I32, MAX_BINDINGS_PER_SET as i64);
+        let arr_len = self.fb.ins().select(has_ext, ext_len, inline_len);
+        let in_bounds = self
+            .fb
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, b_idx_i32, arr_len);
+        let zero_i = self.fb.ins().iconst(types::I32, 0);
+        let safe_idx = self.fb.ins().select(in_bounds, b_idx_i32, zero_i);
+        let page_idx = self.fb.ins().ushr_imm_u(safe_idx, DESC_PAGE_SHIFT as i64);
+        let slot_in_page = self.fb.ins().band_imm_u(safe_idx, DESC_PAGE_MASK as i64);
+        let empty_dir = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, empty_samp_dir_ptr() as usize as i64);
+        let safe_dir = self.fb.ins().select(has_ext, ext_dir, empty_dir);
+        let safe_page_idx = self.fb.ins().select(has_ext, page_idx, zero_i);
+        let page_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, safe_page_idx)
+        } else {
+            safe_page_idx
+        };
+        let ptr_shift = if self.ptr_ty == types::I64 { 3 } else { 2 };
+        let dir_off = self.fb.ins().ishl_imm_u(page_ptr_idx, ptr_shift);
+        let dir_entry = self.fb.ins().iadd(safe_dir, dir_off);
+        let ext_page_ptr = self.fb.ins().load(self.ptr_ty, ro, dir_entry, 0);
+        let inline_off = (offset_of!(DescriptorTable, samplers)
+            + set_clamped * MAX_BINDINGS_PER_SET * core::mem::size_of::<DescriptorSamplerBinding>())
+            as i64;
+        let inline_base = self.fb.ins().iadd_imm_u(self.desc_table_ptr, inline_off);
+        let page_base = self.fb.ins().select(has_ext, ext_page_ptr, inline_base);
+        let slot_ptr_idx = if self.ptr_ty == types::I64 {
+            self.fb.ins().uextend(types::I64, slot_in_page)
+        } else {
+            slot_in_page
+        };
+        const _: () = assert!(core::mem::size_of::<DescriptorSamplerBinding>() == 64);
+        let elem_off = self.fb.ins().ishl_imm_u(slot_ptr_idx, 6);
+        let elem_ptr = self.fb.ins().iadd(page_base, elem_off);
+        self.fb.ins().select(in_bounds, elem_ptr, empty)
+    }
+
+    /// Resolve `*const DescriptorImageBinding` from a `VK_EXT_descriptor_buffer` set for
+    /// `(set, vk_binding, elem_idx_i32)` with branchless fallback to `EMPTY_IMG_PAGE`.
+    fn emit_db_img_ptr_scalar(&mut self, set: u32, vk_binding: u32, elem_idx_i32: Value) -> Value {
+        let empty = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, EMPTY_IMG_PAGE.as_ptr() as usize as i64);
+        let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
+            return empty;
+        };
+        let (elem_addr, ok) =
+            self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_IMAGE as u64);
+        self.fb.ins().select(ok, elem_addr, empty)
+    }
+
+    /// Resolve `*const DescriptorSamplerBinding` from a `VK_EXT_descriptor_buffer` set for
+    /// `(set, vk_binding, elem_idx_i32)`, honoring embedded / layout immutable samplers and
+    /// combined-image-sampler `+128` byte offsets, with branchless fallback to `EMPTY_SAMP_PAGE`.
+    fn emit_db_samp_ptr_scalar(
+        &mut self,
+        set: u32,
+        vk_binding: u32,
+        elem_idx_i32: Value,
+        samp_is_combined: bool,
+    ) -> Value {
+        let empty = self
+            .fb
+            .ins()
+            .iconst(self.ptr_ty, EMPTY_SAMP_PAGE.as_ptr() as usize as i64);
+        let Some((_, b)) = self.db_binding_for(set, vk_binding) else {
+            return empty;
+        };
+        if b.has_imm_samplers {
+            let ro = MemFlagsData::trusted().with_readonly().with_can_move();
+            let set_idx = (set as usize).min(MAX_DESCRIPTOR_SETS - 1);
+            let emb_ptr_off = (offset_of!(DescriptorTable, db_embedded_samplers)
+                + set_idx * core::mem::size_of::<*const DescriptorSamplerBinding>())
+                as i32;
+            let emb_len_off = (offset_of!(DescriptorTable, db_embedded_sampler_lens)
+                + set_idx * core::mem::size_of::<u32>()) as i32;
+            let emb_ptr = self
+                .fb
+                .ins()
+                .load(self.ptr_ty, ro, self.desc_table_ptr, emb_ptr_off);
+            let emb_len = self
+                .fb
+                .ins()
+                .load(types::I32, ro, self.desc_table_ptr, emb_len_off);
+            let ptr_nz = self.fb.ins().icmp_imm_u(IntCC::NotEqual, emb_ptr, 0);
+            let cnt_ok =
+                self.fb
+                    .ins()
+                    .icmp_imm_u(IntCC::UnsignedLessThan, elem_idx_i32, b.count as i64);
+            let base_c = self.fb.ins().iconst(types::I32, b.imm_sampler_base as i64);
+            let idx = self.fb.ins().iadd(base_c, elem_idx_i32);
+            let no_ovf = self
+                .fb
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, idx, base_c);
+            let len_ok = self.fb.ins().icmp(IntCC::UnsignedLessThan, idx, emb_len);
+            let ok0 = self.fb.ins().band(ptr_nz, cnt_ok);
+            let ok1 = self.fb.ins().band(no_ovf, len_ok);
+            let ok = self.fb.ins().band(ok0, ok1);
+            let zero_i = self.fb.ins().iconst(types::I32, 0);
+            let safe_idx = self.fb.ins().select(ok, idx, zero_i);
+            let idx_ptr = if self.ptr_ty == types::I64 {
+                self.fb.ins().uextend(types::I64, safe_idx)
+            } else {
+                safe_idx
+            };
+            const _: () = assert!(core::mem::size_of::<DescriptorSamplerBinding>() == 64);
+            let off = self.fb.ins().ishl_imm_u(idx_ptr, 6);
+            let addr = self.fb.ins().iadd(emb_ptr, off);
+            return self.fb.ins().select(ok, addr, empty);
+        }
+        let (addr, ok) = if samp_is_combined || b.is_combined {
+            let (elem_addr, ok) =
+                self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_COMBINED as u64);
+            let samp_addr = self
+                .fb
+                .ins()
+                .iadd_imm_u(elem_addr, DB_DESC_SIZE_IMAGE as i64);
+            (samp_addr, ok)
+        } else {
+            self.emit_db_elem_addr(set, b, elem_idx_i32, DB_DESC_SIZE_SAMPLER as u64)
+        };
+        self.fb.ins().select(ok, addr, empty)
+    }
+
+    pub(super) fn emit_any_img_ptr_static(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+    ) -> Value {
+        if self.is_db_set(set) {
+            let idx_c = self.fb.ins().iconst(types::I32, arr_elem as i64);
+            self.emit_db_img_ptr_scalar(set, binding, idx_c)
+        } else {
+            self.emit_static_img_ptr(set, binding).0
+        }
+    }
+
+    pub(super) fn emit_any_samp_ptr_static(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        samp_is_combined: bool,
+    ) -> Value {
+        if self.is_db_set(set) {
+            let idx_c = self.fb.ins().iconst(types::I32, arr_elem as i64);
+            self.emit_db_samp_ptr_scalar(set, binding, idx_c, samp_is_combined)
+        } else {
+            self.emit_static_samp_ptr(set, binding).0
+        }
+    }
+
+    fn emit_any_img_ptr_lane(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        dyn_binding: Option<Variable>,
+        lane: u8,
+    ) -> Value {
+        if let Some(dv) = dyn_binding {
+            let b_v = self.fb.use_var(dv);
+            let idx_s = self.fb.ins().extractlane(b_v, lane);
+            if self.is_db_set(set) {
+                self.emit_db_img_ptr_scalar(set, binding, idx_s)
+            } else {
+                self.emit_trad_dyn_img_ptr(set, idx_s)
+            }
+        } else {
+            self.emit_any_img_ptr_static(set, binding, arr_elem)
+        }
+    }
+
+    fn emit_any_samp_ptr_lane(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        dyn_binding: Option<Variable>,
+        lane: u8,
+        samp_is_combined: bool,
+    ) -> Value {
+        if let Some(dv) = dyn_binding {
+            let b_v = self.fb.use_var(dv);
+            let idx_s = self.fb.ins().extractlane(b_v, lane);
+            if self.is_db_set(set) {
+                self.emit_db_samp_ptr_scalar(set, binding, idx_s, samp_is_combined)
+            } else {
+                self.emit_trad_dyn_samp_ptr(set, idx_s)
+            }
+        } else {
+            self.emit_any_samp_ptr_static(set, binding, arr_elem, samp_is_combined)
+        }
+    }
+
+    /// Populate `[img_ptr; 4]` at `tex_scratch_slot + 320` (and optional `mask4` at `+384`).
+    fn emit_db_img_ptrs4(
+        &mut self,
+        set: u32,
+        binding: u32,
+        arr_elem: u32,
+        dyn_binding: Option<Variable>,
+        mask_v: Option<Value>,
+    ) -> (Value, Value) {
+        let img_ptrs4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 320);
+        let ptr_sz = self.ptr_ty.bytes() as i32;
+        for lane in 0..4u8 {
+            let p = self.emit_any_img_ptr_lane(set, binding, arr_elem, dyn_binding, lane);
+            self.fb.ins().store(
+                MemFlagsData::new(),
+                p,
+                img_ptrs4_ptr,
+                (lane as i32) * ptr_sz,
+            );
+        }
+        let mask4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 384);
+        if let Some(mv) = mask_v {
+            self.fb.ins().store(MemFlagsData::new(), mv, mask4_ptr, 0);
+        }
+        (img_ptrs4_ptr, mask4_ptr)
+    }
+
+    /// Populate `[img_ptr; 4]` at `tex_scratch_slot + 320`, `[samp_ptr; 4]` at `+352`, and
+    /// `mask4` at `+384`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_db_img_samp_ptrs4(
+        &mut self,
+        img_set: u32,
+        img_binding: u32,
+        img_arr_elem: u32,
+        img_dyn_binding: Option<Variable>,
+        samp_set: u32,
+        samp_binding: u32,
+        samp_arr_elem: u32,
+        samp_dyn_binding: Option<Variable>,
+        samp_is_combined: bool,
+        mask_v: Value,
+    ) -> (Value, Value, Value) {
+        let (img_ptrs4_ptr, mask4_ptr) = self.emit_db_img_ptrs4(
+            img_set,
+            img_binding,
+            img_arr_elem,
+            img_dyn_binding,
+            Some(mask_v),
+        );
+        let samp_ptrs4_ptr = self
+            .fb
+            .ins()
+            .stack_addr(self.ptr_ty, self.tex_scratch_slot, 352);
+        let ptr_sz = self.ptr_ty.bytes() as i32;
+        for lane in 0..4u8 {
+            let p = self.emit_any_samp_ptr_lane(
+                samp_set,
+                samp_binding,
+                samp_arr_elem,
+                samp_dyn_binding,
+                lane,
+                samp_is_combined,
+            );
+            self.fb.ins().store(
+                MemFlagsData::new(),
+                p,
+                samp_ptrs4_ptr,
+                (lane as i32) * ptr_sz,
+            );
+        }
+        (img_ptrs4_ptr, samp_ptrs4_ptr, mask4_ptr)
     }
 
     #[inline]
@@ -3884,25 +4582,53 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
-        let (set, binding, dyn_binding) = match self.resolve_resource(ops[2])? {
+        let (set, binding, arr_elem, dyn_binding) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 ..
-            } => (set, binding, dyn_binding),
+            } => (set, binding, arr_elem, dyn_binding),
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 ..
-            } => (img_set, img_binding, img_dyn_binding),
+            } => (img_set, img_binding, img_arr_elem, img_dyn_binding),
             _ => {
                 return Err(CompileError::Unsupported(
                     "OpImageQuerySamples operand is not an image".into(),
                 ))
             }
         };
+        if self.is_db_set(set) {
+            let s_v = if dyn_binding.is_some() {
+                let mut out_v = self.splat_i32(0);
+                for lane in 0..4u8 {
+                    let img_ptr =
+                        self.emit_any_img_ptr_lane(set, binding, arr_elem, dyn_binding, lane);
+                    let call = self
+                        .fb
+                        .ins()
+                        .call(self.math.image_query_samples_db, &[img_ptr]);
+                    let s = self.fb.inst_results(call)[0];
+                    out_v = self.fb.ins().insertlane(out_v, s, lane);
+                }
+                out_v
+            } else {
+                let img_ptr = self.emit_any_img_ptr_static(set, binding, arr_elem);
+                let call = self
+                    .fb
+                    .ins()
+                    .call(self.math.image_query_samples_db, &[img_ptr]);
+                let s = self.fb.inst_results(call)[0];
+                self.fb.ins().splat(types::I32X4, s)
+            };
+            self.define_ssa(rid, rt, SimdVal::Scalar(s_v));
+            return Ok(());
+        }
         if dyn_binding.is_none() && (set as usize) < MAX_DESCRIPTOR_SETS {
             let ro = MemFlagsData::trusted().with_readonly().with_can_move();
             let (img_ptr, valid) = self.emit_static_img_ptr(set, binding);
@@ -3954,19 +4680,21 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
-        let (set, binding, dyn_binding) = match self.resolve_resource(ops[2])? {
+        let (set, binding, arr_elem, dyn_binding) = match self.resolve_resource(ops[2])? {
             ResourceVal::Image {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 ..
-            } => (set, binding, dyn_binding),
+            } => (set, binding, arr_elem, dyn_binding),
             ResourceVal::SampledImage {
                 img_set,
                 img_binding,
+                img_arr_elem,
                 img_dyn_binding,
                 ..
-            } => (img_set, img_binding, img_dyn_binding),
+            } => (img_set, img_binding, img_arr_elem, img_dyn_binding),
             _ => {
                 return Err(CompileError::Unsupported(
                     "OpImageQuerySize operand is not an image".into(),
@@ -3974,13 +4702,15 @@ impl<'a> WaveLowerer<'a> {
             }
         };
 
+        let is_db_op = self.is_db_set(set);
         // Fast zero-FFI LICM-hoistable inline path for static (set, binding) with no or constant lod.
         let const_lod_opt = if !has_lod {
             Some(0i32)
         } else {
             self.const_u32(ops[3]).map(|u| u as i32)
         };
-        if dyn_binding.is_none()
+        if !is_db_op
+            && dyn_binding.is_none()
             && (set as usize) < MAX_DESCRIPTOR_SETS
             && (levels_only || const_lod_opt.is_some())
         {
@@ -4094,18 +4824,26 @@ impl<'a> WaveLowerer<'a> {
             } else {
                 self.splat_i32(0)
             };
-            let sb4 = self.emit_sb_i32x4(set, binding, dyn_binding);
+            let sb4 = (!is_db_op).then(|| self.emit_sb_i32x4(set, binding, dyn_binding));
             let mut w_v = self.splat_i32(0);
             let mut h_v = self.splat_i32(0);
             let mut l_v = self.splat_i32(0);
             let mut m_v = self.splat_i32(0);
             for lane in 0..4u8 {
-                let sb_s = self.fb.ins().extractlane(sb4, lane);
                 let lod_s = self.fb.ins().extractlane(lod_v, lane);
-                self.fb.ins().call(
-                    self.math.image_query_size,
-                    &[self.desc_table_ptr, sb_s, lod_s, out_ptr],
-                );
+                if is_db_op {
+                    let img_ptr =
+                        self.emit_any_img_ptr_lane(set, binding, arr_elem, dyn_binding, lane);
+                    self.fb
+                        .ins()
+                        .call(self.math.image_query_size_db, &[img_ptr, lod_s, out_ptr]);
+                } else {
+                    let sb_s = self.fb.ins().extractlane(sb4.unwrap(), lane);
+                    self.fb.ins().call(
+                        self.math.image_query_size,
+                        &[self.desc_table_ptr, sb_s, lod_s, out_ptr],
+                    );
+                }
                 if levels_only {
                     let mips = self
                         .fb
@@ -4144,12 +4882,19 @@ impl<'a> WaveLowerer<'a> {
             return Ok(());
         }
 
-        let img_sb_v = self.emit_sb_i32(set, binding, None);
         let zero = self.fb.ins().iconst(types::I32, 0);
-        self.fb.ins().call(
-            self.math.image_query_size,
-            &[self.desc_table_ptr, img_sb_v, zero, out_ptr],
-        );
+        if is_db_op {
+            let img_ptr = self.emit_any_img_ptr_static(set, binding, arr_elem);
+            self.fb
+                .ins()
+                .call(self.math.image_query_size_db, &[img_ptr, zero, out_ptr]);
+        } else {
+            let img_sb_v = self.emit_sb_i32(set, binding, None);
+            self.fb.ins().call(
+                self.math.image_query_size,
+                &[self.desc_table_ptr, img_sb_v, zero, out_ptr],
+            );
+        }
         if levels_only {
             let mips = self
                 .fb
@@ -4188,14 +4933,15 @@ impl<'a> WaveLowerer<'a> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ptr = self.resolve_ptr(inst.operands[2])?;
         let member_idx = inst.operands[3] as usize;
-        let (set, binding, dyn_binding, pointee_ty) = match ptr {
+        let (set, binding, arr_elem, dyn_binding, pointee_ty) = match ptr {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 pointee_ty,
                 ..
-            } => (set, binding, dyn_binding, pointee_ty),
+            } => (set, binding, arr_elem, dyn_binding, pointee_ty),
             _ => {
                 return Err(CompileError::Unsupported(
                     "OpArrayLength requires a Buffer struct pointer".into(),
@@ -4233,7 +4979,8 @@ impl<'a> WaveLowerer<'a> {
             let mut out_v = self.splat_i32(0);
             for lane in 0..4u8 {
                 let b_lane = self.fb.ins().extractlane(b_v, lane);
-                let (_base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b_lane);
+                let (_base_ptr, size_u64) =
+                    self.load_buffer_base_and_size_for_binding_idx(set, binding, b_lane);
                 let has_tail = self
                     .fb
                     .ins()
@@ -4246,7 +4993,8 @@ impl<'a> WaveLowerer<'a> {
             }
             out_v
         } else {
-            let (_base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+            let (_base_ptr, size_u64) =
+                self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
             let has_tail = self
                 .fb
                 .ins()
@@ -4267,27 +5015,36 @@ impl<'a> WaveLowerer<'a> {
     ) -> Result<(), CompileError> {
         let (rt, rid) = self.inst_result_pair(inst)?;
         let ops = &inst.operands;
-        let (set, binding, dyn_binding, image_ty) = match self.resolve_ptr(ops[2]) {
+        let (set, binding, arr_elem, dyn_binding, image_ty) = match self.resolve_ptr(ops[2]) {
             Ok(PtrVal::UniformConstant {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 pointee_ty,
-            }) => (set, binding, dyn_binding, pointee_ty),
+            }) => (set, binding, arr_elem, dyn_binding, pointee_ty),
             _ => match self.resolve_resource(ops[2])? {
                 ResourceVal::Image {
                     set,
                     binding,
+                    arr_elem,
                     dyn_binding,
                     image_ty,
-                } => (set, binding, dyn_binding, image_ty),
+                } => (set, binding, arr_elem, dyn_binding, image_ty),
                 ResourceVal::SampledImage {
                     img_set,
                     img_binding,
+                    img_arr_elem,
                     img_dyn_binding,
                     image_ty,
                     ..
-                } => (img_set, img_binding, img_dyn_binding, image_ty),
+                } => (
+                    img_set,
+                    img_binding,
+                    img_arr_elem,
+                    img_dyn_binding,
+                    image_ty,
+                ),
                 _ => {
                     return Err(CompileError::Unsupported(
                         "OpImageTexelPointer requires an image pointer".into(),
@@ -4354,18 +5111,28 @@ impl<'a> WaveLowerer<'a> {
         if elem_bytes == 8 {
             flags_u32 |= SAMPLE_FLAG_TEXEL_64BIT;
         }
-        let img_sb4_v = self.emit_sb_i32x4(set, binding, dyn_binding);
+        let is_db_op = self.is_db_set(set);
+        let img_sb4_v = (!is_db_op).then(|| self.emit_sb_i32x4(set, binding, dyn_binding));
         let flags_v = self.fb.ins().iconst(types::I32, flags_u32 as i64);
         let addrs_vals: [Value; 4] = std::array::from_fn(|lane| {
-            let sb_s = self.fb.ins().extractlane(img_sb4_v, lane as u8);
             let xs = self.fb.ins().extractlane(x_v, lane as u8);
             let ys = self.fb.ins().extractlane(y_v, lane as u8);
             let zs = self.fb.ins().extractlane(z_v, lane as u8);
             let ss = self.fb.ins().extractlane(sample_v, lane as u8);
-            let call = self.fb.ins().call(
-                self.math.image_texel_ptr,
-                &[self.desc_table_ptr, sb_s, xs, ys, zs, ss, flags_v],
-            );
+            let call = if is_db_op {
+                let img_ptr =
+                    self.emit_any_img_ptr_lane(set, binding, arr_elem, dyn_binding, lane as u8);
+                self.fb.ins().call(
+                    self.math.image_texel_ptr_db,
+                    &[img_ptr, xs, ys, zs, ss, flags_v],
+                )
+            } else {
+                let sb_s = self.fb.ins().extractlane(img_sb4_v.unwrap(), lane as u8);
+                self.fb.ins().call(
+                    self.math.image_texel_ptr,
+                    &[self.desc_table_ptr, sb_s, xs, ys, zs, ss, flags_v],
+                )
+            };
             self.fb.inst_results(call)[0]
         });
         let zero_i64 = self.fb.ins().iconst(types::I64, 0);

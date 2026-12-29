@@ -71,6 +71,7 @@ pub struct ComputeDispatchState {
     pub ext_dyn_page0:
         [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; MAX_INLINE_UBO_SLAB_BYTES]>>; MAX_DESCRIPTOR_SETS],
+    pub db_embedded_refs: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     pub push_constants: [u8; MAX_PUSH_CONSTANT_BYTES],
     pub push_constants_size: u32,
     pub base_workgroups: [u32; 3],
@@ -91,8 +92,11 @@ impl ComputeDispatchState {
         self.ext_desc_refs = core::array::from_fn(|_| None);
         self.ext_dyn_page0 = core::array::from_fn(|_| None);
         self.inline_ubo_refs = core::array::from_fn(|_| None);
+        self.db_embedded_refs = core::array::from_fn(|_| None);
         for s in 0..MAX_DESCRIPTOR_SETS {
             self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.descriptors.db_embedded_sampler_lens[s] = 0;
         }
     }
 }
@@ -108,6 +112,7 @@ impl Default for ComputeDispatchState {
             ext_desc_refs: core::array::from_fn(|_| None),
             ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
+            db_embedded_refs: core::array::from_fn(|_| None),
             push_constants: [0u8; MAX_PUSH_CONSTANT_BYTES],
             push_constants_size: 0,
             base_workgroups: [0, 0, 0],
@@ -644,6 +649,10 @@ pub struct DevicePools {
     pub private_data_slots: Mutex<SlotPool<PrivateDataSlotState, MAX_PRIVATE_DATA_SLOTS>>,
     pub deferred_ops: Mutex<SlotPool<Arc<DeferredOperationState>, MAX_DEFERRED_OPS>>,
     pub accel_structs: Mutex<SlotPool<AccelerationStructureState, MAX_ACCEL_STRUCTS>>,
+    /// Live `(buf_raw_handle, bound_ptr, bound_size)` entries for buffers created with
+    /// `VK_BUFFER_USAGE_{RESOURCE,SAMPLER}_DESCRIPTOR_BUFFER_BIT_EXT`, queried once per
+    /// `vkCmdBindDescriptorBuffersEXT` to resolve exact bounds without per-draw locks.
+    pub desc_buffer_ranges: Mutex<Vec<(u64, u64, u64)>>,
     /// Bounded `VK_EXT_debug_utils` object names (`(object_type, handle) -> name`, max 4096 entries).
     pub object_names: Mutex<HashMap<(u32, u64), String>>,
     /// Fast flag so `vkDestroy*` paths skip locking `object_names` when no names were ever set.
@@ -1228,6 +1237,7 @@ impl DevicePools {
             private_data_slots: Mutex::new(SlotPool::new_boxed()),
             deferred_ops: Mutex::new(SlotPool::new_boxed()),
             accel_structs: Mutex::new(SlotPool::new_boxed()),
+            desc_buffer_ranges: Mutex::new(Vec::new()),
             object_names: Mutex::new(HashMap::new()),
             has_object_names: AtomicBool::new(false),
             buffer_epoch: AtomicU64::new(1),

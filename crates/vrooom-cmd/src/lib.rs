@@ -483,6 +483,34 @@ pub struct CmdBindDescriptorSetsPayload {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdBindDescriptorBuffersPayload {
+    pub count: u32,
+    pub _pad: u32,
+    pub addrs: [u64; 8],
+    pub usages: [u32; 8],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdSetDescriptorBufferOffsetsPayload {
+    pub bind_point: u32,
+    pub first_set: u32,
+    pub set_count: u32,
+    pub _pad: u32,
+    pub buffer_indices: [u32; 8],
+    pub offsets: [u64; 8],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CmdBindDescriptorBufferEmbeddedSamplersPayload {
+    pub bind_point: u32,
+    pub set: u32,
+    pub layout_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CmdPushConstantsPayload {
     pub stage_flags: u32,
     pub offset: u32,

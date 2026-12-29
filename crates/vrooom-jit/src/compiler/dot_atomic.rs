@@ -78,101 +78,103 @@ impl<'a> WaveLowerer<'a> {
             Some(SpirvType::Int { width: 64, .. })
         );
         let atomic_bytes: u64 = if is_u64 { 8 } else { 4 };
-        let target = match ptr_val {
-            PtrVal::Buffer {
-                set,
-                binding,
-                dyn_binding,
-                is_readonly_ubo,
-                const_offset,
-                byte_offset,
-                ..
-            } => {
-                if is_readonly_ubo {
-                    return Err(CompileError::Unsupported(
-                        "atomic op on read-only Uniform buffer pointer is not permitted".into(),
-                    ));
+        let target =
+            match ptr_val {
+                PtrVal::Buffer {
+                    set,
+                    binding,
+                    arr_elem,
+                    dyn_binding,
+                    is_readonly_ubo,
+                    const_offset,
+                    byte_offset,
+                    ..
+                } => {
+                    if is_readonly_ubo {
+                        return Err(CompileError::Unsupported(
+                            "atomic op on read-only Uniform buffer pointer is not permitted".into(),
+                        ));
+                    }
+                    if let Some(dv) = dyn_binding {
+                        let raw = self.resolve_dyn_buffer_lane_addrs_for_binding(
+                            set,
+                            binding,
+                            dv,
+                            const_offset,
+                            byte_offset,
+                            atomic_bytes,
+                        );
+                        AtomicTarget::DynChecked(raw)
+                    } else {
+                        let (base_ptr, size_u64) =
+                            self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
+                        let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
+                        AtomicTarget::Bounded {
+                            base_ptr,
+                            size_u64,
+                            byte_offset: bo,
+                        }
+                    }
                 }
-                if let Some(dv) = dyn_binding {
-                    let raw = self.resolve_dyn_buffer_lane_addrs(
-                        set,
-                        dv,
-                        const_offset,
-                        byte_offset,
-                        atomic_bytes,
-                    );
-                    AtomicTarget::DynChecked(raw)
-                } else {
-                    let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+                PtrVal::Workgroup {
+                    const_offset,
+                    byte_offset,
+                    ..
+                } => {
+                    if self.stage != CompileStage::Compute {
+                        return Err(CompileError::Unsupported(format!(
+                            "StorageClass::Workgroup atomic is not valid in {:?} stage",
+                            self.stage
+                        )));
+                    }
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     AtomicTarget::Bounded {
-                        base_ptr,
-                        size_u64,
+                        base_ptr: self.workgroup_mem_ptr,
+                        size_u64: self.workgroup_mem_size_u64,
                         byte_offset: bo,
                     }
                 }
-            }
-            PtrVal::Workgroup {
-                const_offset,
-                byte_offset,
-                ..
-            } => {
-                if self.stage != CompileStage::Compute {
-                    return Err(CompileError::Unsupported(format!(
-                        "StorageClass::Workgroup atomic is not valid in {:?} stage",
-                        self.stage
-                    )));
+                PtrVal::RawAddr {
+                    addrs,
+                    bounds,
+                    is_readonly,
+                    ..
+                } => {
+                    if is_readonly {
+                        return Err(CompileError::Unsupported(
+                            "atomic op on read-only pointer is not permitted".into(),
+                        ));
+                    }
+                    AtomicTarget::Raw(
+                        [
+                            self.fb.use_var(addrs[0]),
+                            self.fb.use_var(addrs[1]),
+                            self.fb.use_var(addrs[2]),
+                            self.fb.use_var(addrs[3]),
+                        ],
+                        bounds.map(|(bv, ev)| {
+                            (
+                                [
+                                    self.fb.use_var(bv[0]),
+                                    self.fb.use_var(bv[1]),
+                                    self.fb.use_var(bv[2]),
+                                    self.fb.use_var(bv[3]),
+                                ],
+                                [
+                                    self.fb.use_var(ev[0]),
+                                    self.fb.use_var(ev[1]),
+                                    self.fb.use_var(ev[2]),
+                                    self.fb.use_var(ev[3]),
+                                ],
+                            )
+                        }),
+                    )
                 }
-                let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
-                AtomicTarget::Bounded {
-                    base_ptr: self.workgroup_mem_ptr,
-                    size_u64: self.workgroup_mem_size_u64,
-                    byte_offset: bo,
-                }
-            }
-            PtrVal::RawAddr {
-                addrs,
-                bounds,
-                is_readonly,
-                ..
-            } => {
-                if is_readonly {
-                    return Err(CompileError::Unsupported(
-                        "atomic op on read-only pointer is not permitted".into(),
-                    ));
-                }
-                AtomicTarget::Raw(
-                    [
-                        self.fb.use_var(addrs[0]),
-                        self.fb.use_var(addrs[1]),
-                        self.fb.use_var(addrs[2]),
-                        self.fb.use_var(addrs[3]),
-                    ],
-                    bounds.map(|(bv, ev)| {
-                        (
-                            [
-                                self.fb.use_var(bv[0]),
-                                self.fb.use_var(bv[1]),
-                                self.fb.use_var(bv[2]),
-                                self.fb.use_var(bv[3]),
-                            ],
-                            [
-                                self.fb.use_var(ev[0]),
-                                self.fb.use_var(ev[1]),
-                                self.fb.use_var(ev[2]),
-                                self.fb.use_var(ev[3]),
-                            ],
-                        )
-                    }),
-                )
-            }
-            _ => {
-                return Err(CompileError::Unsupported(
+                _ => return Err(CompileError::Unsupported(
                     "atomic op requires a storage buffer, workgroup, image texel, or BDA pointer"
                         .into(),
-                ))
-            }
-        };
+                )),
+            };
 
         let exec = self.fb.use_var(self.exec_mask_var);
         let eff_mask = if let Some(flv) = self.fs_live_mask_var {

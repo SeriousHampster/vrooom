@@ -13511,4 +13511,343 @@ pub(super) mod shader_clock {
             assert!((out_color[192 + lane] - 1.0).abs() < 1e-3);
         }
     }
+
+    #[test]
+    fn descriptor_buffer_jit_mutable_combined_forged_and_toctou() {
+        use crate::runtime::{
+            DbBindingDesc, DbPipelineLayoutDesc, DbSetLayoutDesc, DescriptorBufferSetBinding,
+            DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE,
+        };
+
+        // Compute shader reading:
+        //  - set 0, binding 0 (mutable combined image sampler, stride 192, is_combined=false in DSL!)
+        //  - set 0, binding 1 (SSBO input, stride 16)
+        //  - set 0, binding 2 (SSBO output, stride 16)
+        //  - set 0, binding 3 (inline UBO, 16 bytes)
+        let mut w = vec![0x0723_0203u32, 0x0001_0500, 0, 80, 0];
+        w.extend(spv_inst(Op::Capability, &[1])); // Shader
+        w.extend(spv_inst(Op::MemoryModel, &[0, 1]));
+        w.extend(spv_inst(
+            Op::EntryPoint,
+            &[5, 50, 0x6E69_616D, 0, 24], // GLCompute, LocalInvocationIndex
+        ));
+        w.extend(spv_inst(Op::ExecutionMode, &[50, 17, 4, 1, 1])); // LocalSize 4 1 1
+
+        w.extend(spv_inst(Op::Decorate, &[10, 6, 4])); // ArrayStride 4
+        w.extend(spv_inst(Op::Decorate, &[11, 2])); // Block
+        w.extend(spv_inst(Op::MemberDecorate, &[11, 0, 35, 0])); // Offset 0
+        w.extend(spv_inst(Op::Decorate, &[12, 2])); // Block (inline UBO)
+        w.extend(spv_inst(Op::MemberDecorate, &[12, 0, 35, 0])); // Offset 0
+        w.extend(spv_inst(Op::Decorate, &[20, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[20, 33, 0])); // binding 0 (combined sampler)
+        w.extend(spv_inst(Op::Decorate, &[21, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[21, 33, 1])); // binding 1 (in SSBO)
+        w.extend(spv_inst(Op::Decorate, &[22, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[22, 33, 2])); // binding 2 (out SSBO)
+        w.extend(spv_inst(Op::Decorate, &[23, 34, 0])); // set 0
+        w.extend(spv_inst(Op::Decorate, &[23, 33, 3])); // binding 3 (inline UBO)
+        w.extend(spv_inst(Op::Decorate, &[24, 11, 29])); // BuiltIn LocalInvocationIndex
+
+        w.extend(spv_inst(Op::TypeVoid, &[1]));
+        w.extend(spv_inst(Op::TypeFunction, &[2, 1]));
+        w.extend(spv_inst(Op::TypeInt, &[3, 32, 0])); // u32
+        w.extend(spv_inst(Op::TypeFloat, &[4, 32])); // f32
+        w.extend(spv_inst(Op::TypeVector, &[5, 4, 2])); // vec2
+        w.extend(spv_inst(Op::TypeVector, &[6, 4, 4])); // vec4
+        w.extend(spv_inst(Op::Constant, &[3, 7, 0])); // 0u
+        w.extend(spv_inst(Op::Constant, &[4, 8, 0.5f32.to_bits()])); // 0.5
+        w.extend(spv_inst(Op::ConstantComposite, &[5, 9, 8, 8])); // vec2(0.5)
+        w.extend(spv_inst(Op::Constant, &[4, 30, 0.0f32.to_bits()])); // 0.0
+        w.extend(spv_inst(Op::Constant, &[4, 31, 255.0f32.to_bits()])); // 255.0
+
+        w.extend(spv_inst(Op::TypeRuntimeArray, &[10, 3])); // u32[]
+        w.extend(spv_inst(Op::TypeStruct, &[11, 10])); // SSBO { u32 data[]; }
+        w.extend(spv_inst(Op::TypeStruct, &[12, 3])); // InlineUbo { u32 addend; }
+        w.extend(spv_inst(Op::TypeImage, &[13, 4, 1, 0, 0, 0, 1, 0])); // 2D sampled
+        w.extend(spv_inst(Op::TypeSampledImage, &[14, 13]));
+        w.extend(spv_inst(Op::TypePointer, &[15, 0, 14])); // UniformConstant SampledImage
+        w.extend(spv_inst(Op::TypePointer, &[16, 12, 11])); // StorageBuffer SSBO
+        w.extend(spv_inst(Op::TypePointer, &[17, 12, 3])); // StorageBuffer u32
+        w.extend(spv_inst(Op::TypePointer, &[18, 2, 12])); // Uniform InlineUbo
+        w.extend(spv_inst(Op::TypePointer, &[19, 2, 3])); // Uniform u32
+        w.extend(spv_inst(Op::TypePointer, &[25, 1, 3])); // Input u32
+
+        w.extend(spv_inst(Op::Variable, &[15, 20, 0])); // combined sampler
+        w.extend(spv_inst(Op::Variable, &[16, 21, 12])); // in SSBO
+        w.extend(spv_inst(Op::Variable, &[16, 22, 12])); // out SSBO
+        w.extend(spv_inst(Op::Variable, &[18, 23, 2])); // inline UBO
+        w.extend(spv_inst(Op::Variable, &[25, 24, 1])); // lane
+
+        w.extend(spv_inst(Op::Function, &[1, 50, 0, 2]));
+        w.extend(spv_inst(Op::Label, &[51]));
+        w.extend(spv_inst(Op::Load, &[3, 52, 24])); // lane
+        w.extend(spv_inst(Op::Load, &[14, 53, 20])); // sampled image
+        w.extend(spv_inst(Op::ImageSampleExplicitLod, &[6, 54, 53, 9, 2, 30])); // lod=0
+        w.extend(spv_inst(Op::CompositeExtract, &[4, 55, 54, 0])); // r
+        w.extend(spv_inst(Op::FMul, &[4, 56, 55, 31])); // r * 255
+        w.extend(spv_inst(Op::ConvertFToU, &[3, 57, 56])); // u32(r*255)
+        w.extend(spv_inst(Op::AccessChain, &[17, 58, 21, 7, 52])); // &in[lane]
+        w.extend(spv_inst(Op::Load, &[3, 59, 58])); // in[lane]
+        w.extend(spv_inst(Op::AccessChain, &[19, 60, 23, 7])); // &inline.addend
+        w.extend(spv_inst(Op::Load, &[3, 61, 60])); // addend
+        w.extend(spv_inst(Op::IAdd, &[3, 62, 57, 59]));
+        w.extend(spv_inst(Op::IAdd, &[3, 63, 62, 61]));
+        w.extend(spv_inst(Op::AccessChain, &[17, 64, 22, 7, 52])); // &out[lane]
+        w.extend(spv_inst(Op::Store, &[64, 63]));
+        w.extend(spv_inst(Op::Return, &[]));
+        w.extend(spv_inst(Op::FunctionEnd, &[]));
+
+        let db_layout = DbPipelineLayoutDesc {
+            sets: [
+                Some(DbSetLayoutDesc {
+                    is_push_descriptor: false,
+                    is_embedded_samplers: false,
+                    bindings: vec![
+                        // Binding 0 intentionally uses is_combined=false (as VK_DESCRIPTOR_TYPE_MUTABLE_EXT does!)
+                        DbBindingDesc {
+                            vk_binding: 0,
+                            byte_offset: 0,
+                            stride: DB_DESC_SIZE_COMBINED as u32,
+                            count: 1,
+                            is_inline_ubo: false,
+                            is_combined: false,
+                            is_accel_struct: false,
+                            has_imm_samplers: false,
+                            imm_sampler_base: 0,
+                        },
+                        DbBindingDesc {
+                            vk_binding: 1,
+                            byte_offset: 192,
+                            stride: DB_DESC_SIZE_BUFFER as u32,
+                            count: 1,
+                            is_inline_ubo: false,
+                            is_combined: false,
+                            is_accel_struct: false,
+                            has_imm_samplers: false,
+                            imm_sampler_base: 0,
+                        },
+                        DbBindingDesc {
+                            vk_binding: 2,
+                            byte_offset: 208,
+                            stride: DB_DESC_SIZE_BUFFER as u32,
+                            count: 1,
+                            is_inline_ubo: false,
+                            is_combined: false,
+                            is_accel_struct: false,
+                            has_imm_samplers: false,
+                            imm_sampler_base: 0,
+                        },
+                        DbBindingDesc {
+                            vk_binding: 3,
+                            byte_offset: 224,
+                            stride: 0,
+                            count: 16,
+                            is_inline_ubo: true,
+                            is_combined: false,
+                            is_accel_struct: false,
+                            has_imm_samplers: false,
+                            imm_sampler_base: 0,
+                        },
+                    ],
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        };
+
+        let arena = crate::jit_arena::JitArenaPool::new();
+        let cs = compile_compute_shader_in_arena_with_db(
+            &arena,
+            &w,
+            "main",
+            &HashMap::new(),
+            &[],
+            4,
+            Some(&db_layout),
+        )
+        .expect("DB compute shader must compile");
+
+        // Backing image, in_buf, out_buf, and 256-byte descriptor buffer.
+        let px: [u32; 4] = [0xFF00_0040; 4]; // R = 64/255
+        let in_buf: [u32; 4] = [10, 20, 30, 40];
+        let mut out_buf: [u32; 4] = [0; 4];
+        let mut db_mem = vec![0u8; 256];
+
+        #[cfg(feature = "hardened")]
+        {
+            crate::runtime::register_device_memory_range(px.as_ptr() as u64, 16);
+            crate::runtime::register_device_memory_range(in_buf.as_ptr() as u64, 16);
+            crate::runtime::register_device_memory_range(out_buf.as_ptr() as u64, 16);
+        }
+
+        let mut img = DescriptorImageBinding::default();
+        img.ptr = px.as_ptr() as *mut u8;
+        img.size = 16;
+        img.width = 2;
+        img.height = 2;
+        img.depth = 1;
+        img.mip_count = 1;
+        img.layer_count = 1;
+        img.bpp = 4;
+        img.format = 37; // VK_FORMAT_R8G8B8A8_UNORM
+        img.view_type = 1;
+        img.samples = 1;
+        img.mip0_stride = 8;
+        img.fmt_codec_id = crate::texture::resolve_fmt_codec_id(37, 0);
+        let mut samp = DescriptorSamplerBinding::default();
+        samp.mag_filter = 0;
+        samp.min_filter = 0;
+        samp.address_u = 2;
+        samp.address_v = 2;
+
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (&img as *const DescriptorImageBinding).cast::<u8>(),
+                db_mem.as_mut_ptr(),
+                DB_DESC_SIZE_IMAGE,
+            );
+            core::ptr::copy_nonoverlapping(
+                (&samp as *const DescriptorSamplerBinding).cast::<u8>(),
+                db_mem.as_mut_ptr().add(DB_DESC_SIZE_IMAGE),
+                core::mem::size_of::<DescriptorSamplerBinding>(),
+            );
+            let in_desc = DescriptorBufferBinding {
+                ptr: in_buf.as_ptr() as *mut u8,
+                size: 16,
+            };
+            let out_desc = DescriptorBufferBinding {
+                ptr: out_buf.as_mut_ptr().cast(),
+                size: 16,
+            };
+            core::ptr::copy_nonoverlapping(
+                (&in_desc as *const DescriptorBufferBinding).cast::<u8>(),
+                db_mem.as_mut_ptr().add(192),
+                DB_DESC_SIZE_BUFFER,
+            );
+            core::ptr::copy_nonoverlapping(
+                (&out_desc as *const DescriptorBufferBinding).cast::<u8>(),
+                db_mem.as_mut_ptr().add(208),
+                DB_DESC_SIZE_BUFFER,
+            );
+            db_mem[224..228].copy_from_slice(&1000u32.to_le_bytes());
+        }
+
+        let mut desc = DescriptorTable::default();
+        desc.db_sets[0] = DescriptorBufferSetBinding {
+            base_ptr: db_mem.as_mut_ptr(),
+            range_bytes: db_mem.len() as u64,
+        };
+        let mut ctx = ComputeWaveContext {
+            wave_width: 4,
+            exec_mask: 0xF,
+            local_size: [4, 1, 1],
+            num_workgroups: [1, 1, 1],
+            descriptors: &desc,
+            ..unsafe { core::mem::zeroed() }
+        };
+        unsafe { (cs.entry_fn)(&mut ctx) };
+        assert_eq!(
+            out_buf,
+            [1074, 1084, 1094, 1104],
+            "mutable combined sampler (+128), SSBOs, and inline UBO must all resolve accurately"
+        );
+
+        #[cfg(feature = "hardened")]
+        {
+            // Adversarial forged descriptor test:
+            //  - Forge bpp=1 with RGBA32F, block_w=0, IMG_CHROMA_UNCACHED_RO, and unregistered VA
+            //  - Forge unregistered host VA in in_buf descriptor
+            let mut forged_img = img;
+            forged_img.ptr = 0xDEAD_BEEF_0000usize as *mut u8;
+            forged_img.size = u64::MAX;
+            forged_img.bpp = 1;
+            forged_img.block_w = 0;
+            forged_img.format = 109; // RGBA32F
+            forged_img.chroma_flags = vrooom_tex::abi::IMG_CHROMA_UNCACHED_RO;
+            let forged_in = DescriptorBufferBinding {
+                ptr: 0xDEAD_BEEF_0000usize as *mut u8,
+                size: 4096,
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    (&forged_img as *const DescriptorImageBinding).cast::<u8>(),
+                    db_mem.as_mut_ptr(),
+                    DB_DESC_SIZE_IMAGE,
+                );
+                core::ptr::copy_nonoverlapping(
+                    (&forged_in as *const DescriptorBufferBinding).cast::<u8>(),
+                    db_mem.as_mut_ptr().add(192),
+                    DB_DESC_SIZE_BUFFER,
+                );
+            }
+            out_buf = [0; 4];
+            unsafe { (cs.entry_fn)(&mut ctx) };
+            assert_eq!(
+                out_buf,
+                [1000, 1000, 1000, 1000],
+                "hardened DB must reject forged image + buffer VAs cleanly without crashing"
+            );
+
+            // Concurrent TOCTOU writer thread mutating descriptor buffer bytes in-place while
+            // shader executes 2,000 waves — must never crash or dereference forged pointers!
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_w = Arc::clone(&stop);
+            let db_addr = db_mem.as_mut_ptr() as usize;
+            let valid_img_bytes: [u8; DB_DESC_SIZE_IMAGE] =
+                unsafe { core::mem::transmute_copy(&img) };
+            let forged_img_bytes: [u8; DB_DESC_SIZE_IMAGE] =
+                unsafe { core::mem::transmute_copy(&forged_img) };
+            let valid_in_bytes: [u8; DB_DESC_SIZE_BUFFER] = unsafe {
+                core::mem::transmute_copy(&DescriptorBufferBinding {
+                    ptr: in_buf.as_ptr() as *mut u8,
+                    size: 16,
+                })
+            };
+            let forged_in_bytes: [u8; DB_DESC_SIZE_BUFFER] =
+                unsafe { core::mem::transmute_copy(&forged_in) };
+
+            let writer = std::thread::spawn(move || {
+                use core::sync::atomic::AtomicU64;
+                let base = db_addr as *const AtomicU64;
+                let mut flip = false;
+                while !stop_w.load(Ordering::Relaxed) {
+                    let ib = if flip {
+                        &valid_img_bytes
+                    } else {
+                        &forged_img_bytes
+                    };
+                    let bb = if flip {
+                        &valid_in_bytes
+                    } else {
+                        &forged_in_bytes
+                    };
+                    for i in 0..(DB_DESC_SIZE_IMAGE / 8) {
+                        let w64 = u64::from_ne_bytes(ib[i * 8..(i + 1) * 8].try_into().unwrap());
+                        unsafe { (*base.add(i)).store(w64, Ordering::Relaxed) };
+                    }
+                    for i in 0..(DB_DESC_SIZE_BUFFER / 8) {
+                        let w64 = u64::from_ne_bytes(bb[i * 8..(i + 1) * 8].try_into().unwrap());
+                        unsafe { (*base.add(192 / 8 + i)).store(w64, Ordering::Relaxed) };
+                    }
+                    flip = !flip;
+                }
+            });
+            for _ in 0..2_000 {
+                unsafe { (cs.entry_fn)(&mut ctx) };
+            }
+            stop.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+
+            crate::runtime::unregister_device_memory_range(px.as_ptr() as u64, 16);
+            crate::runtime::unregister_device_memory_range(in_buf.as_ptr() as u64, 16);
+            crate::runtime::unregister_device_memory_range(out_buf.as_ptr() as u64, 16);
+        }
+    }
 }

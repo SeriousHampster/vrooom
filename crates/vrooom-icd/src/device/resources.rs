@@ -574,8 +574,19 @@ pub struct BufferState {
 unsafe impl Send for BufferState {}
 unsafe impl Sync for BufferState {}
 
-pub type ShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>);
-pub type ComputeShaderCacheKey = (String, Vec<(u32, u64)>, Vec<(u32, u32, u32)>, u32);
+pub type ShaderCacheKey = (
+    String,
+    Vec<(u32, u64)>,
+    Vec<(u32, u32, u32)>,
+    Option<Arc<DbPipelineLayoutDesc>>,
+);
+pub type ComputeShaderCacheKey = (
+    String,
+    Vec<(u32, u64)>,
+    Vec<(u32, u32, u32)>,
+    u32,
+    Option<Arc<DbPipelineLayoutDesc>>,
+);
 
 pub struct ShaderModuleState {
     pub words: Vec<u32>,
@@ -634,8 +645,17 @@ pub const fn descriptor_type_kind_mask(ty: sys::VkDescriptorType) -> u8 {
 #[derive(Clone)]
 pub struct DescriptorSetLayoutState {
     pub id: u64,
+    pub flags: sys::VkDescriptorSetLayoutCreateFlags,
     #[allow(dead_code)]
     pub binding_count: u32,
+    /// Total descriptor-buffer byte size for this layout (aligned to `DB_OFFSET_ALIGNMENT`,
+    /// `0` for `EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT` or non-DB layouts).
+    pub db_size: u64,
+    /// Per-binding `VK_EXT_descriptor_buffer` layout metadata sorted ascending by `vk_binding`.
+    pub db_bindings: Option<Arc<Vec<DbBindingDesc>>>,
+    /// Driver-owned immutable sampler array for `EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT` sets and
+    /// regular `DESCRIPTOR_BUFFER_BIT_EXT` sets containing `pImmutableSamplers != NULL`.
+    pub db_embedded_samplers: Option<Arc<[DescriptorSamplerBinding]>>,
     /// Dense buffer-slot indices (in Vulkan dynamic-offset binding order) that consume dynamic
     /// offsets. Pass 1b always places these at slots `< 48 < DESC_PAGE_SIZE` (Page 0).
     pub dynamic_bindings: [u32; MAX_DYNAMIC_BUFFERS_PER_SET],
@@ -679,7 +699,11 @@ impl Default for DescriptorSetLayoutState {
     fn default() -> Self {
         Self {
             id: 0,
+            flags: 0,
             binding_count: 0,
+            db_size: 0,
+            db_bindings: None,
+            db_embedded_samplers: None,
             dynamic_bindings: [0; MAX_DYNAMIC_BUFFERS_PER_SET],
             dynamic_count: 0,
             immutable_samplers: [None; MAX_BINDINGS_PER_SET],
@@ -712,6 +736,45 @@ pub struct PipelineLayoutState {
     pub set_layouts: [Option<Arc<DescriptorSetLayoutState>>; MAX_DESCRIPTOR_SETS],
     /// `(set, vk_binding, dense_slot)` pairs for any set in this layout whose bindings are remapped.
     pub binding_remap: Vec<(u32, u32, u32)>,
+}
+
+impl PipelineLayoutState {
+    /// Build Option-A `VK_EXT_descriptor_buffer` JIT layout metadata and per-set layout-immutable
+    /// sampler arrays for a pipeline compiled with `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`.
+    pub fn build_db_layout_and_samplers(
+        &self,
+    ) -> (
+        DbPipelineLayoutDesc,
+        [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+    ) {
+        let mut db_layout = DbPipelineLayoutDesc::default();
+        let mut imm_samplers: [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS] =
+            core::array::from_fn(|_| None);
+        for (s, opt) in self.set_layouts.iter().enumerate() {
+            let Some(dsl) = opt else {
+                continue;
+            };
+            let is_push =
+                (dsl.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) != 0;
+            let is_embedded = (dsl.flags
+                & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)
+                != 0;
+            let bindings = dsl
+                .db_bindings
+                .as_ref()
+                .map(|b| b.as_ref().clone())
+                .unwrap_or_default();
+            db_layout.sets[s] = Some(DbSetLayoutDesc {
+                is_push_descriptor: is_push,
+                is_embedded_samplers: is_embedded,
+                bindings,
+            });
+            if !is_push && !is_embedded {
+                imm_samplers[s] = dsl.db_embedded_samplers.clone();
+            }
+        }
+        (db_layout, imm_samplers)
+    }
 }
 
 pub struct DescriptorPoolState {
@@ -2014,6 +2077,9 @@ pub struct PipelineBinaryState {
 
 pub struct PipelineState {
     pub compute: Option<Arc<CompiledComputeShader>>,
+    pub compute_is_descriptor_buffer: bool,
+    pub compute_db_immutable_samplers:
+        [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
     pub graphics: Option<Arc<GraphicsPipelineState>>,
     pub graphics_library: Option<Arc<GraphicsPipelineLibraryPart>>,
     pub captured_binary: Mutex<Option<PipelineBinaryState>>,

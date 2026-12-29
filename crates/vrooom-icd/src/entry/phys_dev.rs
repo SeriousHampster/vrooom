@@ -441,6 +441,17 @@ pub(crate) unsafe fn fill_feature_struct_node(node: *mut sys::VkBaseOutStructure
                 mutableDescriptorType
             )
         }
+        sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT => {
+            let f = zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT>(node);
+            f.descriptorBuffer = sys::VK_TRUE;
+            f.descriptorBufferCaptureReplay = sys::VK_FALSE;
+            f.descriptorBufferImageLayoutIgnored = sys::VK_TRUE;
+            f.descriptorBufferPushDescriptors = sys::VK_TRUE;
+            feat_end!(
+                sys::VkPhysicalDeviceDescriptorBufferFeaturesEXT,
+                descriptorBufferPushDescriptors
+            )
+        }
         sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES => {
             let f = zero_out_struct::<sys::VkPhysicalDeviceImagelessFramebufferFeatures>(node);
             f.imagelessFramebuffer = sys::VK_TRUE;
@@ -2035,6 +2046,38 @@ impl VrooomDriver {
                 di.maxDescriptorSetUpdateAfterBindSampledImages = 500_000;
                 di.maxDescriptorSetUpdateAfterBindStorageImages = 500_000;
                 di.maxDescriptorSetUpdateAfterBindInputAttachments = 8;
+            }
+            sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT => {
+                let db =
+                    zero_out_struct::<sys::VkPhysicalDeviceDescriptorBufferPropertiesEXT>(node);
+                db.combinedImageSamplerDescriptorSingleArray = sys::VK_TRUE;
+                db.bufferlessPushDescriptors = sys::VK_TRUE;
+                db.allowSamplerImageViewPostSubmitCreation = sys::VK_FALSE;
+                db.descriptorBufferOffsetAlignment = vrooom_jit::DB_OFFSET_ALIGNMENT;
+                db.maxDescriptorBufferBindings = 8;
+                db.maxResourceDescriptorBufferBindings = 8;
+                db.maxSamplerDescriptorBufferBindings = 8;
+                db.maxEmbeddedImmutableSamplerBindings = 8;
+                db.maxEmbeddedImmutableSamplers = 4096;
+                db.samplerDescriptorSize = vrooom_jit::DB_DESC_SIZE_SAMPLER as usize;
+                db.combinedImageSamplerDescriptorSize = vrooom_jit::DB_DESC_SIZE_COMBINED as usize;
+                db.sampledImageDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.storageImageDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.uniformTexelBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.robustUniformTexelBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.storageTexelBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.robustStorageTexelBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.uniformBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_BUFFER as usize;
+                db.robustUniformBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_BUFFER as usize;
+                db.storageBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_BUFFER as usize;
+                db.robustStorageBufferDescriptorSize = vrooom_jit::DB_DESC_SIZE_BUFFER as usize;
+                db.inputAttachmentDescriptorSize = vrooom_jit::DB_DESC_SIZE_IMAGE as usize;
+                db.accelerationStructureDescriptorSize = vrooom_jit::DB_DESC_SIZE_AS as usize;
+                db.maxSamplerDescriptorBufferRange = u32::MAX as u64;
+                db.maxResourceDescriptorBufferRange = u32::MAX as u64;
+                db.samplerDescriptorBufferAddressSpaceSize = u32::MAX as u64;
+                db.resourceDescriptorBufferAddressSpaceSize = u32::MAX as u64;
+                db.descriptorBufferAddressSpaceSize = u32::MAX as u64;
             }
             sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES => {
                 let _ = zero_out_struct::<sys::VkPhysicalDeviceSamplerFilterMinmaxProperties>(node);

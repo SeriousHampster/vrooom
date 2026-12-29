@@ -207,6 +207,7 @@ static const char* const kAllowedDeviceExtensions[] = {
     "VK_EXT_shader_viewport_index_layer",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_mutable_descriptor_type",
+    "VK_EXT_descriptor_buffer",
     "VK_KHR_deferred_host_operations",
     "VK_KHR_acceleration_structure",
     "VK_KHR_ray_query",
@@ -451,6 +452,14 @@ static void clamp_features_pnext(void* pNext) {
                 f->multiviewTessellationShader = VK_FALSE;
                 break;
             }
+#ifdef VK_EXT_descriptor_buffer
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT: {
+                VkPhysicalDeviceDescriptorBufferFeaturesEXT* f =
+                    (VkPhysicalDeviceDescriptorBufferFeaturesEXT*)s;
+                f->descriptorBufferCaptureReplay = VK_FALSE;
+                break;
+            }
+#endif
             default:
                 break;
         }
@@ -1158,6 +1167,42 @@ static void clamp_properties_pnext(void* pNext) {
             VkPhysicalDeviceMaintenance10PropertiesKHR* m10 =
                 (VkPhysicalDeviceMaintenance10PropertiesKHR*)s;
             m10->resolveSrgbFormatSupportsTransferFunctionControl = VK_FALSE;
+#endif
+#ifdef VK_EXT_descriptor_buffer
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT) {
+            VkPhysicalDeviceDescriptorBufferPropertiesEXT* db =
+                (VkPhysicalDeviceDescriptorBufferPropertiesEXT*)s;
+            db->allowSamplerImageViewPostSubmitCreation = VK_FALSE;
+            if (db->descriptorBufferOffsetAlignment < 16) {
+                db->descriptorBufferOffsetAlignment = 16;
+            }
+            if (db->maxDescriptorBufferBindings > 8) db->maxDescriptorBufferBindings = 8;
+            if (db->maxResourceDescriptorBufferBindings > 8) {
+                db->maxResourceDescriptorBufferBindings = 8;
+            }
+            if (db->maxSamplerDescriptorBufferBindings > 8) {
+                db->maxSamplerDescriptorBufferBindings = 8;
+            }
+            if (db->maxEmbeddedImmutableSamplerBindings > 8) {
+                db->maxEmbeddedImmutableSamplerBindings = 8;
+            }
+            if (db->maxEmbeddedImmutableSamplers > 4096) db->maxEmbeddedImmutableSamplers = 4096;
+            if (db->maxSamplerDescriptorBufferRange > 0xFFFFFFFFULL) {
+                db->maxSamplerDescriptorBufferRange = 0xFFFFFFFFULL;
+            }
+            if (db->maxResourceDescriptorBufferRange > 0xFFFFFFFFULL) {
+                db->maxResourceDescriptorBufferRange = 0xFFFFFFFFULL;
+            }
+            if (db->samplerDescriptorBufferAddressSpaceSize > 0xFFFFFFFFULL) {
+                db->samplerDescriptorBufferAddressSpaceSize = 0xFFFFFFFFULL;
+            }
+            if (db->resourceDescriptorBufferAddressSpaceSize > 0xFFFFFFFFULL) {
+                db->resourceDescriptorBufferAddressSpaceSize = 0xFFFFFFFFULL;
+            }
+            if (db->descriptorBufferAddressSpaceSize > 0xFFFFFFFFULL) {
+                db->descriptorBufferAddressSpaceSize = 0xFFFFFFFFULL;
+            }
 #endif
 #ifdef VK_KHR_compute_shader_derivatives
         } else if (s->sType ==

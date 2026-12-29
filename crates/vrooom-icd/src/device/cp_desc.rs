@@ -342,6 +342,34 @@ impl CpTokenSink<'_> {
         }
     }
 
+    /// Populate `DescriptorTable::db_sets` and driver-owned `db_embedded_samplers` for a
+    /// `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` draw or compute dispatch (O(1), lock-free).
+    #[inline]
+    pub(super) fn populate_db_descriptor_table(
+        &self,
+        db_sets: &[DescriptorBufferSetBinding; MAX_DESCRIPTOR_SETS],
+        bound_embedded: &[Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+        pipe_immutable: &[Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+        out: &mut DescriptorTable,
+        out_embedded_refs: &mut [Option<Arc<[DescriptorSamplerBinding]>>; MAX_DESCRIPTOR_SETS],
+    ) -> bool {
+        out.db_sets = *db_sets;
+        let mut any_refs = false;
+        for s in 0..MAX_DESCRIPTOR_SETS {
+            if let Some(arc) = bound_embedded[s].as_ref().or(pipe_immutable[s].as_ref()) {
+                out.db_embedded_samplers[s] = arc.as_ptr();
+                out.db_embedded_sampler_lens[s] = arc.len().min(u32::MAX as usize) as u32;
+                out_embedded_refs[s] = Some(Arc::clone(arc));
+                any_refs = true;
+            } else {
+                out.db_embedded_samplers[s] = core::ptr::null();
+                out.db_embedded_sampler_lens[s] = 0;
+                out_embedded_refs[s] = None;
+            }
+        }
+        any_refs
+    }
+
     /// Populate `out` in-place from bound descriptor sets (and/or pushed descriptor sets) + dynamic
     /// buffer offsets (zero stack copies of the ~41 KiB `DescriptorTable`, and skips zeroing sets
     /// that were already empty via `populated_mask`!).
@@ -1506,6 +1534,8 @@ mod dynamic_offsets {
         compiled.entry_fn = capture_dispatch_descriptors;
         let pipeline = PipelineState {
             compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
             graphics: None,
             graphics_library: None,
             captured_binary: Mutex::new(None),
@@ -1751,6 +1781,8 @@ mod dynamic_offsets {
         compiled.entry_fn = capture_dispatch_descriptors;
         let pipeline = PipelineState {
             compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
             graphics: None,
             graphics_library: None,
             captured_binary: Mutex::new(None),
@@ -1886,6 +1918,8 @@ mod dynamic_offsets {
         compiled.entry_fn = capture_dispatch_descriptors;
         let pipeline = PipelineState {
             compute: Some(Arc::new(compiled)),
+            compute_is_descriptor_buffer: false,
+            compute_db_immutable_samplers: core::array::from_fn(|_| None),
             graphics: None,
             graphics_library: None,
             captured_binary: Mutex::new(None),

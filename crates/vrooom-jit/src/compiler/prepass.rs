@@ -351,6 +351,7 @@ pub(super) struct WaveTexSamplePlan {
     pub(super) img_binding: u32,
     pub(super) samp_set: u8,
     pub(super) samp_binding: u32,
+    pub(super) samp_is_combined: bool,
     pub(super) site_desc: SampleSiteDesc,
     pub(super) flags: u32,
     pub(super) uniform_lod_offset: Option<f32>,
@@ -2745,7 +2746,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
         }
     }
 
-    let mut static_res: HashMap<u32, (u8, u32, u8, u32, u32)> = HashMap::new();
+    let mut static_res: HashMap<u32, (u8, u32, u8, u32, u32, bool)> = HashMap::new();
     let mut id_to_inst: HashMap<u32, usize> = HashMap::new();
     let mut pure_level: HashMap<u32, usize> = HashMap::new();
     let mut func_var_val: HashMap<u32, u32> = HashMap::new();
@@ -2870,11 +2871,11 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                     continue;
                 };
                 if let Some(&(s, b, pty)) = uc_var_binding.get(&ptr_id) {
-                    let img_ty = match spv.types.get(&pty) {
-                        Some(SpirvType::SampledImage { image_ty }) => *image_ty,
-                        _ => pty,
+                    let (img_ty, samp_is_combined) = match spv.types.get(&pty) {
+                        Some(SpirvType::SampledImage { image_ty }) => (*image_ty, true),
+                        _ => (pty, false),
                     };
-                    static_res.insert(rid, (s, b, s, b, img_ty));
+                    static_res.insert(rid, (s, b, s, b, img_ty, samp_is_combined));
                     pure_level.insert(rid, 0);
                     dep_ids.insert(idx, vec![]);
                 } else if ro_ptrs.contains(&ptr_id) {
@@ -2897,10 +2898,10 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 else {
                     continue;
                 };
-                if let (Some(&(is, ib, _, _, img_ty)), Some(&(_, _, ss, sb, _))) =
+                if let (Some(&(is, ib, _, _, img_ty, _)), Some(&(_, _, ss, sb, _, samp_is_comb))) =
                     (static_res.get(&img_id), static_res.get(&samp_id))
                 {
-                    static_res.insert(rid, (is, ib, ss, sb, img_ty));
+                    static_res.insert(rid, (is, ib, ss, sb, img_ty, samp_is_comb));
                     pure_level.insert(rid, 0);
                     dep_ids.insert(idx, vec![img_id, samp_id]);
                 }
@@ -2927,7 +2928,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
             let (Some(rid), Some(&si_id)) = (inst.result_id, inst.operands.get(2)) else {
                 continue;
             };
-            let Some(&(img_set, img_binding, samp_set, samp_binding, image_ty)) =
+            let Some(&(img_set, img_binding, samp_set, samp_binding, image_ty, samp_is_combined)) =
                 static_res.get(&si_id)
             else {
                 continue;
@@ -3060,6 +3061,7 @@ pub(super) fn plan_wave_tex_batches(spv: &SpirvModule, func: &SpirvFunction) -> 
                 img_binding,
                 samp_set,
                 samp_binding,
+                samp_is_combined,
                 site_desc,
                 flags,
                 uniform_lod_offset,

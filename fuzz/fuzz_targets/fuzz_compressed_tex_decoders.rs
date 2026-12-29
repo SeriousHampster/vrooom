@@ -150,7 +150,7 @@ fuzz_target!(|input: TexDecodeInput| {
             } else {
                 1
             };
-            img.mip_strides[0] = if planes == 1 || is_p010 { 8 } else { 4 };
+            img.mip0_stride = if planes == 1 || is_p010 { 8 } else { 4 };
             img.layer_stride = if planes == 1 || is_p010 { 32 } else { 16 };
             img.layout_kind = if planes == 1 {
                 vrooom_tex::abi::IMG_LAYOUT_YCBCR_PACKED422
@@ -158,35 +158,36 @@ fuzz_target!(|input: TexDecodeInput| {
                 vrooom_tex::abi::IMG_LAYOUT_YCBCR_MULTIPLANE
             };
             img.chroma_flags = (planes << 2) | u8::from(dx > 1) | (u8::from(dy > 1) << 1);
-            // `plane_pixel_strides` is indexed [Plane 0 (Y), Plane 1 (Cb/UV), Plane 2 (Cr), 0].
-            img.plane_pixel_strides[0] = if planes == 1 {
+            img.plane0_pixel_stride = if planes == 1 {
                 4
             } else if is_p010 {
                 2
             } else {
                 1
             };
-            if planes >= 2 {
-                if is_p010 {
-                    img.plane_ptrs[0] = unsafe { base.add(32) };
-                    img.plane_sizes[0] = 64;
-                    img.plane_strides[0] = 8;
-                    img.plane_pixel_strides[1] = 4;
-                    img.plane_layer_strides[0] = 16;
-                } else {
-                    img.plane_ptrs[0] = unsafe { base.add(16) };
-                    img.plane_sizes[0] = 24;
-                    img.plane_strides[0] = 4;
-                    img.plane_pixel_strides[1] = if planes == 2 { 2 } else { 1 };
-                    img.plane_layer_strides[0] = 16;
+            unsafe {
+                if planes >= 2 {
+                    if is_p010 {
+                        img.aux.ycbcr.plane_ptrs[0] = base.add(32);
+                        img.aux.ycbcr.plane_sizes[0] = 64;
+                        img.aux.ycbcr.plane_strides[0] = 8;
+                        img.aux.ycbcr.plane_pixel_strides[0] = 4;
+                        img.aux.ycbcr.plane_layer_strides[0] = 16;
+                    } else {
+                        img.aux.ycbcr.plane_ptrs[0] = base.add(16);
+                        img.aux.ycbcr.plane_sizes[0] = 24;
+                        img.aux.ycbcr.plane_strides[0] = 4;
+                        img.aux.ycbcr.plane_pixel_strides[0] = if planes == 2 { 2 } else { 1 };
+                        img.aux.ycbcr.plane_layer_strides[0] = 16;
+                    }
                 }
-            }
-            if planes >= 3 {
-                img.plane_ptrs[1] = unsafe { base.add(40) };
-                img.plane_sizes[1] = 24;
-                img.plane_strides[1] = 4;
-                img.plane_pixel_strides[2] = 1;
-                img.plane_layer_strides[1] = 16;
+                if planes >= 3 {
+                    img.aux.ycbcr.plane_ptrs[1] = base.add(40);
+                    img.aux.ycbcr.plane_sizes[1] = 24;
+                    img.aux.ycbcr.plane_strides[1] = 4;
+                    img.aux.ycbcr.plane_pixel_strides[1] = 1;
+                    img.aux.ycbcr.plane_layer_strides[1] = 16;
+                }
             }
 
             let mut samp = DescriptorSamplerBinding::default();

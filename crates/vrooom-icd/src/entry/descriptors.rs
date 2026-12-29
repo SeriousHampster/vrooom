@@ -68,6 +68,56 @@ unsafe fn resolve_binding_kind_mask(
     Some(if mask == 0 { DESC_KIND_ALL } else { mask })
 }
 
+#[inline]
+const fn db_single_descriptor_size(ty: sys::VkDescriptorType) -> u32 {
+    match ty {
+        sys::VK_DESCRIPTOR_TYPE_SAMPLER => vrooom_jit::DB_DESC_SIZE_SAMPLER as u32,
+        sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => vrooom_jit::DB_DESC_SIZE_COMBINED as u32,
+        sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        | sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+        | sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => vrooom_jit::DB_DESC_SIZE_IMAGE as u32,
+        sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        | sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+        | sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC => vrooom_jit::DB_DESC_SIZE_BUFFER as u32,
+        sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => vrooom_jit::DB_DESC_SIZE_AS as u32,
+        sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK => 0,
+        _ => vrooom_jit::DB_DESC_SIZE_IMAGE as u32,
+    }
+}
+
+/// Resolve the per-element byte stride for a `VK_EXT_descriptor_buffer` layout binding.
+unsafe fn resolve_db_binding_stride(
+    ty: sys::VkDescriptorType,
+    binding_idx: usize,
+    mutable_lists: Option<&[sys::VkMutableDescriptorTypeListEXT]>,
+) -> u32 {
+    if ty != sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
+        return db_single_descriptor_size(ty);
+    }
+    let Some(list) = mutable_lists.and_then(|ls| ls.get(binding_idx)) else {
+        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+    };
+    if list.descriptorTypeCount == 0 {
+        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+    }
+    let Some(types) = checked_raw_slice(list.pDescriptorTypes, list.descriptorTypeCount as usize)
+    else {
+        return vrooom_jit::DB_DESC_SIZE_COMBINED as u32;
+    };
+    let mut max_sz = 0u32;
+    for &dt in types {
+        max_sz = max_sz.max(db_single_descriptor_size(dt));
+    }
+    if max_sz == 0 {
+        vrooom_jit::DB_DESC_SIZE_COMBINED as u32
+    } else {
+        max_sz
+    }
+}
+
 impl LayoutDemand {
     fn add(&mut self, ty: sys::VkDescriptorType, count: u32) {
         self.add_with_kind(ty, count, descriptor_type_kind_mask(ty));
@@ -375,9 +425,18 @@ impl VrooomDriver {
         let dsl_id = dev.pools.next_dsl_id.fetch_add(1, Ordering::Relaxed);
         let mut state = DescriptorSetLayoutState {
             id: dsl_id,
+            flags: info.flags,
             binding_count: info.bindingCount,
             ..Default::default()
         };
+        let is_db_layout = (info.flags
+            & (sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT))
+            != 0
+            && (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) == 0;
+        let is_embedded_samplers = (info.flags
+            & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)
+            != 0;
         let mut binding_flags_ptr: *const sys::VkDescriptorBindingFlags = core::ptr::null();
         let mut binding_flags_cnt: usize = 0;
         let mut mutable_lists_ptr: *const sys::VkMutableDescriptorTypeListEXT = core::ptr::null();
@@ -405,7 +464,110 @@ impl VrooomDriver {
         });
 
         let mut dyn_list: Vec<u32> = Vec::new();
-        if !info.pBindings.is_null() && info.bindingCount > 0 {
+        if is_db_layout {
+            let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
+            let mut db_bindings: Vec<vrooom_jit::DbBindingDesc> = Vec::new();
+            let mut db_emb: Vec<DescriptorSamplerBinding> = Vec::new();
+            let mut cur_off = 0u64;
+            if !info.pBindings.is_null() && info.bindingCount > 0 {
+                let Some(bindings_slice) =
+                    checked_raw_slice(info.pBindings, info.bindingCount as usize)
+                else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                let mutable_lists = checked_raw_slice(mutable_lists_ptr, mutable_lists_cnt);
+                let Some(mut sorted_db) = try_vec_with_capacity::<(
+                    sys::VkDescriptorSetLayoutBinding,
+                    u32,
+                )>(bindings_slice.len()) else {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                for (i, &b) in bindings_slice.iter().enumerate() {
+                    if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT {
+                        state.has_mutable_bindings = true;
+                    }
+                    let stride = resolve_db_binding_stride(b.descriptorType, i, mutable_lists);
+                    sorted_db.push((b, stride));
+                }
+                sorted_db.sort_by_key(|(b, _)| b.binding);
+                if db_bindings.try_reserve(sorted_db.len()).is_err() {
+                    return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                let samplers_guard = dev.pools.samplers.lock().unpoisoned();
+                for &(b, stride) in &sorted_db {
+                    let is_inline =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    let is_combined =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    let is_accel =
+                        b.descriptorType == sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+                    let has_imm = !b.pImmutableSamplers.is_null()
+                        && b.descriptorCount > 0
+                        && (b.descriptorType == sys::VK_DESCRIPTOR_TYPE_SAMPLER || is_combined);
+                    let imm_base = if has_imm { db_emb.len() as u32 } else { 0 };
+                    if has_imm {
+                        let cnt = (b.descriptorCount as usize).min(MAX_DESC_SET_SLOTS as usize);
+                        let Some(imm_slice) = checked_raw_slice(b.pImmutableSamplers, cnt) else {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        };
+                        if db_emb.try_reserve(cnt).is_err() {
+                            return sys::VK_ERROR_OUT_OF_HOST_MEMORY;
+                        }
+                        for &raw_s in imm_slice {
+                            let sh = GenHandle::from_raw_handle(raw_s);
+                            let sb = samplers_guard
+                                .get(sh.slot(), sh.generation())
+                                .map(|s| s.0)
+                                .unwrap_or_default();
+                            db_emb.push(sb);
+                        }
+                        state.has_immutable_samplers = true;
+                    }
+                    if is_embedded_samplers {
+                        db_bindings.push(vrooom_jit::DbBindingDesc {
+                            vk_binding: b.binding,
+                            byte_offset: 0,
+                            stride: 0,
+                            count: b.descriptorCount,
+                            is_inline_ubo: false,
+                            is_combined: false,
+                            is_accel_struct: false,
+                            has_imm_samplers: has_imm,
+                            imm_sampler_base: imm_base,
+                        });
+                        continue;
+                    }
+                    cur_off = cur_off.saturating_add(align - 1) & !(align - 1);
+                    db_bindings.push(vrooom_jit::DbBindingDesc {
+                        vk_binding: b.binding,
+                        byte_offset: cur_off,
+                        stride: if is_inline { 0 } else { stride },
+                        count: b.descriptorCount,
+                        is_inline_ubo: is_inline,
+                        is_combined,
+                        is_accel_struct: is_accel,
+                        has_imm_samplers: has_imm,
+                        imm_sampler_base: imm_base,
+                    });
+                    if is_inline {
+                        cur_off = cur_off.saturating_add(b.descriptorCount as u64);
+                    } else {
+                        cur_off = cur_off.saturating_add(
+                            (b.descriptorCount as u64).saturating_mul(stride as u64),
+                        );
+                    }
+                }
+            }
+            state.db_size = if is_embedded_samplers {
+                0
+            } else {
+                cur_off.saturating_add(align - 1) & !(align - 1)
+            };
+            state.db_bindings = Some(Arc::new(db_bindings));
+            if !db_emb.is_empty() {
+                state.db_embedded_samplers = Some(Arc::from(db_emb));
+            }
+        } else if !info.pBindings.is_null() && info.bindingCount > 0 {
             let mutable_lists = checked_raw_slice(mutable_lists_ptr, mutable_lists_cnt);
             let Some(mut sorted_bindings) = try_vec_with_capacity::<(
                 sys::VkDescriptorSetLayoutBinding,
@@ -869,6 +1031,109 @@ impl VrooomDriver {
             };
         }
 
+        let is_db_layout = (info.flags
+            & (sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT))
+            != 0
+            && (info.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT) == 0;
+        let is_embedded_samplers = (info.flags
+            & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)
+            != 0;
+        if is_db_layout {
+            let mut db_supported = valid_arrays;
+            let mut db_max_var = 0u32;
+            if let (Some(bindings), Some(flags), Some(mutable_lists)) =
+                (bindings, flags, mutable_lists)
+            {
+                let align = vrooom_jit::DB_OFFSET_ALIGNMENT;
+                let max_range = u32::MAX as u64;
+                let mut total_bytes = 0u64;
+                let mut var_binding: Option<(sys::VkDescriptorSetLayoutBinding, u32)> = None;
+                for (i, &b) in bindings.iter().enumerate() {
+                    let fl = flags.get(i).copied().unwrap_or(0);
+                    let stride =
+                        resolve_db_binding_stride(b.descriptorType, i, Some(mutable_lists));
+                    let is_var =
+                        (fl & sys::VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+                    if is_var {
+                        if let Some((prev, prev_stride)) = var_binding.replace((b, stride)) {
+                            if !is_embedded_samplers {
+                                total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
+                                let sz = if prev.descriptorType
+                                    == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+                                {
+                                    prev.descriptorCount as u64
+                                } else {
+                                    (prev.descriptorCount as u64).saturating_mul(prev_stride as u64)
+                                };
+                                total_bytes = total_bytes.saturating_add(sz);
+                            }
+                        }
+                    } else if !is_embedded_samplers {
+                        total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
+                        let sz = if b.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+                        {
+                            if b.descriptorCount > MAX_INLINE_UNIFORM_BLOCK_SIZE {
+                                db_supported = false;
+                            }
+                            b.descriptorCount as u64
+                        } else {
+                            (b.descriptorCount as u64).saturating_mul(stride as u64)
+                        };
+                        total_bytes = total_bytes.saturating_add(sz);
+                    }
+                }
+                if let Some((var, var_stride)) = var_binding {
+                    let is_inline =
+                        var.descriptorType == sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+                    let req = match var.descriptorCount {
+                        0 if is_inline => 4,
+                        0 => 1,
+                        n => n,
+                    };
+                    if !is_embedded_samplers {
+                        total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
+                        let rem = max_range.saturating_sub(total_bytes);
+                        if is_inline {
+                            if req > MAX_INLINE_UNIFORM_BLOCK_SIZE || (req as u64) > rem {
+                                db_supported = false;
+                            }
+                            db_max_var =
+                                (rem.min(MAX_INLINE_UNIFORM_BLOCK_SIZE as u64) & !3) as u32;
+                        } else if var_stride > 0 {
+                            let req_bytes = (req as u64).saturating_mul(var_stride as u64);
+                            if req_bytes > rem {
+                                db_supported = false;
+                            }
+                            db_max_var = (rem / var_stride as u64).min(u32::MAX as u64) as u32;
+                        }
+                    } else {
+                        db_max_var = MAX_DESC_SET_SLOTS as u32;
+                    }
+                } else if !is_embedded_samplers {
+                    total_bytes = total_bytes.saturating_add(align - 1) & !(align - 1);
+                    if total_bytes > max_range {
+                        db_supported = false;
+                    }
+                }
+            }
+            (*p_support).supported = if db_supported {
+                sys::VK_TRUE
+            } else {
+                sys::VK_FALSE
+            };
+            walk_pnext_mut((*p_support).pNext, |node| {
+                if (*node).sType
+                    == sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT
+                {
+                    let vs = &mut *(node
+                        as *mut sys::VkDescriptorSetVariableDescriptorCountLayoutSupport);
+                    vs.maxVariableDescriptorCount = db_max_var;
+                }
+            });
+            return;
+        }
+
         (*p_support).supported = if valid_arrays && all.supported() {
             sys::VK_TRUE
         } else {
@@ -927,6 +1192,15 @@ impl VrooomDriver {
                 if let Some(dsl) = dsls.get(lh.slot(), lh.generation()) {
                     if set_idx < MAX_DESCRIPTOR_SETS {
                         set_layouts[set_idx] = Some(Arc::new(dsl.clone()));
+                    }
+                    let is_db_set = (dsl.flags
+                        & (sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                            | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT))
+                        != 0
+                        && (dsl.flags & sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT)
+                            == 0;
+                    if is_db_set {
+                        continue;
                     }
                     if let Some(ref ext_b) = dsl.ext_bindings {
                         for &(vk_b, dense_b, _, _) in ext_b.iter() {
@@ -2671,6 +2945,278 @@ impl VrooomDriver {
         drop(ds);
         ds_slot.bump_version();
     }
+
+    // ------------------------------------------------------------------------
+    // `VK_EXT_descriptor_buffer` Layout Queries & Pure-POD Descriptor Encoding
+    // ------------------------------------------------------------------------
+
+    pub(crate) unsafe fn get_descriptor_set_layout_size_ext(
+        device: sys::VkDevice,
+        layout: sys::VkDescriptorSetLayout,
+        p_layout_size_in_bytes: *mut sys::VkDeviceSize,
+    ) {
+        if device.is_null() || layout.is_null() || p_layout_size_in_bytes.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(layout);
+        let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
+        *p_layout_size_in_bytes = dsls
+            .get(h.slot(), h.generation())
+            .map(|dsl| dsl.db_size)
+            .unwrap_or(0);
+    }
+
+    pub(crate) unsafe fn get_descriptor_set_layout_binding_offset_ext(
+        device: sys::VkDevice,
+        layout: sys::VkDescriptorSetLayout,
+        binding: u32,
+        p_offset: *mut sys::VkDeviceSize,
+    ) {
+        if device.is_null() || layout.is_null() || p_offset.is_null() {
+            return;
+        }
+        let dev = &*(device as *const VrooomDevice);
+        let h = GenHandle::from_raw_handle(layout);
+        let dsls = dev.pools.desc_set_layouts.lock().unpoisoned();
+        *p_offset = dsls
+            .get(h.slot(), h.generation())
+            .and_then(|dsl| dsl.db_bindings.as_ref())
+            .and_then(|bs| {
+                bs.binary_search_by_key(&binding, |b| b.vk_binding)
+                    .ok()
+                    .map(|i| bs[i].byte_offset)
+            })
+            .unwrap_or(0);
+    }
+
+    pub(crate) unsafe fn get_descriptor_ext(
+        device: sys::VkDevice,
+        p_descriptor_info: *const sys::VkDescriptorGetInfoEXT,
+        data_size: usize,
+        p_descriptor: *mut c_void,
+    ) {
+        if device.is_null()
+            || p_descriptor_info.is_null()
+            || p_descriptor.is_null()
+            || data_size == 0
+        {
+            return;
+        }
+        let dst = p_descriptor as *mut u8;
+        core::ptr::write_bytes(dst, 0, data_size);
+        let dev = &*(device as *const VrooomDevice);
+        let info = &*p_descriptor_info;
+
+        let resolve_img = |iv_handle: sys::VkImageView| -> DescriptorImageBinding {
+            if iv_handle.is_null() {
+                return DescriptorImageBinding::default();
+            }
+            #[cfg(feature = "hardened")]
+            let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
+            let vh = GenHandle::from_raw_handle(iv_handle);
+            let Some(view) = dev
+                .pools
+                .image_views
+                .get_ref_lockfree(vh.slot(), vh.generation())
+            else {
+                return DescriptorImageBinding::default();
+            };
+            if let Some(binding) = view.cached_desc_binding {
+                binding
+            } else {
+                let imgs = dev.pools.images.lock().unpoisoned();
+                imgs.get(view.image.slot(), view.image.generation())
+                    .map(|img| img.to_descriptor_binding(view))
+                    .unwrap_or_default()
+            }
+        };
+
+        let resolve_samp = |s_handle: sys::VkSampler| -> DescriptorSamplerBinding {
+            if s_handle.is_null() {
+                return DescriptorSamplerBinding::default();
+            }
+            #[cfg(feature = "hardened")]
+            let _host_r = dev.pools.hardened_host_read_lock.read().unpoisoned();
+            let sh = GenHandle::from_raw_handle(s_handle);
+            dev.pools
+                .samplers
+                .get_ref_lockfree(sh.slot(), sh.generation())
+                .map(|s| s.0)
+                .unwrap_or_default()
+        };
+
+        let write_pod = |off: usize, bytes: &[u8]| {
+            if off < data_size {
+                let n = bytes.len().min(data_size - off);
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(off), n);
+            }
+        };
+
+        match info.type_ {
+            sys::VK_DESCRIPTOR_TYPE_SAMPLER => {
+                if !info.data.pSampler.is_null() {
+                    let sb = resolve_samp(*info.data.pSampler);
+                    let src = core::slice::from_raw_parts(
+                        (&sb as *const DescriptorSamplerBinding) as *const u8,
+                        core::mem::size_of::<DescriptorSamplerBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER => {
+                if !info.data.pCombinedImageSampler.is_null() {
+                    let ii = &*info.data.pCombinedImageSampler;
+                    let ib = resolve_img(ii.imageView);
+                    let img_src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, img_src);
+                    let sb = resolve_samp(ii.sampler);
+                    let samp_src = core::slice::from_raw_parts(
+                        (&sb as *const DescriptorSamplerBinding) as *const u8,
+                        core::mem::size_of::<DescriptorSamplerBinding>(),
+                    );
+                    write_pod(vrooom_jit::DB_DESC_SIZE_IMAGE as usize, samp_src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE => {
+                if !info.data.pSampledImage.is_null() {
+                    let ii = &*info.data.pSampledImage;
+                    let ib = resolve_img(ii.imageView);
+                    let src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_IMAGE => {
+                if !info.data.pStorageImage.is_null() {
+                    let ii = &*info.data.pStorageImage;
+                    let ib = resolve_img(ii.imageView);
+                    let src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT => {
+                if !info.data.pInputAttachmentImage.is_null() {
+                    let ii = &*info.data.pInputAttachmentImage;
+                    let ib = resolve_img(ii.imageView);
+                    let src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER => {
+                if !info.data.pUniformTexelBuffer.is_null() {
+                    let ai = &*info.data.pUniformTexelBuffer;
+                    let ib =
+                        BufferViewState::descriptor_from_address(ai.address, ai.range, ai.format);
+                    let src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER => {
+                if !info.data.pStorageTexelBuffer.is_null() {
+                    let ai = &*info.data.pStorageTexelBuffer;
+                    let ib =
+                        BufferViewState::descriptor_from_address(ai.address, ai.range, ai.format);
+                    let src = core::slice::from_raw_parts(
+                        (&ib as *const DescriptorImageBinding) as *const u8,
+                        core::mem::size_of::<DescriptorImageBinding>(),
+                    );
+                    write_pod(0, src);
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER => {
+                if !info.data.pUniformBuffer.is_null() {
+                    let ai = &*info.data.pUniformBuffer;
+                    if ai.address != 0 && ai.range != 0 && ai.range != u64::MAX {
+                        let bb = DescriptorBufferBinding {
+                            ptr: ai.address as *mut u8,
+                            size: ai.range,
+                        };
+                        let src = core::slice::from_raw_parts(
+                            (&bb as *const DescriptorBufferBinding) as *const u8,
+                            core::mem::size_of::<DescriptorBufferBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER => {
+                if !info.data.pStorageBuffer.is_null() {
+                    let ai = &*info.data.pStorageBuffer;
+                    if ai.address != 0 && ai.range != 0 && ai.range != u64::MAX {
+                        let bb = DescriptorBufferBinding {
+                            ptr: ai.address as *mut u8,
+                            size: ai.range,
+                        };
+                        let src = core::slice::from_raw_parts(
+                            (&bb as *const DescriptorBufferBinding) as *const u8,
+                            core::mem::size_of::<DescriptorBufferBinding>(),
+                        );
+                        write_pod(0, src);
+                    }
+                }
+            }
+            sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR => {
+                let addr = info.data.accelerationStructure;
+                write_pod(0, &addr.to_ne_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) unsafe fn get_buffer_opaque_capture_descriptor_data_ext(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkBufferCaptureDescriptorDataInfoEXT,
+        _p_data: *mut c_void,
+    ) -> sys::VkResult {
+        sys::VK_ERROR_FEATURE_NOT_PRESENT
+    }
+
+    pub(crate) unsafe fn get_image_opaque_capture_descriptor_data_ext(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkImageCaptureDescriptorDataInfoEXT,
+        _p_data: *mut c_void,
+    ) -> sys::VkResult {
+        sys::VK_ERROR_FEATURE_NOT_PRESENT
+    }
+
+    pub(crate) unsafe fn get_image_view_opaque_capture_descriptor_data_ext(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkImageViewCaptureDescriptorDataInfoEXT,
+        _p_data: *mut c_void,
+    ) -> sys::VkResult {
+        sys::VK_ERROR_FEATURE_NOT_PRESENT
+    }
+
+    pub(crate) unsafe fn get_sampler_opaque_capture_descriptor_data_ext(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkSamplerCaptureDescriptorDataInfoEXT,
+        _p_data: *mut c_void,
+    ) -> sys::VkResult {
+        sys::VK_ERROR_FEATURE_NOT_PRESENT
+    }
+
+    pub(crate) unsafe fn get_acceleration_structure_opaque_capture_descriptor_data_ext(
+        _device: sys::VkDevice,
+        _p_info: *const sys::VkAccelerationStructureCaptureDescriptorDataInfoEXT,
+        _p_data: *mut c_void,
+    ) -> sys::VkResult {
+        sys::VK_ERROR_FEATURE_NOT_PRESENT
+    }
 }
 
 #[cfg(test)]
@@ -4267,6 +4813,788 @@ mod descriptor_layout_support_tests {
             VrooomDriver::free_memory(dev.device, mem, null());
             VrooomDriver::destroy_descriptor_pool(dev.device, pool, null());
             VrooomDriver::destroy_descriptor_set_layout(dev.device, dsl, null());
+        }
+    }
+
+    #[test]
+    fn descriptor_buffer_layout_sizes_offsets_support_and_get_descriptor() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+
+        // 1. Layout size, binding offsets (sorted + 16 B aligned), mutable max-stride,
+        //    embedded immutable samplers (0 B), and support query.
+        let mut_types = [
+            sys::VK_DESCRIPTOR_TYPE_SAMPLER,
+            sys::VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        ];
+        let mut_lists = [
+            sys::VkMutableDescriptorTypeListEXT {
+                descriptorTypeCount: 0,
+                pDescriptorTypes: null(),
+            },
+            sys::VkMutableDescriptorTypeListEXT {
+                descriptorTypeCount: mut_types.len() as u32,
+                pDescriptorTypes: mut_types.as_ptr(),
+            },
+        ];
+        let mut_ci = sys::VkMutableDescriptorTypeCreateInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+            pNext: null(),
+            mutableDescriptorTypeListCount: mut_lists.len() as u32,
+            pMutableDescriptorTypeLists: mut_lists.as_ptr(),
+        };
+        let bindings = [
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 5,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+                descriptorCount: 20, // not 16-aligned; next binding aligns to 16
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: null(),
+            },
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+                descriptorCount: 2, // 2 * 192 = 384 B
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: null(),
+            },
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 7,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                descriptorCount: 1, // 8 B
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: null(),
+            },
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                descriptorCount: 1, // 16 B
+                stageFlags: sys::VK_SHADER_STAGE_ALL,
+                pImmutableSamplers: null(),
+            },
+        ];
+        let dsl_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: (&mut_ci as *const sys::VkMutableDescriptorTypeCreateInfoEXT).cast(),
+            flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+            bindingCount: bindings.len() as u32,
+            pBindings: bindings.as_ptr(),
+        };
+
+        let mut sup = sys::VkDescriptorSetLayoutSupport {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT,
+            pNext: null_mut(),
+            supported: 0,
+        };
+        unsafe { VrooomDriver::get_descriptor_set_layout_support(dev.device, &dsl_ci, &mut sup) };
+        assert_eq!(sup.supported, sys::VK_TRUE);
+
+        let mut dsl: sys::VkDescriptorSetLayout = null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_set_layout(dev.device, &dsl_ci, null(), &mut dsl)
+            },
+            sys::VK_SUCCESS
+        );
+
+        let mut sz = 0u64;
+        let (mut off0, mut off1, mut off5, mut off7) = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        unsafe {
+            VrooomDriver::get_descriptor_set_layout_size_ext(dev.device, dsl, &mut sz);
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device, dsl, 0, &mut off0,
+            );
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device, dsl, 1, &mut off1,
+            );
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device, dsl, 5, &mut off5,
+            );
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device, dsl, 7, &mut off7,
+            );
+        }
+        assert_eq!(off0, 0);
+        assert_eq!(off1, 16);
+        assert_eq!(off5, 16 + 2 * 192);
+        assert_eq!(off7, ((off5 + 20) + 15) & !15);
+        assert_eq!(sz, ((off7 + 8) + 15) & !15);
+
+        // Embedded immutable sampler layout must report size 0 and binding offset 0.
+        let mut samp: sys::VkSampler = null_mut();
+        let sci = sys::VkSamplerCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            magFilter: sys::VK_FILTER_LINEAR,
+            minFilter: sys::VK_FILTER_LINEAR,
+            addressModeU: sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            addressModeV: sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_sampler(dev.device, &sci, null(), &mut samp) },
+            sys::VK_SUCCESS
+        );
+        let emb_b = sys::VkDescriptorSetLayoutBinding {
+            binding: 3,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_SAMPLER,
+            descriptorCount: 1,
+            stageFlags: sys::VK_SHADER_STAGE_ALL,
+            pImmutableSamplers: &samp,
+        };
+        let emb_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: null(),
+            flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT,
+            bindingCount: 1,
+            pBindings: &emb_b,
+        };
+        let mut emb_dsl: sys::VkDescriptorSetLayout = null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_set_layout(
+                    dev.device,
+                    &emb_ci,
+                    null(),
+                    &mut emb_dsl,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        let (mut emb_sz, mut emb_off) = (u64::MAX, u64::MAX);
+        unsafe {
+            VrooomDriver::get_descriptor_set_layout_size_ext(dev.device, emb_dsl, &mut emb_sz);
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device,
+                emb_dsl,
+                3,
+                &mut emb_off,
+            );
+        }
+        assert_eq!(emb_sz, 0);
+        assert_eq!(emb_off, 0);
+
+        // 2. vkGetDescriptorEXT round-trips (unaligned dst, null descriptors, texel buffer BDA).
+        let mut unaligned = [0xAAu8; 257];
+        let dst_ptr = unsafe { unaligned.as_mut_ptr().add(1).cast::<core::ffi::c_void>() };
+        let gdi_samp = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_SAMPLER,
+            data: sys::VkDescriptorDataEXT { pSampler: &samp },
+        };
+        unsafe {
+            VrooomDriver::get_descriptor_ext(
+                dev.device,
+                &gdi_samp,
+                vrooom_jit::DB_DESC_SIZE_SAMPLER,
+                dst_ptr,
+            );
+        }
+        let s_out: DescriptorSamplerBinding = unsafe { core::ptr::read_unaligned(dst_ptr.cast()) };
+        assert_eq!(s_out.mag_filter, sys::VK_FILTER_LINEAR as u8);
+        assert_eq!(
+            s_out.address_u,
+            sys::VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE as u8
+        );
+
+        // NULL uniform buffer -> zero-filled 16 B.
+        let gdi_null_ubo = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            data: sys::VkDescriptorDataEXT {
+                pUniformBuffer: null(),
+            },
+        };
+        unsafe {
+            VrooomDriver::get_descriptor_ext(
+                dev.device,
+                &gdi_null_ubo,
+                vrooom_jit::DB_DESC_SIZE_BUFFER,
+                dst_ptr,
+            );
+        }
+        assert_eq!(&unaligned[1..17], &[0u8; 16]);
+
+        // Uniform texel buffer directly from BDA (zero heap allocation).
+        let mut raw_texels = [0x1122_3344u32; 8];
+        let addr_info = sys::VkDescriptorAddressInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            pNext: null_mut(),
+            address: raw_texels.as_mut_ptr() as u64,
+            range: 32,
+            format: sys::VK_FORMAT_R8G8B8A8_UNORM,
+        };
+        let gdi_utb = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+            data: sys::VkDescriptorDataEXT {
+                pUniformTexelBuffer: &addr_info,
+            },
+        };
+        unsafe {
+            VrooomDriver::get_descriptor_ext(
+                dev.device,
+                &gdi_utb,
+                vrooom_jit::DB_DESC_SIZE_IMAGE,
+                dst_ptr,
+            );
+        }
+        let tb_out: DescriptorImageBinding = unsafe { core::ptr::read_unaligned(dst_ptr.cast()) };
+        assert_eq!(tb_out.ptr as u64, raw_texels.as_ptr() as u64);
+        assert_eq!(tb_out.size, 32);
+        assert_eq!(tb_out.width, 8);
+        assert_eq!(tb_out.format, sys::VK_FORMAT_R8G8B8A8_UNORM as u32);
+
+        // 3. Opaque capture descriptor data queries return VK_ERROR_FEATURE_NOT_PRESENT.
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_buffer_opaque_capture_descriptor_data_ext(
+                    dev.device,
+                    null(),
+                    null_mut(),
+                )
+            },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_image_opaque_capture_descriptor_data_ext(
+                    dev.device,
+                    null(),
+                    null_mut(),
+                )
+            },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_image_view_opaque_capture_descriptor_data_ext(
+                    dev.device,
+                    null(),
+                    null_mut(),
+                )
+            },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_sampler_opaque_capture_descriptor_data_ext(
+                    dev.device,
+                    null(),
+                    null_mut(),
+                )
+            },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::get_acceleration_structure_opaque_capture_descriptor_data_ext(
+                    dev.device,
+                    null(),
+                    null_mut(),
+                )
+            },
+            sys::VK_ERROR_FEATURE_NOT_PRESENT
+        );
+
+        unsafe {
+            VrooomDriver::destroy_descriptor_set_layout(dev.device, emb_dsl, null());
+            VrooomDriver::destroy_descriptor_set_layout(dev.device, dsl, null());
+            VrooomDriver::destroy_sampler(dev.device, samp, null());
+        }
+    }
+
+    #[test]
+    fn descriptor_buffer_e2e_compute_embedded_push_and_pipeline_binary() {
+        use core::ptr::{null, null_mut};
+        let dev = Device::new();
+
+        // Build SPIR-V compute shader:
+        //   set 0, binding 0: SSBO out[] (descriptor buffer)
+        //   set 0, binding 1: inline UBO { u32 k; } (descriptor buffer)
+        //   set 1, binding 0: bufferless push descriptor SSBO in[]
+        //   out[lane] = in[lane] + k
+        let enc = |op: u16, ops: &[u32]| -> Vec<u32> {
+            let mut v = Vec::with_capacity(1 + ops.len());
+            v.push((((1 + ops.len()) as u32) << 16) | (op as u32));
+            v.extend_from_slice(ops);
+            v
+        };
+        let mut spv = vec![0x0723_0203u32, 0x0001_0500, 0, 64, 0];
+        spv.extend(enc(17, &[1])); // OpCapability Shader
+        spv.extend(enc(14, &[0, 1])); // OpMemoryModel Logical GLSL450
+        spv.extend(enc(15, &[5, 40, 0x6E69_616D, 0, 23])); // OpEntryPoint GLCompute %40 "main" %23
+        spv.extend(enc(16, &[40, 17, 4, 1, 1])); // OpExecutionMode LocalSize 4 1 1
+        spv.extend(enc(71, &[10, 6, 4])); // ArrayStride 4
+        spv.extend(enc(71, &[11, 2])); // Block
+        spv.extend(enc(72, &[11, 0, 35, 0])); // Offset 0
+        spv.extend(enc(71, &[12, 2])); // Block
+        spv.extend(enc(72, &[12, 0, 35, 0])); // Offset 0
+        spv.extend(enc(71, &[20, 34, 0])); // set 0
+        spv.extend(enc(71, &[20, 33, 0])); // binding 0
+        spv.extend(enc(71, &[21, 34, 0])); // set 0
+        spv.extend(enc(71, &[21, 33, 1])); // binding 1
+        spv.extend(enc(71, &[22, 34, 1])); // set 1 (push descriptor!)
+        spv.extend(enc(71, &[22, 33, 0])); // binding 0
+        spv.extend(enc(71, &[23, 11, 29])); // BuiltIn LocalInvocationIndex
+
+        spv.extend(enc(19, &[1])); // TypeVoid
+        spv.extend(enc(33, &[2, 1])); // TypeFunction
+        spv.extend(enc(21, &[3, 32, 0])); // TypeInt 32 0
+        spv.extend(enc(43, &[3, 4, 0])); // Constant 0u
+        spv.extend(enc(29, &[10, 3])); // TypeRuntimeArray u32
+        spv.extend(enc(30, &[11, 10])); // TypeStruct { u32[] }
+        spv.extend(enc(30, &[12, 3])); // TypeStruct { u32 }
+        spv.extend(enc(32, &[13, 12, 11])); // ptr StorageBuffer SSBO
+        spv.extend(enc(32, &[14, 12, 3])); // ptr StorageBuffer u32
+        spv.extend(enc(32, &[15, 2, 12])); // ptr Uniform InlineUbo
+        spv.extend(enc(32, &[16, 2, 3])); // ptr Uniform u32
+        spv.extend(enc(32, &[17, 1, 3])); // ptr Input u32
+
+        spv.extend(enc(59, &[13, 20, 12])); // out SSBO
+        spv.extend(enc(59, &[15, 21, 2])); // inline UBO
+        spv.extend(enc(59, &[13, 22, 12])); // push SSBO
+        spv.extend(enc(59, &[17, 23, 1])); // lane
+
+        spv.extend(enc(54, &[1, 40, 0, 2])); // Function
+        spv.extend(enc(248, &[41])); // Label
+        spv.extend(enc(61, &[3, 42, 23])); // lane
+        spv.extend(enc(65, &[14, 43, 22, 4, 42])); // &in[lane]
+        spv.extend(enc(61, &[3, 44, 43])); // in[lane]
+        spv.extend(enc(65, &[16, 45, 21, 4])); // &inline.k
+        spv.extend(enc(61, &[3, 46, 45])); // k
+        spv.extend(enc(128, &[3, 47, 44, 46])); // in[lane] + k
+        spv.extend(enc(65, &[14, 48, 20, 4, 42])); // &out[lane]
+        spv.extend(enc(62, &[48, 47])); // out[lane] = in[lane] + k
+        spv.extend(enc(253, &[])); // Return
+        spv.extend(enc(56, &[])); // FunctionEnd
+
+        let mut sm: sys::VkShaderModule = null_mut();
+        let sm_ci = sys::VkShaderModuleCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            pNext: null(),
+            flags: 0,
+            codeSize: spv.len() * 4,
+            pCode: spv.as_ptr(),
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_shader_module(dev.device, &sm_ci, null(), &mut sm) },
+            sys::VK_SUCCESS
+        );
+
+        let b_set0 = [
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 0,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptorCount: 1,
+                stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+                pImmutableSamplers: null(),
+            },
+            sys::VkDescriptorSetLayoutBinding {
+                binding: 1,
+                descriptorType: sys::VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK,
+                descriptorCount: 16,
+                stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+                pImmutableSamplers: null(),
+            },
+        ];
+        let dsl0_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: null(),
+            flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+            bindingCount: b_set0.len() as u32,
+            pBindings: b_set0.as_ptr(),
+        };
+        let b_set1 = [sys::VkDescriptorSetLayoutBinding {
+            binding: 0,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptorCount: 1,
+            stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+            pImmutableSamplers: null(),
+        }];
+        let dsl1_ci = sys::VkDescriptorSetLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            pNext: null(),
+            flags: sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT
+                | sys::VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+            bindingCount: 1,
+            pBindings: b_set1.as_ptr(),
+        };
+        let (mut dsl0, mut dsl1) = (null_mut(), null_mut());
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_set_layout(dev.device, &dsl0_ci, null(), &mut dsl0)
+            },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_descriptor_set_layout(dev.device, &dsl1_ci, null(), &mut dsl1)
+            },
+            sys::VK_SUCCESS
+        );
+        let dsls = [dsl0, dsl1];
+        let pl_ci = sys::VkPipelineLayoutCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: null(),
+            flags: 0,
+            setLayoutCount: dsls.len() as u32,
+            pSetLayouts: dsls.as_ptr(),
+            pushConstantRangeCount: 0,
+            pPushConstantRanges: null(),
+        };
+        let mut pl: sys::VkPipelineLayout = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::create_pipeline_layout(dev.device, &pl_ci, null(), &mut pl) },
+            sys::VK_SUCCESS
+        );
+
+        let entry_name = b"main\0";
+        let flags2 = sys::VkPipelineCreateFlags2CreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+            pNext: null(),
+            flags: sys::VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR,
+        };
+        let cp_ci = sys::VkComputePipelineCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            pNext: (&flags2 as *const sys::VkPipelineCreateFlags2CreateInfo).cast(),
+            flags: 0,
+            stage: sys::VkPipelineShaderStageCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                pNext: null(),
+                flags: 0,
+                stage: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+                module: sm,
+                pName: entry_name.as_ptr().cast(),
+                pSpecializationInfo: null(),
+            },
+            layout: pl,
+            basePipelineHandle: null_mut(),
+            basePipelineIndex: -1,
+        };
+        let mut pipe: sys::VkPipeline = null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_compute_pipelines(
+                    dev.device,
+                    null_mut(),
+                    1,
+                    &cp_ci,
+                    null(),
+                    &mut pipe,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+
+        // Round-trip via VK_KHR_pipeline_binary and run the restored binary pipeline!
+        let bin_ci = sys::VkPipelineBinaryCreateInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR,
+            pNext: null(),
+            pKeysAndDataInfo: null(),
+            pipeline: pipe,
+            pPipelineCreateInfo: null(),
+        };
+        let mut bin_handles = sys::VkPipelineBinaryHandlesInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR,
+            pNext: null(),
+            pipelineBinaryCount: 0,
+            pPipelineBinaries: null_mut(),
+        };
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_pipeline_binaries_khr(
+                    dev.device,
+                    &bin_ci,
+                    null(),
+                    &mut bin_handles,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(bin_handles.pipelineBinaryCount, 1);
+        let mut pbin: sys::VkPipelineBinaryKHR = null_mut();
+        bin_handles.pPipelineBinaries = &mut pbin;
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_pipeline_binaries_khr(
+                    dev.device,
+                    &bin_ci,
+                    null(),
+                    &mut bin_handles,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+        let bin_info = sys::VkPipelineBinaryInfoKHR {
+            sType: sys::VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+            pNext: null(),
+            binaryCount: 1,
+            pPipelineBinaries: &pbin,
+        };
+        let cp_bin_ci = sys::VkComputePipelineCreateInfo {
+            pNext: (&bin_info as *const sys::VkPipelineBinaryInfoKHR).cast(),
+            flags: sys::VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+            ..cp_ci
+        };
+        let mut pipe_from_bin: sys::VkPipeline = null_mut();
+        assert_eq!(
+            unsafe {
+                VrooomDriver::create_compute_pipelines(
+                    dev.device,
+                    null_mut(),
+                    1,
+                    &cp_bin_ci,
+                    null(),
+                    &mut pipe_from_bin,
+                )
+            },
+            sys::VK_SUCCESS
+        );
+
+        // Allocate descriptor buffer + input/output buffers backed by one VkDeviceMemory.
+        let mut mem: sys::VkDeviceMemory = null_mut();
+        let mai = sys::VkMemoryAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            allocationSize: 4096,
+            memoryTypeIndex: 0,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_memory(dev.device, &mai, null(), &mut mem) },
+            sys::VK_SUCCESS
+        );
+        let mut mapped: *mut core::ffi::c_void = null_mut();
+        assert_eq!(
+            unsafe { VrooomDriver::map_memory(dev.device, mem, 0, 4096, 0, &mut mapped) },
+            sys::VK_SUCCESS
+        );
+
+        let mk_buf = |size: u64, usage: u32, off: u64| -> sys::VkBuffer {
+            let bci = sys::VkBufferCreateInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                size,
+                usage,
+                ..unsafe { core::mem::zeroed() }
+            };
+            let mut b = null_mut();
+            assert_eq!(
+                unsafe { VrooomDriver::create_buffer(dev.device, &bci, null(), &mut b) },
+                sys::VK_SUCCESS
+            );
+            assert_eq!(
+                unsafe { VrooomDriver::bind_buffer_memory(dev.device, b, mem, off) },
+                sys::VK_SUCCESS
+            );
+            b
+        };
+        let db_buf = mk_buf(
+            512,
+            sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                | sys::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            0,
+        );
+        let in_buf = mk_buf(
+            256,
+            sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | sys::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            512,
+        );
+        let out_buf = mk_buf(
+            256,
+            sys::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | sys::VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            1024,
+        );
+
+        let get_bda = |b: sys::VkBuffer| -> u64 {
+            let ai = sys::VkBufferDeviceAddressInfo {
+                sType: sys::VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+                pNext: null(),
+                buffer: b,
+            };
+            unsafe { VrooomDriver::get_buffer_device_address(dev.device, &ai) }
+        };
+        let db_bda = get_bda(db_buf);
+        let out_bda = get_bda(out_buf);
+        let (mut off_out, mut off_inline) = (0u64, 0u64);
+        unsafe {
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device,
+                dsl0,
+                0,
+                &mut off_out,
+            );
+            VrooomDriver::get_descriptor_set_layout_binding_offset_ext(
+                dev.device,
+                dsl0,
+                1,
+                &mut off_inline,
+            );
+        }
+
+        // Write SSBO descriptor into descriptor buffer at offset +64 (tests non-zero set offset!).
+        let set_offset = 64u64;
+        let out_addr_info = sys::VkDescriptorAddressInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            pNext: null_mut(),
+            address: out_bda,
+            range: 16,
+            format: sys::VK_FORMAT_UNDEFINED,
+        };
+        let gdi_ssbo = sys::VkDescriptorGetInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+            pNext: null(),
+            type_: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            data: sys::VkDescriptorDataEXT {
+                pStorageBuffer: &out_addr_info,
+            },
+        };
+        unsafe {
+            let base = mapped as *mut u8;
+            VrooomDriver::get_descriptor_ext(
+                dev.device,
+                &gdi_ssbo,
+                vrooom_jit::DB_DESC_SIZE_BUFFER,
+                base.add((set_offset + off_out) as usize).cast(),
+            );
+            // Inline UBO k = 500
+            core::ptr::copy_nonoverlapping(
+                500u32.to_le_bytes().as_ptr(),
+                base.add((set_offset + off_inline) as usize),
+                4,
+            );
+            // Input buffer = [1, 2, 3, 4], output buffer = [0; 4]
+            let in_slice = core::slice::from_raw_parts_mut(base.add(512).cast::<u32>(), 4);
+            in_slice.copy_from_slice(&[1, 2, 3, 4]);
+            let out_slice = core::slice::from_raw_parts_mut(base.add(1024).cast::<u32>(), 4);
+            out_slice.copy_from_slice(&[0, 0, 0, 0]);
+        }
+
+        // Record & execute using *2EXT maintenance6 commands + bufferless push descriptor!
+        let mut queue: sys::VkQueue = null_mut();
+        unsafe { VrooomDriver::get_device_queue(dev.device, 0, 0, &mut queue) };
+        let mut cp: sys::VkCommandPool = null_mut();
+        let cp_pool_ci = sys::VkCommandPoolCreateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::create_command_pool(dev.device, &cp_pool_ci, null(), &mut cp) },
+            sys::VK_SUCCESS
+        );
+        let mut cb: sys::VkCommandBuffer = null_mut();
+        let cb_ai = sys::VkCommandBufferAllocateInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            commandPool: cp,
+            level: sys::VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            commandBufferCount: 1,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::allocate_command_buffers(dev.device, &cb_ai, &mut cb) },
+            sys::VK_SUCCESS
+        );
+        let cbbi = sys::VkCommandBufferBeginInfo {
+            sType: sys::VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::begin_command_buffer(cb, &cbbi) },
+            sys::VK_SUCCESS
+        );
+
+        let db_bind = sys::VkDescriptorBufferBindingInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+            pNext: null_mut(),
+            address: db_bda,
+            usage: sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT,
+        };
+        let buf_idx = 0u32;
+        let off_info = sys::VkSetDescriptorBufferOffsetsInfoEXT {
+            sType: sys::VK_STRUCTURE_TYPE_SET_DESCRIPTOR_BUFFER_OFFSETS_INFO_EXT,
+            pNext: null(),
+            stageFlags: sys::VK_SHADER_STAGE_COMPUTE_BIT,
+            layout: pl,
+            firstSet: 0,
+            setCount: 1,
+            pBufferIndices: &buf_idx,
+            pOffsets: &set_offset,
+        };
+        let push_bi = sys::VkDescriptorBufferInfo {
+            buffer: in_buf,
+            offset: 0,
+            range: 16,
+        };
+        let push_w = sys::VkWriteDescriptorSet {
+            sType: sys::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            dstBinding: 0,
+            dstArrayElement: 0,
+            descriptorCount: 1,
+            descriptorType: sys::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            pBufferInfo: &push_bi,
+            ..unsafe { core::mem::zeroed() }
+        };
+
+        unsafe {
+            VrooomDriver::cmd_bind_pipeline(cb, sys::VK_PIPELINE_BIND_POINT_COMPUTE, pipe_from_bin);
+            VrooomDriver::cmd_bind_descriptor_buffers_ext(cb, 1, &db_bind);
+            VrooomDriver::cmd_set_descriptor_buffer_offsets2_ext(cb, &off_info);
+            VrooomDriver::cmd_push_descriptor_set(
+                cb,
+                sys::VK_PIPELINE_BIND_POINT_COMPUTE,
+                pl,
+                1,
+                1,
+                &push_w,
+            );
+            VrooomDriver::cmd_dispatch(cb, 1, 1, 1);
+            assert_eq!(VrooomDriver::end_command_buffer(cb), sys::VK_SUCCESS);
+        }
+
+        let si = sys::VkSubmitInfo {
+            sType: sys::VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            commandBufferCount: 1,
+            pCommandBuffers: &cb,
+            ..unsafe { core::mem::zeroed() }
+        };
+        assert_eq!(
+            unsafe { VrooomDriver::queue_submit(queue, 1, &si, null_mut()) },
+            sys::VK_SUCCESS
+        );
+        assert_eq!(
+            unsafe { VrooomDriver::device_wait_idle(dev.device) },
+            sys::VK_SUCCESS
+        );
+
+        let got = unsafe {
+            core::slice::from_raw_parts((mapped as *const u8).add(1024).cast::<u32>(), 4)
+        };
+        assert_eq!(
+            got,
+            &[501, 502, 503, 504],
+            "pipeline-binary restored DB compute pipeline with *2EXT + inline UBO + bufferless push descriptor"
+        );
+
+        unsafe {
+            VrooomDriver::destroy_command_pool(dev.device, cp, null());
+            VrooomDriver::destroy_pipeline(dev.device, pipe_from_bin, null());
+            VrooomDriver::destroy_pipeline(dev.device, pipe, null());
+            VrooomDriver::destroy_pipeline_binary_khr(dev.device, pbin, null());
+            VrooomDriver::destroy_pipeline_layout(dev.device, pl, null());
+            VrooomDriver::destroy_descriptor_set_layout(dev.device, dsl1, null());
+            VrooomDriver::destroy_descriptor_set_layout(dev.device, dsl0, null());
+            VrooomDriver::destroy_shader_module(dev.device, sm, null());
+            VrooomDriver::destroy_buffer(dev.device, out_buf, null());
+            VrooomDriver::destroy_buffer(dev.device, in_buf, null());
+            VrooomDriver::destroy_buffer(dev.device, db_buf, null());
+            VrooomDriver::unmap_memory(dev.device, mem);
+            VrooomDriver::free_memory(dev.device, mem, null());
         }
     }
 }

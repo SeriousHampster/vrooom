@@ -137,6 +137,7 @@ impl<'a> WaveLowerer<'a> {
         if let PtrVal::UniformConstant {
             set,
             binding,
+            arr_elem,
             dyn_binding,
             pointee_ty,
         } = ptr
@@ -150,13 +151,14 @@ impl<'a> WaveLowerer<'a> {
                     let mut out = Vec::with_capacity(4);
                     for lane in 0..4u8 {
                         let b_lane = self.fb.ins().extractlane(dyn_v, lane);
-                        let (base_ptr, _) = self.load_buffer_base_and_size_for_idx(set, b_lane);
+                        let (base_ptr, _) =
+                            self.load_buffer_base_and_size_for_binding_idx(set, binding, b_lane);
                         out.push(base_ptr);
                     }
                     out
                 } else {
-                    let b_c = self.fb.ins().iconst(types::I32, binding as i64);
-                    let (base_ptr, _) = self.load_buffer_base_and_size_for_idx(set, b_c);
+                    let (base_ptr, _) =
+                        self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
                     vec![base_ptr; 4]
                 };
                 self.define_ssa(res_id, res_ty, SimdVal::Vector(ptrs));
@@ -166,20 +168,25 @@ impl<'a> WaveLowerer<'a> {
                 Some(SpirvType::SampledImage { image_ty }) => ResourceVal::SampledImage {
                     img_set: set,
                     img_binding: binding,
+                    img_arr_elem: arr_elem,
                     img_dyn_binding: dyn_binding,
                     samp_set: set,
                     samp_binding: binding,
+                    samp_arr_elem: arr_elem,
                     samp_dyn_binding: dyn_binding,
+                    samp_is_combined: true,
                     image_ty: *image_ty,
                 },
                 Some(SpirvType::Sampler) => ResourceVal::Sampler {
                     set,
                     binding,
+                    arr_elem,
                     dyn_binding,
                 },
                 _ => ResourceVal::Image {
                     set,
                     binding,
+                    arr_elem,
                     dyn_binding,
                     image_ty: pointee_ty,
                 },
@@ -1556,6 +1563,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 is_readonly_ubo,
                 is_desc_array,
@@ -1592,7 +1600,8 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(uni_blk);
                     self.maybe_seal(uni_blk);
-                    let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b0);
+                    let (base_ptr, size_u64) =
+                        self.load_buffer_base_and_size_for_binding_idx(set, binding, b0);
                     let uni_val = if let Some(base_off) = const_offset {
                         if is_readonly_ubo {
                             if let Some(val) = self.try_emit_uniform_ro_load(
@@ -1687,7 +1696,8 @@ impl<'a> WaveLowerer<'a> {
                         SimdVal::Vector(merged)
                     });
                 }
-                let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+                let (base_ptr, size_u64) =
+                    self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
                 if let Some(base_off) = const_offset {
                     if is_readonly_ubo {
                         if let Some(val) = self.try_emit_uniform_ro_load(
@@ -4770,6 +4780,7 @@ impl<'a> WaveLowerer<'a> {
             PtrVal::Buffer {
                 set,
                 binding,
+                arr_elem,
                 dyn_binding,
                 const_offset,
                 byte_offset,
@@ -4809,7 +4820,8 @@ impl<'a> WaveLowerer<'a> {
 
                     self.fb.switch_to_block(uni_blk);
                     self.maybe_seal(uni_blk);
-                    let (base_ptr, size_u64) = self.load_buffer_base_and_size_for_idx(set, b0);
+                    let (base_ptr, size_u64) =
+                        self.load_buffer_base_and_size_for_binding_idx(set, binding, b0);
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     let mut cursor = 0usize;
                     self.emit_store_typed_mem(
@@ -4844,7 +4856,8 @@ impl<'a> WaveLowerer<'a> {
                     self.fb.switch_to_block(merge_blk);
                     self.maybe_seal(merge_blk);
                 } else {
-                    let (base_ptr, size_u64) = self.load_buffer_base_and_size(set, binding, None);
+                    let (base_ptr, size_u64) =
+                        self.load_buffer_base_and_size_elem(set, binding, arr_elem, None);
                     let bo = self.eval_ptr_byte_offset(const_offset, byte_offset);
                     let mut cursor = 0usize;
                     self.emit_store_typed_mem(

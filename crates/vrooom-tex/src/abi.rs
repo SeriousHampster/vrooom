@@ -684,6 +684,34 @@ impl Default for DescriptorSetExt {
 unsafe impl Send for DescriptorSetExt {}
 unsafe impl Sync for DescriptorSetExt {}
 
+/// `VK_EXT_descriptor_buffer` byte sizes and offset alignment (pure POD, shared with Phase 1 ABI).
+pub const DB_OFFSET_ALIGNMENT: u64 = 16;
+pub const DB_DESC_SIZE_AS: usize = 8;
+pub const DB_DESC_SIZE_BUFFER: usize = 16;
+pub const DB_DESC_SIZE_SAMPLER: usize = 64;
+pub const DB_DESC_SIZE_IMAGE: usize = 128;
+pub const DB_DESC_SIZE_COMBINED: usize = 192;
+
+/// Bound descriptor buffer set range (`vkCmdSetDescriptorBufferOffsetsEXT`) for one set slot.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct DescriptorBufferSetBinding {
+    pub base_ptr: *const u8,
+    pub range_bytes: u64,
+}
+
+impl Default for DescriptorBufferSetBinding {
+    fn default() -> Self {
+        Self {
+            base_ptr: core::ptr::null(),
+            range_bytes: 0,
+        }
+    }
+}
+
+unsafe impl Send for DescriptorBufferSetBinding {}
+unsafe impl Sync for DescriptorBufferSetBinding {}
+
 /// Immutable snapshot of bound descriptor buffers, images, samplers, and pre-resolved
 /// specialized texture sampler function pointers passed to shader waves.
 #[repr(C, align(64))]
@@ -698,6 +726,11 @@ pub struct DescriptorTable {
     pub site_wave_fns: [usize; MAX_SAMPLE_SITES],
     /// Optional out-of-line 2-level paged extended descriptor tables for large sets.
     pub set_ext: [DescriptorSetExt; MAX_DESCRIPTOR_SETS],
+    /// `VK_EXT_descriptor_buffer` per-set `(base_ptr, range_bytes)` bindings.
+    pub db_sets: [DescriptorBufferSetBinding; MAX_DESCRIPTOR_SETS],
+    /// `VK_EXT_descriptor_buffer` driver-owned immutable/embedded sampler arrays per set.
+    pub db_embedded_samplers: [*const DescriptorSamplerBinding; MAX_DESCRIPTOR_SETS],
+    pub db_embedded_sampler_lens: [u32; MAX_DESCRIPTOR_SETS],
 }
 
 impl DescriptorTable {
@@ -778,6 +811,9 @@ impl Default for DescriptorTable {
             site_wave_fns: [crate::texture::vrooom_sample_wave_fallback as *const () as usize;
                 MAX_SAMPLE_SITES],
             set_ext: [DescriptorSetExt::default(); MAX_DESCRIPTOR_SETS],
+            db_sets: [DescriptorBufferSetBinding::default(); MAX_DESCRIPTOR_SETS],
+            db_embedded_samplers: [core::ptr::null(); MAX_DESCRIPTOR_SETS],
+            db_embedded_sampler_lens: [0; MAX_DESCRIPTOR_SETS],
         }
     }
 }

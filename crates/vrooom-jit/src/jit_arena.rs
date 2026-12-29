@@ -325,6 +325,26 @@ pub fn hash_shader_content_with_subgroup_size(
     binding_remap: &[(u32, u32, u32)],
     subgroup_size: u32,
 ) -> [u8; 32] {
+    hash_shader_content_with_subgroup_size_and_db(
+        stage_tag,
+        spirv_words,
+        entry_point_name,
+        spec_overrides,
+        binding_remap,
+        subgroup_size,
+        None,
+    )
+}
+
+pub fn hash_shader_content_with_subgroup_size_and_db(
+    stage_tag: u8,
+    spirv_words: &[u32],
+    entry_point_name: &str,
+    spec_overrides: &HashMap<u32, u64>,
+    binding_remap: &[(u32, u32, u32)],
+    subgroup_size: u32,
+    db_layout: Option<&crate::runtime::DbPipelineLayoutDesc>,
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"VROOOM-SHADER-SHA256-V2");
     h.update_u8(stage_tag);
@@ -355,6 +375,32 @@ pub fn hash_shader_content_with_subgroup_size(
         h.update_u32(s);
         h.update_u32(b);
         h.update_u32(d);
+    }
+    if let Some(db) = db_layout {
+        h.update(b"VROOOM-DB-LAYOUT-V1");
+        for set_opt in &db.sets {
+            match set_opt {
+                None => h.update_u8(0),
+                Some(set) => {
+                    h.update_u8(1);
+                    h.update_u8(u8::from(set.is_push_descriptor));
+                    h.update_u8(u8::from(set.is_embedded_samplers));
+                    h.update_u32(set.bindings.len() as u32);
+                    for b in &set.bindings {
+                        h.update_u32(b.vk_binding);
+                        h.update_u64(b.byte_offset);
+                        h.update_u32(b.stride);
+                        h.update_u32(b.count);
+                        let flags = u8::from(b.is_inline_ubo)
+                            | (u8::from(b.is_combined) << 1)
+                            | (u8::from(b.is_accel_struct) << 2)
+                            | (u8::from(b.has_imm_samplers) << 3);
+                        h.update_u8(flags);
+                        h.update_u32(b.imm_sampler_base);
+                    }
+                }
+            }
+        }
     }
     h.finalize()
 }

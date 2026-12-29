@@ -2259,6 +2259,7 @@ impl<'a> WaveLowerer<'a> {
                     } else if let Ok(PtrVal::UniformConstant {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding,
                         pointee_ty,
                     }) = self.resolve_ptr(arg_id)
@@ -2268,21 +2269,26 @@ impl<'a> WaveLowerer<'a> {
                                 ResourceVal::SampledImage {
                                     img_set: set,
                                     img_binding: binding,
+                                    img_arr_elem: arr_elem,
                                     img_dyn_binding: dyn_binding,
                                     samp_set: set,
                                     samp_binding: binding,
+                                    samp_arr_elem: arr_elem,
                                     samp_dyn_binding: dyn_binding,
+                                    samp_is_combined: true,
                                     image_ty: *image_ty,
                                 }
                             }
                             Some(SpirvType::Sampler) => ResourceVal::Sampler {
                                 set,
                                 binding,
+                                arr_elem,
                                 dyn_binding,
                             },
                             _ => ResourceVal::Image {
                                 set,
                                 binding,
+                                arr_elem,
                                 dyn_binding,
                                 image_ty: pointee_ty,
                             },

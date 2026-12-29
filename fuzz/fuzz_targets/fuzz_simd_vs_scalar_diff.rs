@@ -631,13 +631,14 @@ fuzz_target!(|input: DiffInput| {
                 img.layer_count = 1;
                 img.format = fmt;
                 img.bpp = 4;
-                img.mip_strides[0] = tw * 4;
+                img.mip0_stride = tw * 4;
                 img.layer_stride = (n_texels * 4) as u64;
+                img.fmt_codec_id = vrooom_tex::texture::resolve_fmt_codec_id(fmt, 0);
                 desc.images[0][0] = img;
 
                 // Valid address modes for `vrooom_sample_2d_single_mip_fast` (CLAMP_TO_BORDER is
                 // routed to the wave border kernel or scalar fallback, tested separately below).
-                const FAST_ADDR_MODES: [u32; 4] = [0, 1, 2, 4]; // REPEAT, MIRRORED, CLAMP_EDGE, MIRROR_CLAMP_EDGE
+                const FAST_ADDR_MODES: [u8; 4] = [0, 1, 2, 4]; // REPEAT, MIRRORED, CLAMP_EDGE, MIRROR_CLAMP_EDGE
                 let mut samp = DescriptorSamplerBinding::default();
                 samp.mag_filter = if input.tex_linear { 1 } else { 0 };
                 samp.min_filter = samp.mag_filter;
@@ -813,8 +814,8 @@ fuzz_target!(|input: DiffInput| {
                 // CLAMP_TO_BORDER + standard border colors), POT/NPOT dimensions, and sparse
                 // `active_quad_mask` over 4 quads (16 lanes) against the scalar quad oracle.
                 let mut wave_samp = samp;
-                wave_samp.address_u = (input.tex_addr_u % 5) as u32;
-                wave_samp.address_v = (input.tex_addr_v % 5) as u32;
+                wave_samp.address_u = input.tex_addr_u % 5;
+                wave_samp.address_v = input.tex_addr_v % 5;
                 const FLOAT_BORDERS: [u32; 3] = [0, 2, 4]; // FLOAT_{TRANSPARENT_BLACK,OPAQUE_BLACK,OPAQUE_WHITE}
                 wave_samp.border_color =
                     FLOAT_BORDERS[(input.fmt_sel as usize) % FLOAT_BORDERS.len()];

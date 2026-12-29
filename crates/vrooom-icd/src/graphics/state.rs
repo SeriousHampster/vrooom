@@ -775,6 +775,49 @@ pub struct BufferViewState {
 }
 
 impl BufferViewState {
+    /// Construct a pure-POD texel-buffer `DescriptorImageBinding` directly from a
+    /// `VkDescriptorAddressInfoEXT` (zero heap allocation, used by `vkGetDescriptorEXT`).
+    pub fn descriptor_from_address(
+        address: u64,
+        range: u64,
+        format: sys::VkFormat,
+    ) -> DescriptorImageBinding {
+        if address == 0 || range == 0 || range == u64::MAX {
+            return DescriptorImageBinding::default();
+        }
+        let bpp = format_info(format)
+            .map(|f| f.block_size.max(1) as u32)
+            .unwrap_or(4);
+        let elem_count = (range / (bpp as u64)).min(u32::MAX as u64) as u32;
+        let fmt_u32 = format as u32;
+        DescriptorImageBinding {
+            ptr: address as *mut u8,
+            size: range,
+            layer_stride: range,
+            width: elem_count,
+            height: 1,
+            depth: 1,
+            format: fmt_u32,
+            mip0_stride: range.min(u32::MAX as u64) as u32,
+            base_layer: 0,
+            layer_count: 1,
+            base_mip: 0,
+            mip_count: 1,
+            view_type: VIEW_TYPE_BUFFER,
+            samples: 1,
+            bpp: bpp.min(255) as u8,
+            block_w: 1,
+            block_h: 1,
+            layout_kind: IMG_LAYOUT_LINEAR,
+            swizzle: [0; 4],
+            aspect_mask: 0,
+            chroma_flags: 0,
+            plane0_pixel_stride: 0,
+            fmt_codec_id: resolve_fmt_codec_id(fmt_u32, 0),
+            ..Default::default()
+        }
+    }
+
     #[allow(clippy::wrong_self_convention)]
     pub fn to_descriptor_binding(&self, buf: &BufferState) -> DescriptorImageBinding {
         if buf.bound_ptr.is_null() || self.offset > buf.bound_size {
@@ -982,6 +1025,11 @@ pub struct GraphicsPipelineLibraryPart {
     /// Content key of this library, folded into the key of pipelines that link it.
     pub cache_key: u64,
     pub binding_remap: Vec<(u32, u32, u32)>,
+    /// True when created with `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT`.
+    pub is_descriptor_buffer: bool,
+    pub db_layout: Option<Arc<vrooom_jit::DbPipelineLayoutDesc>>,
+    pub db_immutable_samplers:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
     // Pre-rasterization shaders subset
     pub vs: Option<Arc<CompiledVertexShader>>,
     pub vs_raw: Option<RawStageDesc>,
@@ -1062,6 +1110,9 @@ impl Default for GraphicsPipelineLibraryPart {
             flags: 0,
             cache_key: 0,
             binding_remap: Vec::new(),
+            is_descriptor_buffer: false,
+            db_layout: None,
+            db_immutable_samplers: core::array::from_fn(|_| None),
             vs: None,
             vs_raw: None,
             gs: None,
@@ -1139,6 +1190,25 @@ impl GraphicsPipelineLibraryPart {
         for &entry in &other.binding_remap {
             if !self.binding_remap.contains(&entry) {
                 self.binding_remap.push(entry);
+            }
+        }
+        if other.is_descriptor_buffer {
+            self.is_descriptor_buffer = true;
+        }
+        if let Some(ref odl) = other.db_layout {
+            let dst = Arc::make_mut(
+                self.db_layout
+                    .get_or_insert_with(|| Arc::new(vrooom_jit::DbPipelineLayoutDesc::default())),
+            );
+            for (s, src_opt) in odl.sets.iter().enumerate() {
+                if src_opt.is_some() && dst.sets[s].is_none() {
+                    dst.sets[s] = src_opt.clone();
+                }
+            }
+        }
+        for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
+            if other.db_immutable_samplers[s].is_some() && self.db_immutable_samplers[s].is_none() {
+                self.db_immutable_samplers[s] = other.db_immutable_samplers[s].clone();
             }
         }
         if (other.flags & sys::VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0 {
@@ -1299,6 +1369,9 @@ pub struct GraphicsPipelineState {
     pub alpha_to_one_enable: bool,
     pub sample_locations_enable: bool,
     pub static_sample_locations: Option<SampleLocations>,
+    pub is_descriptor_buffer: bool,
+    pub db_immutable_samplers:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
 
 // ============================================================================
@@ -1678,6 +1751,8 @@ pub struct GraphicsDrawState {
         [Option<Box<[DescriptorBufferBinding; DESC_PAGE_SIZE]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
     pub inline_ubo_refs: [Option<Arc<[u8; crate::device::MAX_INLINE_UBO_SLAB_BYTES]>>;
         vrooom_jit::MAX_DESCRIPTOR_SETS],
+    pub db_embedded_refs:
+        [Option<Arc<[vrooom_jit::DescriptorSamplerBinding]>>; vrooom_jit::MAX_DESCRIPTOR_SETS],
 }
 
 unsafe impl Send for GraphicsDrawState {}
@@ -1691,8 +1766,11 @@ impl GraphicsDrawState {
         self.ext_desc_refs = core::array::from_fn(|_| None);
         self.ext_dyn_page0 = core::array::from_fn(|_| None);
         self.inline_ubo_refs = core::array::from_fn(|_| None);
+        self.db_embedded_refs = core::array::from_fn(|_| None);
         for s in 0..vrooom_jit::MAX_DESCRIPTOR_SETS {
             self.descriptors.set_ext[s] = vrooom_jit::DescriptorSetExt::default();
+            self.descriptors.db_embedded_samplers[s] = core::ptr::null();
+            self.descriptors.db_embedded_sampler_lens[s] = 0;
         }
     }
 }
@@ -1757,6 +1835,7 @@ impl Default for GraphicsDrawState {
             ext_desc_refs: core::array::from_fn(|_| None),
             ext_dyn_page0: core::array::from_fn(|_| None),
             inline_ubo_refs: core::array::from_fn(|_| None),
+            db_embedded_refs: core::array::from_fn(|_| None),
         }
     }
 }

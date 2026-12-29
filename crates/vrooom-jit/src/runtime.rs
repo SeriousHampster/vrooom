@@ -18,14 +18,62 @@ use vrooom_rast::{TriangleSetup, MAX_VARYING_SCALARS, Z_ORDER_QUAD_OFFSETS};
 pub use vrooom_sched::WaveWidth;
 pub use vrooom_tex::abi::{
     empty_buf_dir_ptr, empty_img_dir_ptr, empty_samp_dir_ptr, DescriptorBufferBinding,
-    DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt, DescriptorTable,
-    TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn, DESC_PAGE_MASK, DESC_PAGE_SHIFT,
-    DESC_PAGE_SIZE, EMPTY_BUF_PAGE, EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, IMG_CHROMA_UNCACHED_RO,
-    IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC, IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR,
-    IMG_LAYOUT_YCBCR_MULTIPLANE, IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET,
-    MAX_DESCRIPTOR_SETS, MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES,
-    MAX_SAMPLE_SITES, MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
+    DescriptorBufferSetBinding, DescriptorImageBinding, DescriptorSamplerBinding, DescriptorSetExt,
+    DescriptorTable, TexWaveRequest, TexelReadFn, TexelWriteFn, WaveSampleFn, DB_DESC_SIZE_AS,
+    DB_DESC_SIZE_BUFFER, DB_DESC_SIZE_COMBINED, DB_DESC_SIZE_IMAGE, DB_DESC_SIZE_SAMPLER,
+    DB_OFFSET_ALIGNMENT, DESC_PAGE_MASK, DESC_PAGE_SHIFT, DESC_PAGE_SIZE, EMPTY_BUF_PAGE,
+    EMPTY_IMG_PAGE, EMPTY_SAMP_PAGE, IMG_CHROMA_UNCACHED_RO, IMG_LAYOUT_ASTC_LDR, IMG_LAYOUT_BC,
+    IMG_LAYOUT_ETC2_EAC, IMG_LAYOUT_LINEAR, IMG_LAYOUT_YCBCR_MULTIPLANE,
+    IMG_LAYOUT_YCBCR_PACKED422, MAX_BINDINGS_PER_SET, MAX_DESCRIPTOR_SETS,
+    MAX_DYNAMIC_BUFFERS_PER_SET, MAX_MIP_LEVELS, MAX_PUSH_CONSTANT_BYTES, MAX_SAMPLE_SITES,
+    MAX_WAVE_LANES, VIEW_TYPE_BUFFER,
 };
+
+/// Compile-time metadata for one Vulkan binding inside a `VK_EXT_descriptor_buffer` set layout.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DbBindingDesc {
+    pub vk_binding: u32,
+    pub byte_offset: u64,
+    /// Per-element byte stride (16 B buffer, 128 B image/texel, 64 B sampler, 192 B combined,
+    /// 8 B AS, `max(allowed)` for mutable, `0` for inline uniform block).
+    pub stride: u32,
+    /// Declared descriptor count (or byte size for inline uniform blocks).
+    pub count: u32,
+    pub is_inline_ubo: bool,
+    pub is_combined: bool,
+    pub is_accel_struct: bool,
+    pub has_imm_samplers: bool,
+    /// Base index into `DescriptorTable::db_embedded_samplers[set]` when `has_imm_samplers`.
+    pub imm_sampler_base: u32,
+}
+
+/// Compile-time metadata for one set slot of a `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DbSetLayoutDesc {
+    /// True for `VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT` sets
+    /// (`bufferlessPushDescriptors = VK_TRUE`: uses traditional `DescriptorTable` lookup).
+    pub is_push_descriptor: bool,
+    /// True for `VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT`.
+    pub is_embedded_samplers: bool,
+    /// Bindings sorted ascending by `vk_binding`.
+    pub bindings: Vec<DbBindingDesc>,
+}
+
+impl DbSetLayoutDesc {
+    #[inline]
+    pub fn find_binding(&self, vk_binding: u32) -> Option<&DbBindingDesc> {
+        self.bindings
+            .binary_search_by_key(&vk_binding, |b| b.vk_binding)
+            .ok()
+            .map(|i| &self.bindings[i])
+    }
+}
+
+/// Full pipeline-level `VK_EXT_descriptor_buffer` layout passed to Option-A JIT specialization.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DbPipelineLayoutDesc {
+    pub sets: [Option<DbSetLayoutDesc>; MAX_DESCRIPTOR_SETS],
+}
 
 /// Flattened 32-byte Z-order quad offset LUT `[ox0, oy0, ox1, oy1, ...]` for FS JIT.
 pub static Z_QUAD_XY_LUT: [u8; 32] = {
@@ -787,6 +835,64 @@ pub const RUNTIME_SYMBOLS: &[(&str, *const u8)] = &[
         "vrooom_hardened_check_as",
         vrooom_hardened_check_as as *const u8,
     ),
+    #[cfg(feature = "hardened")]
+    (
+        "vrooom_hardened_validate_buf_desc",
+        vrooom_hardened_validate_buf_desc as *const u8,
+    ),
+    (
+        "vrooom_sample_2d_quad_db",
+        vrooom_sample_2d_quad_db as *const u8,
+    ),
+    (
+        "vrooom_sample_2d_quad_nu_db",
+        vrooom_sample_2d_quad_nu_db as *const u8,
+    ),
+    ("vrooom_sample_wave_db", vrooom_sample_wave_db as *const u8),
+    (
+        "vrooom_image_gather_quad_db",
+        vrooom_image_gather_quad_db as *const u8,
+    ),
+    (
+        "vrooom_image_gather_quad_nu_db",
+        vrooom_image_gather_quad_nu_db as *const u8,
+    ),
+    (
+        "vrooom_image_query_lod_quad_db",
+        vrooom_image_query_lod_quad_db as *const u8,
+    ),
+    (
+        "vrooom_image_query_lod_quad_nu_db",
+        vrooom_image_query_lod_quad_nu_db as *const u8,
+    ),
+    (
+        "vrooom_image_query_size_db",
+        vrooom_image_query_size_db as *const u8,
+    ),
+    (
+        "vrooom_image_query_samples_db",
+        vrooom_image_query_samples_db as *const u8,
+    ),
+    (
+        "vrooom_image_fetch_quad_db",
+        vrooom_image_fetch_quad_db as *const u8,
+    ),
+    (
+        "vrooom_image_fetch_quad_nu_db",
+        vrooom_image_fetch_quad_nu_db as *const u8,
+    ),
+    (
+        "vrooom_image_write_quad_db",
+        vrooom_image_write_quad_db as *const u8,
+    ),
+    (
+        "vrooom_image_write_quad_nu_db",
+        vrooom_image_write_quad_nu_db as *const u8,
+    ),
+    (
+        "vrooom_image_texel_ptr_db",
+        vrooom_image_texel_ptr_db as *const u8,
+    ),
     (
         "vrooom_ray_query_proceed_quad",
         crate::rt::vrooom_ray_query_proceed_quad as *const u8,
@@ -1023,6 +1129,511 @@ pub extern "C" fn vrooom_hardened_check_as(addr: u64) -> u64 {
         addr
     } else {
         0
+    }
+}
+
+/// Hardened validator for an app-writable 16 B buffer descriptor `(raw_ptr, raw_size)` loaded
+/// once into SSA registers from a `VK_EXT_descriptor_buffer` (TOCTOU-immune).
+/// Returns the validated clamped byte size, or `0` if `[raw_ptr, raw_ptr + size)` is invalid.
+#[cfg(feature = "hardened")]
+pub extern "C" fn vrooom_hardened_validate_buf_desc(raw_ptr: u64, raw_size: u64) -> u64 {
+    let clamped = raw_size.min(u32::MAX as u64);
+    if raw_ptr == 0 || clamped == 0 {
+        return 0;
+    }
+    if validate_device_addr_range(raw_ptr, clamped) {
+        clamped
+    } else {
+        0
+    }
+}
+
+// ============================================================================
+// `VK_EXT_descriptor_buffer` Runtime Shims (TOCTOU-Safe Stack-Copy under `hardened`)
+// ============================================================================
+
+#[cfg(feature = "hardened")]
+#[inline]
+unsafe fn sanitize_db_img_slot(raw: *const DescriptorImageBinding) -> DescriptorImageBinding {
+    crate::texture::sanitize_db_image_copy(raw, validate_device_addr_range).unwrap_or_default()
+}
+
+pub unsafe extern "C" fn vrooom_sample_2d_quad_db(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(samp);
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(
+            &img_c, &samp_c, u4, v4, extra4, flags, out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_sample_2d_quad_fast_ptr(img, samp, u4, v4, extra4, flags, out_rgba4);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_sample_2d_quad_nu_db(
+    img_ptrs4: *const *const DescriptorImageBinding,
+    samp_ptrs4: *const *const DescriptorSamplerBinding,
+    mask4: *const i32,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if img_ptrs4.is_null() || samp_ptrs4.is_null() || mask4.is_null() {
+            if !out_rgba4.is_null() {
+                core::ptr::write_bytes(out_rgba4, 0, 16);
+            }
+            return;
+        }
+        let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
+        let sps = *(samp_ptrs4 as *const [*const DescriptorSamplerBinding; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut imgs = [DescriptorImageBinding::default(); 4];
+        let mut samps = [DescriptorSamplerBinding::default(); 4];
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                imgs[l] = sanitize_db_img_slot(ips[l]);
+                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
+            }
+        }
+        let ip_arr = [
+            &imgs[0] as *const _,
+            &imgs[1] as *const _,
+            &imgs[2] as *const _,
+            &imgs[3] as *const _,
+        ];
+        let sp_arr = [
+            &samps[0] as *const _,
+            &samps[1] as *const _,
+            &samps[2] as *const _,
+            &samps[3] as *const _,
+        ];
+        crate::texture::vrooom_sample_2d_quad_nu_ptr(
+            ip_arr.as_ptr(),
+            sp_arr.as_ptr(),
+            mask4,
+            u4,
+            v4,
+            extra4,
+            flags,
+            out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_sample_2d_quad_nu_ptr(
+            img_ptrs4, samp_ptrs4, mask4, u4, v4, extra4, flags, out_rgba4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_sample_wave_db(req: *mut TexWaveRequest) {
+    #[cfg(feature = "hardened")]
+    {
+        if req.is_null() {
+            return;
+        }
+        let orig_img = (*req).img;
+        let orig_samp = (*req).samp;
+        let img_c = sanitize_db_img_slot(orig_img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(orig_samp);
+        (*req).img = &img_c;
+        (*req).samp = &samp_c;
+        crate::texture::vrooom_sample_wave_dynamic(req);
+        (*req).img = orig_img;
+        (*req).samp = orig_samp;
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_sample_wave_dynamic(req);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_gather_quad_db(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(samp);
+        crate::texture::vrooom_image_gather_quad_ptr(
+            &img_c, &samp_c, u4, v4, extra4, flags, out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_gather_quad_ptr(img, samp, u4, v4, extra4, flags, out_rgba4);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_gather_quad_nu_db(
+    img_ptrs4: *const *const DescriptorImageBinding,
+    samp_ptrs4: *const *const DescriptorSamplerBinding,
+    mask4: *const i32,
+    u4: *const f32,
+    v4: *const f32,
+    extra4: *const f32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if img_ptrs4.is_null() || samp_ptrs4.is_null() || mask4.is_null() {
+            if !out_rgba4.is_null() {
+                core::ptr::write_bytes(out_rgba4, 0, 16);
+            }
+            return;
+        }
+        let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
+        let sps = *(samp_ptrs4 as *const [*const DescriptorSamplerBinding; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut imgs = [DescriptorImageBinding::default(); 4];
+        let mut samps = [DescriptorSamplerBinding::default(); 4];
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                imgs[l] = sanitize_db_img_slot(ips[l]);
+                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
+            }
+        }
+        let ip_arr = [
+            &imgs[0] as *const _,
+            &imgs[1] as *const _,
+            &imgs[2] as *const _,
+            &imgs[3] as *const _,
+        ];
+        let sp_arr = [
+            &samps[0] as *const _,
+            &samps[1] as *const _,
+            &samps[2] as *const _,
+            &samps[3] as *const _,
+        ];
+        crate::texture::vrooom_image_gather_quad_nu_ptr(
+            ip_arr.as_ptr(),
+            sp_arr.as_ptr(),
+            mask4,
+            u4,
+            v4,
+            extra4,
+            flags,
+            out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_gather_quad_nu_ptr(
+            img_ptrs4, samp_ptrs4, mask4, u4, v4, extra4, flags, out_rgba4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_query_lod_quad_db(
+    img: *const DescriptorImageBinding,
+    samp: *const DescriptorSamplerBinding,
+    u4: *const f32,
+    v4: *const f32,
+    out_xy4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        let samp_c = crate::texture::sanitize_db_sampler_copy(samp);
+        crate::texture::vrooom_image_query_lod_quad_ptr(&img_c, &samp_c, u4, v4, out_xy4);
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_query_lod_quad_ptr(img, samp, u4, v4, out_xy4);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_query_lod_quad_nu_db(
+    img_ptrs4: *const *const DescriptorImageBinding,
+    samp_ptrs4: *const *const DescriptorSamplerBinding,
+    mask4: *const i32,
+    u4: *const f32,
+    v4: *const f32,
+    out_xy4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if img_ptrs4.is_null() || samp_ptrs4.is_null() || mask4.is_null() {
+            if !out_xy4.is_null() {
+                core::ptr::write_bytes(out_xy4, 0, 8);
+            }
+            return;
+        }
+        let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
+        let sps = *(samp_ptrs4 as *const [*const DescriptorSamplerBinding; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut imgs = [DescriptorImageBinding::default(); 4];
+        let mut samps = [DescriptorSamplerBinding::default(); 4];
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                imgs[l] = sanitize_db_img_slot(ips[l]);
+                samps[l] = crate::texture::sanitize_db_sampler_copy(sps[l]);
+            }
+        }
+        let ip_arr = [
+            &imgs[0] as *const _,
+            &imgs[1] as *const _,
+            &imgs[2] as *const _,
+            &imgs[3] as *const _,
+        ];
+        let sp_arr = [
+            &samps[0] as *const _,
+            &samps[1] as *const _,
+            &samps[2] as *const _,
+            &samps[3] as *const _,
+        ];
+        crate::texture::vrooom_image_query_lod_quad_nu_ptr(
+            ip_arr.as_ptr(),
+            sp_arr.as_ptr(),
+            mask4,
+            u4,
+            v4,
+            out_xy4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_query_lod_quad_nu_ptr(
+            img_ptrs4, samp_ptrs4, mask4, u4, v4, out_xy4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_query_size_db(
+    img: *const DescriptorImageBinding,
+    lod: i32,
+    out_whdl: *mut i32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        crate::texture::vrooom_image_query_size_ptr(&img_c, lod, out_whdl);
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_query_size_ptr(img, lod, out_whdl);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_query_samples_db(img: *const DescriptorImageBinding) -> i32 {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        crate::texture::vrooom_image_query_samples_ptr(&img_c)
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_query_samples_ptr(img)
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_fetch_quad_db(
+    img: *const DescriptorImageBinding,
+    x4: *const i32,
+    y4: *const i32,
+    lod_or_layer4: *const i32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        crate::texture::vrooom_image_fetch_quad_ptr(
+            &img_c,
+            x4,
+            y4,
+            lod_or_layer4,
+            flags,
+            out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_fetch_quad_ptr(img, x4, y4, lod_or_layer4, flags, out_rgba4);
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_fetch_quad_nu_db(
+    img_ptrs4: *const *const DescriptorImageBinding,
+    mask4: *const i32,
+    x4: *const i32,
+    y4: *const i32,
+    lod_or_layer4: *const i32,
+    flags: u32,
+    out_rgba4: *mut f32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if img_ptrs4.is_null() || mask4.is_null() {
+            if !out_rgba4.is_null() {
+                core::ptr::write_bytes(out_rgba4, 0, 16);
+            }
+            return;
+        }
+        let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut imgs = [DescriptorImageBinding::default(); 4];
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                imgs[l] = sanitize_db_img_slot(ips[l]);
+            }
+        }
+        let ip_arr = [
+            &imgs[0] as *const _,
+            &imgs[1] as *const _,
+            &imgs[2] as *const _,
+            &imgs[3] as *const _,
+        ];
+        crate::texture::vrooom_image_fetch_quad_nu_ptr(
+            ip_arr.as_ptr(),
+            mask4,
+            x4,
+            y4,
+            lod_or_layer4,
+            flags,
+            out_rgba4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_fetch_quad_nu_ptr(
+            img_ptrs4,
+            mask4,
+            x4,
+            y4,
+            lod_or_layer4,
+            flags,
+            out_rgba4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_write_quad_db(
+    img: *const DescriptorImageBinding,
+    x4: *const i32,
+    y4: *const i32,
+    mask4: *const i32,
+    rgba4: *const f32,
+    layer_or_z4: *const i32,
+    sample4: *const i32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        crate::texture::vrooom_image_write_quad_ptr(
+            &img_c,
+            x4,
+            y4,
+            mask4,
+            rgba4,
+            layer_or_z4,
+            sample4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_write_quad_ptr(
+            img,
+            x4,
+            y4,
+            mask4,
+            rgba4,
+            layer_or_z4,
+            sample4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_write_quad_nu_db(
+    img_ptrs4: *const *const DescriptorImageBinding,
+    x4: *const i32,
+    y4: *const i32,
+    mask4: *const i32,
+    rgba4: *const f32,
+    layer_or_z4: *const i32,
+    sample4: *const i32,
+) {
+    #[cfg(feature = "hardened")]
+    {
+        if img_ptrs4.is_null() || mask4.is_null() {
+            return;
+        }
+        let ips = *(img_ptrs4 as *const [*const DescriptorImageBinding; 4]);
+        let m4 = *(mask4 as *const [i32; 4]);
+        let mut imgs = [DescriptorImageBinding::default(); 4];
+        for l in 0..4usize {
+            if m4[l] != 0 {
+                imgs[l] = sanitize_db_img_slot(ips[l]);
+            }
+        }
+        let ip_arr = [
+            &imgs[0] as *const _,
+            &imgs[1] as *const _,
+            &imgs[2] as *const _,
+            &imgs[3] as *const _,
+        ];
+        crate::texture::vrooom_image_write_quad_nu_ptr(
+            ip_arr.as_ptr(),
+            x4,
+            y4,
+            mask4,
+            rgba4,
+            layer_or_z4,
+            sample4,
+        );
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_write_quad_nu_ptr(
+            img_ptrs4,
+            x4,
+            y4,
+            mask4,
+            rgba4,
+            layer_or_z4,
+            sample4,
+        );
+    }
+}
+
+pub unsafe extern "C" fn vrooom_image_texel_ptr_db(
+    img: *const DescriptorImageBinding,
+    x: i32,
+    y: i32,
+    z_or_layer: i32,
+    sample: i32,
+    flags: u32,
+) -> *mut u8 {
+    #[cfg(feature = "hardened")]
+    {
+        let img_c = sanitize_db_img_slot(img);
+        crate::texture::vrooom_image_texel_ptr_raw(&img_c, x, y, z_or_layer, sample, flags)
+    }
+    #[cfg(not(feature = "hardened"))]
+    {
+        crate::texture::vrooom_image_texel_ptr_raw(img, x, y, z_or_layer, sample, flags)
     }
 }
 

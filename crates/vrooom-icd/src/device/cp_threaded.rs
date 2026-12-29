@@ -144,6 +144,39 @@ pub(super) unsafe fn cp_cmd_bind_descriptor_sets(
     cp_tail_next(sink, next_pc, budget)
 }
 
+pub(super) unsafe fn cp_cmd_bind_descriptor_buffers(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let p = cp_ref_pod::<CmdBindDescriptorBuffersPayload>(pc);
+    sink.exec_bind_descriptor_buffers(p);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_set_descriptor_buffer_offsets(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let p = cp_ref_pod::<CmdSetDescriptorBufferOffsetsPayload>(pc);
+    sink.exec_set_descriptor_buffer_offsets(p);
+    cp_tail_next(sink, next_pc, budget)
+}
+
+pub(super) unsafe fn cp_cmd_bind_descriptor_buffer_embedded_samplers(
+    sink: &mut CpTokenSink<'_>,
+    pc: *const u8,
+    budget: u32,
+) -> *const u8 {
+    let next_pc = cp_next_pc(pc);
+    let p = cp_ref_pod::<CmdBindDescriptorBufferEmbeddedSamplersPayload>(pc);
+    sink.exec_bind_descriptor_buffer_embedded_samplers(p);
+    cp_tail_next(sink, next_pc, budget)
+}
+
 pub(super) unsafe fn cp_cmd_push_constants(
     sink: &mut CpTokenSink<'_>,
     pc: *const u8,
@@ -815,6 +848,16 @@ pub(super) const fn build_cp_dispatch_table() -> [CmdFnPtr; CmdOpcode::COUNT] {
     t[CmdOpcode::SetRenderingInputAttachmentIndices as usize] = CmdFnPtr(cp_cmd_nop as *const ());
     t[CmdOpcode::BindPipeline as usize] = CmdFnPtr(cp_cmd_bind_pipeline as *const ());
     t[CmdOpcode::BindDescriptorSets as usize] = CmdFnPtr(cp_cmd_bind_descriptor_sets as *const ());
+    t[CmdOpcode::BindDescriptorBuffersEXT as usize] =
+        CmdFnPtr(cp_cmd_bind_descriptor_buffers as *const ());
+    t[CmdOpcode::SetDescriptorBufferOffsetsEXT as usize] =
+        CmdFnPtr(cp_cmd_set_descriptor_buffer_offsets as *const ());
+    t[CmdOpcode::SetDescriptorBufferOffsets2EXT as usize] =
+        CmdFnPtr(cp_cmd_set_descriptor_buffer_offsets as *const ());
+    t[CmdOpcode::BindDescriptorBufferEmbeddedSamplersEXT as usize] =
+        CmdFnPtr(cp_cmd_bind_descriptor_buffer_embedded_samplers as *const ());
+    t[CmdOpcode::BindDescriptorBufferEmbeddedSamplers2EXT as usize] =
+        CmdFnPtr(cp_cmd_bind_descriptor_buffer_embedded_samplers as *const ());
     t[CmdOpcode::PushConstants as usize] = CmdFnPtr(cp_cmd_push_constants as *const ());
     t[CmdOpcode::BindVertexBuffers as usize] = CmdFnPtr(cp_cmd_bind_vertex_buffers as *const ());
     t[CmdOpcode::BindVertexBuffers2 as usize] = CmdFnPtr(cp_cmd_bind_vertex_buffers2 as *const ());

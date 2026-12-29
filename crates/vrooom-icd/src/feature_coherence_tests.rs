@@ -98,6 +98,7 @@ const FEATURE_STRUCTS: &[FeatureStruct] = &[
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES, &["VK_KHR_variable_pointers"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, &["VK_EXT_descriptor_indexing"]),
     ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT, &["VK_EXT_mutable_descriptor_type"]),
+    ext_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT, &["VK_EXT_descriptor_buffer"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES, &["VK_KHR_imageless_framebuffer"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES, &["VK_KHR_separate_depth_stencil_layouts"]),
     core_struct(sys::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, &["VK_KHR_timeline_semaphore"]),

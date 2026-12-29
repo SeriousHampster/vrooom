@@ -4894,53 +4894,74 @@ impl<'a> WaveLowerer<'a> {
                 let (rt, rid) = self.inst_result_pair(inst)?;
                 let img = self.resolve_resource(ops[2])?;
                 let samp = self.resolve_resource(ops[3])?;
-                let (img_set, img_binding, img_dyn_binding, image_ty) = match img {
+                let (img_set, img_binding, img_arr_elem, img_dyn_binding, image_ty) = match img {
                     ResourceVal::Image {
                         set,
                         binding,
+                        arr_elem,
                         dyn_binding,
                         image_ty,
-                    } => (set, binding, dyn_binding, image_ty),
+                    } => (set, binding, arr_elem, dyn_binding, image_ty),
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         image_ty,
                         ..
-                    } => (img_set, img_binding, img_dyn_binding, image_ty),
+                    } => (
+                        img_set,
+                        img_binding,
+                        img_arr_elem,
+                        img_dyn_binding,
+                        image_ty,
+                    ),
                     _ => {
                         return Err(CompileError::Unsupported(
                             "OpSampledImage image operand is not an image".into(),
                         ))
                     }
                 };
-                let (samp_set, samp_binding, samp_dyn_binding) = match samp {
-                    ResourceVal::Sampler {
-                        set,
-                        binding,
-                        dyn_binding,
-                    } => (set, binding, dyn_binding),
-                    ResourceVal::SampledImage {
-                        samp_set,
-                        samp_binding,
-                        samp_dyn_binding,
-                        ..
-                    } => (samp_set, samp_binding, samp_dyn_binding),
-                    _ => {
-                        return Err(CompileError::Unsupported(
-                            "OpSampledImage sampler operand is not a sampler".into(),
-                        ))
-                    }
-                };
+                let (samp_set, samp_binding, samp_arr_elem, samp_dyn_binding, samp_is_combined) =
+                    match samp {
+                        ResourceVal::Sampler {
+                            set,
+                            binding,
+                            arr_elem,
+                            dyn_binding,
+                        } => (set, binding, arr_elem, dyn_binding, false),
+                        ResourceVal::SampledImage {
+                            samp_set,
+                            samp_binding,
+                            samp_arr_elem,
+                            samp_dyn_binding,
+                            samp_is_combined,
+                            ..
+                        } => (
+                            samp_set,
+                            samp_binding,
+                            samp_arr_elem,
+                            samp_dyn_binding,
+                            samp_is_combined,
+                        ),
+                        _ => {
+                            return Err(CompileError::Unsupported(
+                                "OpSampledImage sampler operand is not a sampler".into(),
+                            ))
+                        }
+                    };
                 self.resources.insert(
                     rid,
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         samp_set,
                         samp_binding,
+                        samp_arr_elem,
                         samp_dyn_binding,
+                        samp_is_combined,
                         image_ty,
                     },
                 );
@@ -4954,12 +4975,14 @@ impl<'a> WaveLowerer<'a> {
                     ResourceVal::SampledImage {
                         img_set,
                         img_binding,
+                        img_arr_elem,
                         img_dyn_binding,
                         image_ty,
                         ..
                     } => ResourceVal::Image {
                         set: img_set,
                         binding: img_binding,
+                        arr_elem: img_arr_elem,
                         dyn_binding: img_dyn_binding,
                         image_ty,
                     },

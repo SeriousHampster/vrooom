@@ -894,6 +894,16 @@ impl VrooomDriver {
                 // readers either see `validate_device_addr_range == false` or finish inserting before
                 // scrubbing drains and clears `accel_structs` + `AS_RANGES`.
                 mem.unregister_range_once();
+                if mem_ptr != 0 && mem_size > 0 {
+                    let mem_end = mem_ptr.saturating_add(mem_size);
+                    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+                    if !dbr.is_empty() {
+                        dbr.retain(|&(_, ptr, sz)| {
+                            let end = ptr.saturating_add(sz);
+                            end <= mem_ptr || ptr >= mem_end
+                        });
+                    }
+                }
                 #[cfg(feature = "hardened")]
                 scrub_freed_memory_range(dev, mem_ptr, mem_size, Some(h));
                 #[cfg(not(feature = "hardened"))]
@@ -1233,6 +1243,12 @@ impl VrooomDriver {
                 r
             };
             if let Some(b) = removed {
+                const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+                    | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+                if (b.usage & DB_USAGE_MASK) != 0 {
+                    let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+                    dbr.retain(|&(bh, _, _)| bh != h.0);
+                }
                 if !b.bound_ptr.is_null() && b.bound_size > 0 {
                     emit_address_binding_report(
                         dev,
@@ -1360,7 +1376,19 @@ impl VrooomDriver {
         buf.bound_size = buf.size.min(mem_size - memory_offset);
         let b_addr = buf.bound_ptr as u64;
         let b_sz = buf.bound_size;
+        let b_usage = buf.usage;
         drop(bufs);
+        const DB_USAGE_MASK: u32 = sys::VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+            | sys::VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+        if (b_usage & DB_USAGE_MASK) != 0 && b_addr != 0 && b_sz > 0 {
+            let mut dbr = dev.pools.desc_buffer_ranges.lock().unpoisoned();
+            if let Some(slot) = dbr.iter_mut().find(|e| e.0 == buf_h.0) {
+                slot.1 = b_addr;
+                slot.2 = b_sz;
+            } else {
+                dbr.push((buf_h.0, b_addr, b_sz));
+            }
+        }
         #[cfg(feature = "hardened")]
         drop(_host_w);
         dev.pools.buffer_epoch.fetch_add(1, Ordering::Release);

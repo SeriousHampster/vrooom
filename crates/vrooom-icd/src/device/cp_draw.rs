@@ -1047,19 +1047,49 @@ impl CpTokenSink<'_> {
                 let dp: *const DescriptorTable = unsafe {
                     let dst_state = self.shared.graphics_arena.state_mut(state_slot);
                     dst_state.pipeline = Some(Arc::clone(&pipe));
-                    let has_refs = self.populate_descriptor_table(
-                        &self.state.bound_graphics_sets,
-                        &self.state.bound_graphics_dyn_offsets,
-                        self.state.push_desc_mask_gfx,
-                        &self.state.push_desc_gfx,
-                        &mut dst_state.descriptors,
-                        &mut dst_state.populated_buf_masks,
-                        &mut dst_state.populated_img_masks,
-                        &mut dst_state.populated_samp_masks,
-                        &mut dst_state.ext_desc_refs,
-                        &mut dst_state.ext_dyn_page0,
-                        &mut dst_state.inline_ubo_refs,
-                    );
+                    let has_refs = if pipe.is_descriptor_buffer {
+                        let db_refs = self.populate_db_descriptor_table(
+                            &self.state.gfx_db_sets,
+                            &self.state.gfx_db_embedded,
+                            &pipe.db_immutable_samplers,
+                            &mut dst_state.descriptors,
+                            &mut dst_state.db_embedded_refs,
+                        );
+                        let push_refs = if self.state.push_desc_mask_gfx != 0 {
+                            const EMPTY_SETS: [GenHandle; MAX_DESCRIPTOR_SETS] =
+                                [GenHandle::NULL; MAX_DESCRIPTOR_SETS];
+                            self.populate_descriptor_table(
+                                &EMPTY_SETS,
+                                &self.state.bound_graphics_dyn_offsets,
+                                self.state.push_desc_mask_gfx,
+                                &self.state.push_desc_gfx,
+                                &mut dst_state.descriptors,
+                                &mut dst_state.populated_buf_masks,
+                                &mut dst_state.populated_img_masks,
+                                &mut dst_state.populated_samp_masks,
+                                &mut dst_state.ext_desc_refs,
+                                &mut dst_state.ext_dyn_page0,
+                                &mut dst_state.inline_ubo_refs,
+                            )
+                        } else {
+                            false
+                        };
+                        db_refs || push_refs
+                    } else {
+                        self.populate_descriptor_table(
+                            &self.state.bound_graphics_sets,
+                            &self.state.bound_graphics_dyn_offsets,
+                            self.state.push_desc_mask_gfx,
+                            &self.state.push_desc_gfx,
+                            &mut dst_state.descriptors,
+                            &mut dst_state.populated_buf_masks,
+                            &mut dst_state.populated_img_masks,
+                            &mut dst_state.populated_samp_masks,
+                            &mut dst_state.ext_desc_refs,
+                            &mut dst_state.ext_dyn_page0,
+                            &mut dst_state.inline_ubo_refs,
+                        )
+                    };
                     if has_refs {
                         self.state.gfx_has_desc_refs = true;
                         self.state.gfx_desc_ref_hwm =

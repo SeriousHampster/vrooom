@@ -23,7 +23,7 @@ on:
       tag:
         description: 'Dry-run archive label (does not publish a GitHub Release)'
         required: false
-        default: 'v0.1.1-dryrun'
+        default: 'v0.1.2-dryrun'
 
 permissions: {}
 

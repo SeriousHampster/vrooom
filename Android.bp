@@ -26,7 +26,7 @@ rust_defaults {
     name: "vrooom_rust_defaults",
     edition: "2021",
     cargo_env_compat: true,
-    cargo_pkg_version: "0.1.1",
+    cargo_pkg_version: "0.1.2",
     vendor: true,
     host_supported: false,
     compile_multilib: "64",

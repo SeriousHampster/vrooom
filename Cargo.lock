@@ -424,14 +424,14 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vrooom-cmd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "vrooom-vk",
 ]
 
 [[package]]
 name = "vrooom-icd"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "vrooom-cmd",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "vrooom-jit"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "vrooom-rast"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fearless_simd",
  "vrooom-sched",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "vrooom-rop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fearless_simd",
  "vrooom-rast",
@@ -479,15 +479,15 @@ dependencies = [
 
 [[package]]
 name = "vrooom-sched"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "vrooom-spirv"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "vrooom-tex"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "fearless_simd",
  "libc",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "vrooom-vk"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "wasmtime-internal-core"
